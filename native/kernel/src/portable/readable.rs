@@ -6,9 +6,12 @@ use crate::{Error, Result, chat};
 use rusqlite::Connection;
 use std::path::Path;
 
+pub(super) const HISTORY: &str = "history.txt";
+pub(super) const GUIDE_NAME: &str = "FORMAT.txt";
+
 const GUIDE: &str = "Dalapp · 单个家的可读记录（UTF-8，明文）
 
-先看 history.txt。每位助手的当前私聊按消息顺序排列，同名助手按编号区分。旧答、群公开记录、计划与委托等另列，不混入私聊。此目录不能用来登录或启动助手。
+先看 history.txt。每位助手的当前私聊按消息顺序排列，同名助手按编号区分。群公开记录、计划与委托等另列，不混入私聊。此目录不能用来登录或启动助手。
 
 manifest.json 是结构化清单。source_home 是原家；captured_unix_seconds 是采集时间（UTC 秒）。这里只包含这一个家的记录，其他家需另行导出。files 中列出每个文件的字节数与 SHA-256。没有完整原件时不生成成功的导出。
 
@@ -114,16 +117,33 @@ fn render(db: &Connection, files: &Files) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
-pub(super) fn save(
-    db: &Connection,
-    mut manifest: Manifest,
-    mut files: Files,
-    path: &Path,
-) -> Result<()> {
-    manifest.kind = Kind::Readable;
-    manifest.read_only_identity = None;
-    files.insert("history.txt".into(), render(db, &files)?);
-    files.insert("FORMAT.txt".into(), GUIDE.as_bytes().to_vec());
-    package::save(path, &mut manifest, &files)?;
-    Ok(())
+/// Only the kernel chooses names, permissions and contents. Platforms can
+/// write this snapshot as a directory or stream the same files into a ZIP.
+pub struct ReadableArchive {
+    manifest: Manifest,
+    files: Files,
+}
+
+impl ReadableArchive {
+    pub(super) fn prepare(
+        db: &Connection,
+        mut manifest: Manifest,
+        mut files: Files,
+    ) -> Result<Self> {
+        manifest.kind = Kind::Readable;
+        manifest.read_only_identity = None;
+        files.insert(HISTORY.into(), render(db, &files)?);
+        files.insert(GUIDE_NAME.into(), GUIDE.as_bytes().to_vec());
+        Ok(Self { manifest, files })
+    }
+
+    pub fn save(mut self, path: &Path) -> Result<()> {
+        package::save(path, &mut self.manifest, &self.files)?;
+        Ok(())
+    }
+
+    pub fn into_entries(mut self) -> Result<impl Iterator<Item = (String, Vec<u8>)>> {
+        let (bytes, _) = package::seal(&mut self.manifest, &self.files)?;
+        Ok(std::iter::once((package::MANIFEST.to_owned(), bytes)).chain(self.files))
+    }
 }

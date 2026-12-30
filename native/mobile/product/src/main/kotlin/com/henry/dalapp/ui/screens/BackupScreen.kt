@@ -41,13 +41,15 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
     var remove by remember { mutableStateOf<JsonObject?>(null) }
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
     var exporting by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var confirmReadable by rememberSaveable { mutableStateOf(false) }
+    var readable by rememberSaveable { mutableStateOf(false) }
     // Android may recreate the Activity while its file picker is in front.
     // Preserve only the chosen scope and the returned document, never a secret.
     var selection by rememberSaveable { mutableStateOf<String?>(null) }
     var document by rememberSaveable { mutableStateOf<Uri?>(null) }
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
-    fun run(action: suspend () -> Unit) {
+    fun submit(failure: Int = R.string.archive_failed, restoring: Boolean = false, action: suspend () -> Unit) {
         if (busy) return
         busy = true
         issue = 0
@@ -57,51 +59,74 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 issue = when (e.bindingCode()) {
-                    "denied", "content", "format" -> R.string.archive_damaged
                     "busy", "locked" -> R.string.archive_busy
-                    "budget" -> R.string.archive_limit
+                    "budget" -> if (restoring) R.string.archive_import_limit else R.string.archive_limit
                     "missing", "stale" -> R.string.archive_changed
-                    else -> R.string.archive_failed
+                    else -> failure
                 }
             } finally { busy = false }
         }
     }
     suspend fun load() { copies = resident.archiveIo { archive("list").jsonObject } }
-    LaunchedEffect(resident) { run { load() } }
+    LaunchedEffect(resident) { submit { load() } }
     fun reset() {
         password = ""
         confirm = ""
         exporting = null
+        confirmReadable = false
+        readable = false
         selection = null
         document = null
     }
-    fun picked(uri: Uri?, save: Boolean) {
+    fun picked(uri: Uri?, save: Boolean, plain: Boolean = false) {
         if (uri == null) return reset()
         if (save != (selection != null)) {
             reset()
-            issue = R.string.archive_retry_selection
+            issue = if (plain) R.string.archive_readable_retry else R.string.archive_retry_selection
             return
         }
+        readable = plain
         document = uri
     }
     LaunchedEffect(document, copies, exporting, busy) {
         val uri = document ?: return@LaunchedEffect
         val limit = copies?.number("limit") ?: return@LaunchedEffect
         if (busy || exporting != null) return@LaunchedEffect
+        val choice = selection?.let { Json.parseToJsonElement(it).jsonObject }
+        if (readable) {
+            reset()
+            if (choice == null) {
+                issue = R.string.archive_readable_retry
+                return@LaunchedEffect
+            }
+            submit(R.string.archive_readable_failed) {
+                resident.readableDocument(context, uri, choice)
+                result = R.string.archive_readable_saved
+            }
+            return@LaunchedEffect
+        }
         val secret = password
         if (secret.isEmpty()) {
             exporting = selection != null
             return@LaunchedEffect
         }
-        val choice = selection?.let { Json.parseToJsonElement(it).jsonObject }
         reset()
-        run {
+        val restoring = choice == null
+        submit(if (restoring) R.string.archive_damaged else R.string.archive_export_failed, restoring) {
             resident.backupDocument(context, uri, secret, choice, limit)
-            result = if (choice == null) R.string.archive_restored else R.string.archive_saved
-            if (choice == null) load()
+            if (restoring) {
+                try {
+                    load()
+                    result = R.string.archive_restored
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { issue = R.string.archive_refresh }
+            } else {
+                result = R.string.archive_saved
+            }
         }
     }
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { picked(it, true) }
+    val createZip = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { picked(it, true, plain = true) }
     val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { picked(it, false) }
     val copy = opened
     if (copy != null) {
@@ -112,23 +137,32 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
     BackHandler(onBack = cancel)
     val chosen = friends.map { it.key }.filterNot { it in omit }
     val subset = chosen.size != friends.size
+    val canExport = !busy && !inbox.loading && !inbox.failed &&
+        copies != null && (chosen.isNotEmpty() || friends.isEmpty())
+    fun scopeForExport() = buildJsonObject {
+        putJsonArray("assistants") { chosen.forEach { add(it) } }
+        put("include_resources", resources)
+        put("include_channels", channels && !subset)
+    }.toString()
     SubPageScaffold(stringResource(R.string.archive_title), cancel) { padding ->
         LazyColumn(Modifier.dalappPageWidth().fillMaxSize().padding(padding),
             contentPadding = PaddingValues(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (busy || inbox.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             if (issue != 0 || inbox.failed) item {
                 Text(stringResource(if (issue != 0) issue else R.string.archive_changed), color = MaterialTheme.colorScheme.error)
-                TextButton({ inbox.retry(); run { load() } }, enabled = !busy) { Text(stringResource(R.string.archive_reload)) }
+                TextButton({ inbox.retry(); submit { load() } }, enabled = !busy) { Text(stringResource(R.string.archive_reload)) }
             }
             if (result != 0) item { Text(stringResource(result), color = MaterialTheme.colorScheme.primary) }
             item {
-                SectionCard(stringResource(R.string.archive_export), stringResource(R.string.archive_scope)) {
+                SectionCard(stringResource(R.string.archive_selection), stringResource(R.string.archive_scope)) {
                     ArchiveOption(stringResource(R.string.archive_resources), resources, !busy) { resources = it }
                     ArchiveOption(stringResource(R.string.archive_channels), channels && !subset, !busy && !subset) { channels = it }
                     if (subset) Text(stringResource(R.string.archive_partial))
-                    Button({ exporting = true }, enabled = !busy && !inbox.loading && !inbox.failed &&
-                        copies != null && (chosen.isNotEmpty() || friends.isEmpty())) {
+                    Button({ selection = scopeForExport(); exporting = true }, enabled = canExport) {
                         Text(stringResource(R.string.archive_export))
+                    }
+                    OutlinedButton({ selection = scopeForExport(); confirmReadable = true }, enabled = canExport) {
+                        Text(stringResource(R.string.archive_readable))
                     }
                 }
             }
@@ -168,12 +202,28 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
             text = { Text(stringResource(R.string.archive_confirm_remove, dateLabel(entry))) },
             confirmButton = { TextButton({
                 remove = null
-                run {
+                submit {
                     resident.archiveIo { archive("delete", entry.string("id")) }
                     load()
                 }
             }) { Text(stringResource(R.string.archive_remove)) } },
             dismissButton = { TextButton({ remove = null }) { Text(stringResource(android.R.string.cancel)) } })
+    }
+    if (confirmReadable) {
+        AlertDialog(
+            onDismissRequest = ::reset,
+            title = { Text(stringResource(R.string.archive_readable)) },
+            text = { Text(stringResource(R.string.archive_readable_warning)) },
+            confirmButton = { TextButton(enabled = !busy && selection != null, onClick = {
+                confirmReadable = false
+                try { createZip.launch("Dalapp.zip") }
+                catch (_: android.content.ActivityNotFoundException) {
+                    reset()
+                    issue = R.string.archive_failed
+                }
+            }) { Text(stringResource(R.string.archive_destination)) } },
+            dismissButton = { TextButton(::reset) { Text(stringResource(android.R.string.cancel)) } },
+        )
     }
     exporting?.takeIf { copies != null }?.let { save ->
         val min = checkNotNull(copies).number("minimum")
@@ -195,11 +245,6 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
                 TextButton(enabled = password.isNotBlank() && (!save || password == confirm && password.length >= min), onClick = {
                     exporting = null
                     if (document != null) return@TextButton
-                    selection = if (save) buildJsonObject {
-                        putJsonArray("assistants") { chosen.forEach { add(it) } }
-                        put("include_resources", resources)
-                        put("include_channels", channels && !subset)
-                    }.toString() else null
                     try {
                         if (save) create.launch("Dalapp.dalappbk") else open.launch(arrayOf("*/*"))
                     } catch (_: android.content.ActivityNotFoundException) { reset(); issue = R.string.archive_failed }

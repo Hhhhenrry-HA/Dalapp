@@ -86,6 +86,26 @@ python3 -E -s -B manager/hostctl.py install apk/assets/dalapp-host-linux "$TRUST
 
 需要独占数据的操作不会替主人停机。若收到 `STOP_REQUIRED`，先核对尚在运行的工作和待审批项。停机期间计划不会执行。独占的 `owner export`、`owner sample`、`owner rebuild-indexes` 也遵循同一规则。
 
+## 离线导出与恢复演练
+
+仅供本机主人在私人终端操作。先核对正在执行的工作，记下原家的身份。Linux 用上面的 `stop` 和 `status` 确认停机；Windows 从托盘选择「停止助手并退出」。停机期间计划暂停。手机见[备份与恢复](../../docs/dev/MOBILE_UX.md#安卓候选的设备备份与系统入口)。
+
+Linux 在已核验的候选包根使用下列命令。Windows 在同版源码根用 `py -3 -I -B native/distribution/owner_archive.py` 替换每行开头的 `python3 -E -s -B manager/owner_archive.py`。Windows 只在这次命令行演练需要 Python 3；桌面运行不需要。
+
+```text
+python3 -E -s -B manager/owner_archive.py backup
+python3 -E -s -B manager/owner_archive.py export
+python3 -E -s -B manager/owner_archive.py inspect <备份文件>
+python3 -E -s -B manager/owner_archive.py restore <备份文件> <不存在的新目录>
+python3 -E -s -B manager/owner_archive.py export --copy <副本目录>
+```
+
+1. `backup` 备份本机整家，在隐藏输入时设置密码。把输出的加密文件另存到可信位置，单独记下来源、数量和 SHA-256，妥善保管密码。`export` 另存未加密的可读目录，确认前先选好私人环境。打开 `history.txt` 阅读，按 `FORMAT.txt` 和 `manifest.json` 核对记录及原件。检查完毕可重新启动原服务。
+2. 在目标账户用 `inspect` 读回加密文件，与单独保存的记录比对。用 `restore` 指定私人目录下尚不存在的新目录，核对来源和摘要再确认。原服务已不在时，`inspect`、`restore`、`export --copy` 可在末尾加 `--program <已独立核验的同版宿主绝对路径>`，程序须适配目标系统和架构。
+3. 用 `export --copy` 再读副本，核对原助手、历史顺序、待办、成品和回执。副本拥有新身份，不接管原服务；密钥、配对和执行授权需重新配置。失败或中断先核对现有目录，保留原件和原回执，必要时改用另一新目录。范围及容量见[数据与升级](../../docs/dev/ARCHITECTURE.md#数据与升级)。
+
+旧安卓包只用主人指定的副本，在源码根以 Python 3.11+ 运行 `python -I -B tools/cutover/legacy_inventory.py <旧版ZIP副本>`。只报告包摘要、格式和分类数量；`entries_verified` 表示清单与条目相符，`requires_original_app` 由原程序处理，`blocked` 保留原件并查明原因。盘点不解包落地、不迁移，其他资料逐类按[旧数据处置表](../../docs/dev/ARCHITECTURE_AUDIT.md#数据处置)另取原件。
+
 ## 供包与验收契约
 
 手动工作流在两种架构上各自准备固定 Rust 版本和锁定依赖，再离线运行宿主、共享库与分发契约和模板解析。每一架构从两个独立临时目录重建，汇合到同一清单，再分别在一次性云主机上用包内管理工具和实际 ELF 验收。只有一次性主机可为验收临时启用账号常驻，收尾恢复先前设置。

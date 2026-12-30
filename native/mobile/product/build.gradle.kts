@@ -127,11 +127,11 @@ android {
     if (withNetwork) sourceSets.getByName("release").manifest.srcFile("src/network/AndroidManifest.xml")
     if (proxyInput != null) {
         sourceSets.getByName("main").assets.directories.add(proxyInput.absolutePath)
-        // Android must install the CLI into nativeLibraryDir. Keep entries stored for zip alignment.
-        androidResources.noCompress += "so"
     }
     buildTypes.getByName("release").signingConfig = null
     packaging.jniLibs {
+        // The proxy must be extracted into nativeLibraryDir. Let AGP compress
+        // the extracted libraries; direct-load packages still use stored entries.
         useLegacyPackaging = proxyInput != null
         keepDebugSymbols += "**/libdalapp_mobile.so"
         keepDebugSymbols += "**/libmihomo.so"

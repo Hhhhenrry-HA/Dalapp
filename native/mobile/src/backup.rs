@@ -27,8 +27,8 @@ fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
     data[key].as_str().ok_or(Error::Invalid)
 }
 
-// Only ciphertext in transit. An abrupt process stop cannot turn a partial
-// copy into an import on next launch.
+// Private transfers include explicitly requested readable ZIPs. Clean up
+// after process death before any new transfer, never touch a restored copy.
 pub(super) fn clean_transfers(root: &Path) -> Result<()> {
     for file in fs::read_dir(root)? {
         let file = file?;
@@ -184,6 +184,7 @@ pub(super) fn request(
     }
     let root = slot.directory.clone().ok_or(Code::Unavailable)?;
     let export = resident.backup_exporter();
+    let readable = resident.readable_exporter();
     drop(slot);
     let op = field(req, "op")?;
     if op == "list" {
@@ -198,7 +199,7 @@ pub(super) fn request(
     let folder = dir.join("home");
     let slot_name = format!("restore:{home}:{copy}");
     match op {
-        "export" => {
+        "export" | "readable" => {
             let selection: portable::BackupSelection =
                 serde_json::from_value(req["selection"].clone()).map_err(|_| Code::Invalid)?;
             // Phone exports always name the visible selection, even for "all".
@@ -206,24 +207,28 @@ pub(super) fn request(
             if selection.assistants.is_none() {
                 return Err(Code::Invalid);
             }
+            if op == "readable" {
+                readable(&selection, &transfer)?;
+                return encode(Value::Null);
+            }
             let receipt = export(&selection, field(req, "password")?, &transfer)?;
             return encode(receipt);
         }
         "restore" => {
+            let prepared = portable::prepare_backup(&transfer, field(req, "password")?)?;
             let key = Credential::issue()?;
             fs::create_dir(&dir).map_err(Error::from)?;
             let result = (|| -> Result<Value> {
                 let staging = dir.join("partial");
-                let (loaded, summary) =
-                    portable::import_backup(&transfer, field(req, "password")?, &staging, &key)?;
+                let (loaded, summary) = prepared.restore(&staging, &key)?;
                 drop(loaded);
                 stage(env, vault, &slot_name, key.key_bytes())?;
                 let sealed = recover_key(env, vault, &slot_name)?;
-                let reopened = Home::open(&staging, &sealed)?;
-                if reopened.identity(&sealed)? != summary.imported_home {
-                    return Err(Error::Storage);
-                }
-                drop(reopened);
+                drop(Home::open_expected(
+                    &staging,
+                    &sealed,
+                    Some(&summary.imported_home),
+                )?);
                 fs::rename(staging, &folder)?;
                 Ok(json!(summary))
             })();

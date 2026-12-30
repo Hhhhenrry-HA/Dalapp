@@ -17,6 +17,27 @@ use serde_json::{Value, json};
 
 const MAX_DOCUMENT_TEXT: usize = 4 << 20;
 
+/// The kernel supplies only verified, flat entries, manifest first. Stream
+/// them to the platform's private output instead of building another Vec.
+pub fn write_readable<W: std::io::Write + std::io::Seek>(
+    output: W,
+    archive: dalapp_kernel::portable::ReadableArchive,
+) -> Result<W> {
+    use std::io::Write;
+    let mut writer = zip::ZipWriter::new(output);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let error = |e| match e {
+        zip::result::ZipError::Io(error) => Error::Io(error),
+        _ => Error::Storage,
+    };
+    for (name, bytes) in archive.into_entries()? {
+        writer.start_file(name, options).map_err(error)?;
+        writer.write_all(&bytes)?;
+    }
+    writer.finish().map_err(error)
+}
+
 /// Untrusted external documents are text sources only. They can never serve
 /// as a template for the canonical Office writer below.
 pub fn document_text(bytes: &[u8]) -> Result<String> {

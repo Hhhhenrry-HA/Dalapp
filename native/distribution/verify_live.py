@@ -5,14 +5,26 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
+import tempfile
 import time
 
 import hostctl
 import layout
 import release as r
 import user_service as system
-from linux_runtime import Failure, invoke, native_arch
+import verify_web
+from linux_runtime import Failure, invoke, native_arch, private_file, receipt, verified_slot
+
+ASSISTANT = "离线验收"
+
+
+def frontend_version(program, arch):
+    info = json.loads(invoke("version", program, "build-info").stdout)["ok"]
+    r.require(info["platform"] == "linux" and info["arch"] == r.TARGETS[arch].cpu
+              and info["protocol"] == layout.PROTOCOL and r.SHA256.fullmatch(info["frontend"]), "BUILD_INFO")
+    return info["frontend"]
 
 
 def runner():
@@ -86,7 +98,52 @@ def crash_and_wait(unit, home, ctl):
         pause = min(pause * 2, 2)
 
 
-def accept(apk, pin, report):
+def verify_recovery(ctl, user, unit, assistant, memory, project, version, exchange):
+    """Run the installed binary against an independent, unregistered copy."""
+    program = verified_slot(user, system.managed_unit(unit))
+    # The interop fixture is public synthetic content, never a service secret.
+    password = "dalapp-public-fixture" if exchange else secrets.token_hex(24)
+    home = assistant["home"]
+    r.require(ctl("owner", "check-home")["home"] == home, "BACKUP_HOME")
+    saved = ctl("owner", "backup", payload=r.canonical({"home": home, "password": password}))
+    archive = Path(saved["file"])
+    r.require(archive.parent == user / layout.ROOT and saved["receipt"]["source_home"] == home
+              and r.digest(private_file(archive, 1 << 20, 0o600)) == saved["receipt"]["archive_sha256"],
+              "BACKUP_RECEIPT")
+    with tempfile.TemporaryDirectory(dir=user / layout.INSTALL) as parent:
+        restored = Path(parent) / "isolated"
+        result = invoke("restore", program, "restore-copy", restored,
+                        payload=r.canonical(dict(saved, password=password)), timeout=60)
+        summary = json.loads(result.stdout)["ok"]["summary"]
+        new_home = summary["imported_home"]
+        r.require(summary["source_home"] == home and new_home != home
+                  and summary["imported_assistants"] == [assistant["assistant"]]
+                  and receipt(program, "check-home", restored, new_home) == new_home, "RESTORE_IDENTITY")
+        readable = json.loads(invoke("export", program, "export", restored, expected=new_home).stdout)["ok"]
+        folder = restored / readable["directory"]
+        manifest = json.loads(r.read_file(folder / "manifest.json", 1 << 20))
+        tables = manifest["records"]["tables"]
+        r.require(manifest["source_home"] == new_home and
+                  any(row["id"] == memory["id"] and row["body"] == memory["body"]
+                      for row in tables["res_items"]), "RESTORE_MEMORY")
+        matches = [row for row in tables["res_files"]
+                   if row["project"] == project and row["path"] == version["path"]]
+        r.require(len(matches) == 1 and matches[0]["sha256"] == r.digest(b"offline")
+                  and r.read_file(folder / matches[0]["bytes"]["file"], 1024) == b"offline",
+                  "RESTORE_FILE")
+        r.require(all(row["access"] == 0 for row in tables["res_grants"]), "RESTORE_AUTHORITY")
+    if exchange:
+        exchange.mkdir(mode=0o700)
+        layout.exclusive(exchange / "sample.dalappbk", private_file(archive, 1 << 20, 0o600))
+        layout.exclusive(exchange / "sample.json", r.canonical({
+            "commit": os.environ["GITHUB_SHA"], "manifest": os.environ["DALAPP_MANIFEST"],
+            "frontend": frontend_version(program, native_arch()), "protocol": layout.PROTOCOL,
+            "fixture_key": password, "receipt": saved["receipt"], "assistant": assistant["assistant"],
+            "name": ASSISTANT, "file_sha256": matches[0]["sha256"], "memory": memory["id"],
+        }))
+
+
+def accept(apk, pin, report, joint):
     user = runner()
     r.verify_assets(apk, pin)
     ctl = partial(run_ctl, apk.parent / "manager" / "hostctl.py")
@@ -97,13 +154,15 @@ def accept(apk, pin, report):
     try:
         setup = ctl("install", source, pin, "--init")
         home = setup["home"]
+        program = verified_slot(user, system.managed_unit(unit))
+        evidence["frontend"] = frontend_version(program, arch)
         evidence["runtime"] = ctl("check")["runtime"]
         r.require(setup["arch"] == arch and setup["manifest"] == pin and evidence["runtime"], "RUNTIME")
         started = ctl("start")
         evidence["ready_peer"] = started["home"] == home and started["pid"] > 0
         r.require(evidence["ready_peer"], "IDENTITY")
         ask = partial(request, ctl, home)
-        assistant = ask("create", name="离线验收")
+        assistant = ask("create", name=ASSISTANT)
         r.require(assistant["home"] == home, "IDENTITY")
         memory = ask("create_entry", target=assistant, kind="memory", shared=False,
                      name="本次约定", body="交付文件放在工作区。")
@@ -128,10 +187,19 @@ def accept(apk, pin, report):
         status = ctl("status")
         evidence["enabled_with_linger"] = status["enabled"] and status["linger"] and status["active"]
         r.require(evidence["enabled_with_linger"], "BOOT")
+        ctl("owner", "backup", payload=b"{}", error="STOP_REQUIRED")
         ctl("install", source, pin, error="ACTIVE")
         evidence["refused_live_replacement"] = system.managed_state(unit)["InvocationID"] == before
         r.require(evidence["refused_live_replacement"], "LIVE_WRITER_REPLACED")
-        r.require(ctl("restart")["home"] == home, "IDENTITY")
+        # Use the existing restart while Chrome is closed. Do not consume an
+        # additional start in the installed service's recovery rate limit.
+        if joint and arch == "amd64":
+            from verify_browser import journey
+            verify_web.verify(user, assistant, evidence["frontend"], partial(journey, ctl, assistant))
+        else:
+            verify_web.verify(user, assistant, evidence["frontend"])
+            r.require(ctl("restart")["home"] == home, "IDENTITY")
+        evidence["web_portal"] = True
         r.require(system.managed_state(unit)["InvocationID"] != before, "NO_RESTART")
         unchanged()
         evidence["restarted_after_crash"] = crash_and_wait(unit, home, ctl)
@@ -140,6 +208,9 @@ def accept(apk, pin, report):
         ctl("disable")
         evidence["graceful_exit"] = ctl("stop")["stopped"] and not ctl("status")["active"]
         r.require(evidence["graceful_exit"], "UNCLEAN_EXIT")
+        exchange = report.parent / "exchange" if joint and arch == "amd64" else None
+        verify_recovery(ctl, user, unit, assistant, memory, project, version, exchange)
+        evidence["isolated_restore"] = True
         ctl("uninstall")
         ctl("install", source, pin, "--init", error="EXISTING_HOME")
         r.require(ctl("install", source, pin)["home"] == home, "IDENTITY")
@@ -166,11 +237,12 @@ def main():
     verify.add_argument("apk", type=Path)
     verify.add_argument("pin")
     verify.add_argument("report", type=Path)
+    verify.add_argument("--joint", action="store_true")
     args = parser.parse_args()
     if args.action == "prepare":
         prepare_manager()
     else:
-        accept(args.apk, args.pin, args.report)
+        accept(args.apk, args.pin, args.report, args.joint)
 
 
 if __name__ == "__main__":

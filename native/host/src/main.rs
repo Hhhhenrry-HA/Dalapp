@@ -1,6 +1,7 @@
 //! Non-interactive local launcher. Input goes through stdin, not the command
 //! line. Browser access requires explicit phone approval on a private endpoint.
 #![forbid(unsafe_code)]
+mod maintenance;
 use dalapp_host::{
     configure, configure_resource, create, discover_models, identify, local, open, remove,
     remove_resource, serve, shutdown,
@@ -154,7 +155,6 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
             dalapp_host::serve_local_model(root, binding)?;
             Value::Null
         }
-        #[cfg(target_os = "linux")]
         "check-home" => {
             let (home, key) = open(root)?;
             json!({"home":home.identity(&key)?, "protocol":PROTOCOL})
@@ -164,7 +164,8 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
         #[cfg(target_os = "linux")]
         "phone-request" => {
             let message = bounded_input(dalapp_resident::Envelope::MAX_WIRE)?;
-            let request = dalapp_resident::Envelope::decode(&message).map_err(|_| Error::Invalid)?;
+            let request =
+                dalapp_resident::Envelope::decode(&message).map_err(|_| Error::Invalid)?;
             if request.home.is_none() || request.intent.phone_read().is_none() {
                 return Err(Error::Denied);
             }
@@ -180,13 +181,11 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
         #[cfg(windows)]
         "request" => return Ok(local::request(root, &input()?)?),
         "forward-stdio" => return local::forward_stdio(root, forward_input()?),
-        // No user-supplied destination or server-side arbitrary path. Snapshot
-        // under a private new directory, with the scheduling loop NOT running.
+        "backup" | "inspect-backup" | "restore-copy" => maintenance::archive(action, root)?,
+        // Snapshot under a private new directory while the scheduler is stopped.
         "export" | "sample" => {
             let (home, key) = open(root)?;
-            let mut nonce = [0; 16];
-            getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
-            let name = format!("{action}-{:032x}", u128::from_le_bytes(nonce));
+            let name = maintenance::name(action)?;
             let output = root.join(&name);
             if action == "sample" {
                 json!({"directory":name,"seal":home.recovery_sample(&key, &output)?})
@@ -208,6 +207,13 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let response = match &args[..] {
+        [action] if action == "build-info" => Ok(Response::Ok(json!({
+            "protocol": PROTOCOL,
+            "frontend": dalapp_host::webui::version(),
+            "arch": env::consts::ARCH,
+            "platform": env::consts::OS,
+        }))
+        .encode()),
         [action, root] => action
             .to_str()
             .ok_or(Error::Invalid)

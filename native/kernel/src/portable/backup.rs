@@ -19,8 +19,28 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"DALAPPBK";
 
-pub(crate) fn backup_prefix(header: &[u8]) -> bool {
-    header.starts_with(MAGIC)
+fn first_entry(bytes: &[u8]) -> Option<&[u8]> {
+    if !bytes.starts_with(b"PK\x03\x04") || bytes.len() < 30 {
+        return None;
+    }
+    let size = usize::from(u16::from_le_bytes([bytes[26], bytes[27]]));
+    bytes.get(30..30 + size)
+}
+
+pub(crate) fn manifest_first(bytes: &[u8]) -> bool {
+    first_entry(bytes) == Some(package::MANIFEST.as_bytes())
+}
+
+/// Protect encrypted archives, our readable ZIP and the existing Android
+/// exports from being sent as attachments, even after renaming the file.
+pub(crate) fn private_archive(bytes: &[u8]) -> bool {
+    let contains = |name: &str| bytes.windows(name.len()).any(|s| s == name.as_bytes());
+    bytes.starts_with(MAGIC)
+        || first_entry(bytes) == Some(&b"dalapp-aes-gcm-v1"[..])
+        || manifest_first(bytes)
+            && (contains("conversations.json")
+                || contains("assistant_home.json")
+                || contains(super::readable::HISTORY) && contains(super::readable::GUIDE_NAME))
 }
 const FORMAT_VERSION: u8 = 1;
 const PBKDF2_ROUNDS: u32 = 100_000;
@@ -226,7 +246,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<usize> {
+pub(super) fn apply_selection(db: &mut Connection, selection: &BackupSelection) -> Result<usize> {
     let all_assistants: BTreeSet<String> = {
         let mut stmt = db.prepare("SELECT id FROM active_contacts ORDER BY id")?;
         stmt.query_map([], |r| r.get(0))?
@@ -415,21 +435,13 @@ impl Home {
         if out_file.try_exists()? {
             return Err(Error::Conflict);
         }
-        let mut state = self.state()?;
-        let tx = state.db.transaction()?;
-        Grant::owner(&tx, owner)?;
-        let schema = database::check_live(&tx, &self.id)?;
-        database::check_integrity(&tx)?;
-        let (db, assistant_count) = database::selected(&tx, |db| apply_selection(db, selection))?;
-        let mut files = Files::new();
-        let records = database::collect(&db, &mut files)?;
-        validate::documents(&db, &mut files, |_, assistant, version| match version {
-            None => Ok(archive::source(&self.root, assistant)?.into_bytes()),
-            Some(v) => archive::sealed(&self.root, v),
-        })?;
-        tx.commit()?;
-        drop(state);
-        drop(db);
+        let super::Snapshot {
+            schema,
+            records,
+            files,
+            assistant_count,
+            ..
+        } = self.capture(owner, selection)?;
 
         let file_count = files.len();
         // The archive stores two hex digits per byte. Reject an impossible
@@ -478,8 +490,34 @@ impl Home {
         let archive_sha256 = digest(&archive_bytes);
 
         let mut file = File::create_new(out_file)?;
-        file.write_all(&archive_bytes)?;
-        file.sync_all()?;
+        let write = (|| -> Result<()> {
+            file.write_all(&archive_bytes)?;
+            file.sync_all()?;
+            drop(file);
+            drop(archive_bytes);
+            let mut stored = File::open(out_file)?.take((MAX_ARCHIVE_BYTES + 1) as u64);
+            let mut hasher = Sha256::new();
+            let mut buffer = [0u8; archive::CHUNK_BYTES];
+            loop {
+                let n = stored.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..n]);
+            }
+            if crate::hex_digest(&hasher.finalize()) != archive_sha256 {
+                return Err(Error::Content);
+            }
+            #[cfg(unix)]
+            if let Some(parent) = out_file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = write {
+            fs::remove_file(out_file)?;
+            return Err(error);
+        }
 
         Ok(BackupReceipt {
             source_home: self.id.clone(),
@@ -500,12 +538,23 @@ pub fn import_backup(
     new_home_dir: &Path,
     owner: &Credential,
 ) -> Result<(Home, ImportSummary)> {
+    prepare_backup(backup_file, passphrase)?.restore(new_home_dir, owner)
+}
+
+/// A verified, disarmed snapshot held only for this import. The host can
+/// check its source before allocating the new account's private directory.
+pub struct PreparedBackup {
+    receipt: BackupReceipt,
+    imported_assistants: Vec<String>,
+    records: database::Records,
+    files: Files,
+}
+
+pub fn prepare_backup(backup_file: &Path, passphrase: &str) -> Result<PreparedBackup> {
     if passphrase.len() < MIN_PASSPHRASE_BYTES {
         return Err(Error::Denied);
     }
-    if new_home_dir.try_exists()? {
-        return Err(Error::Conflict);
-    }
+    archive::require(backup_file, false)?;
     let mut raw = Vec::new();
     File::open(backup_file)?
         .take((MAX_ARCHIVE_BYTES + 1) as u64)
@@ -531,7 +580,9 @@ pub fn import_backup(
         return Err(Error::Denied);
     }
 
+    let archive_sha256 = digest(&raw);
     let plaintext = &mut raw[HEADER_LEN..];
+    let ciphertext_bytes = plaintext.len();
     chacha20_xor(&enc_key, &nonce, plaintext);
     let envelope: Envelope = serde_json::from_slice(plaintext).map_err(|_| Error::Content)?;
     drop(raw);
@@ -559,67 +610,109 @@ pub fn import_backup(
             .collect::<rusqlite::Result<_>>()?
     };
     drop(validated);
+    Ok(PreparedBackup {
+        receipt: BackupReceipt {
+            source_home: envelope.source_home,
+            archive_sha256,
+            assistant_count: imported_assistants.len(),
+            file_count: files.len(),
+            ciphertext_bytes,
+        },
+        imported_assistants,
+        records: envelope.records,
+        files,
+    })
+}
 
-    // Now create the fresh isolated home with a brand-new identity and fresh owner grant.
-    let home = Home::create(new_home_dir, owner)?;
-    let apply_result = (|| -> Result<usize> {
-        let mut state = home.state()?;
-        let tx = state.db.transaction()?;
-        // Preserve the newly generated owner grant & home identity, then load disarmed records.
-        let new_owner_verifier: String = tx.query_row(
-            "SELECT verifier FROM grants WHERE scope='owner' AND verifier IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        tx.execute("DELETE FROM grants", [])?;
-        database::load_into_live(&tx, &envelope.records, &files)?;
-        database::check_integrity(&tx)?;
-        validate::references(&tx)?;
-        // Bind the single owner grant to the caller's fresh credential; all other grants stay revoked (verifier NULL).
-        let bound = tx.execute(
-            "UPDATE grants SET verifier=?1 WHERE scope='owner'",
-            params![new_owner_verifier],
-        )?;
-        if bound != 1 {
-            return Err(Error::Storage);
+impl PreparedBackup {
+    pub fn receipt(&self) -> &BackupReceipt {
+        &self.receipt
+    }
+
+    pub fn restore(self, new_home_dir: &Path, owner: &Credential) -> Result<(Home, ImportSummary)> {
+        if new_home_dir.try_exists()? {
+            return Err(Error::Conflict);
         }
-        database::check_integrity(&tx)?;
-        tx.commit()?;
-
-        // Copy validated source & delivery documents into the new home archive directories.
-        for (name, bytes) in &files {
-            if let Some(rest) = name
-                .strip_prefix("source-")
-                .and_then(|s| s.strip_suffix(".txt"))
-            {
-                archive::create(&home.root, archive::SOURCES, rest, bytes)?;
-            } else if let Some(rest) = name
-                .strip_prefix("delivery-")
-                .and_then(|s| s.strip_suffix(".txt"))
-            {
-                archive::create(&home.root, archive::OBJECTS, rest, bytes)?;
+        let Self {
+            receipt,
+            imported_assistants,
+            records,
+            files,
+        } = self;
+        let home = Home::create(new_home_dir, owner)?;
+        let apply_result = (|| -> Result<Home> {
+            let mut state = home.state()?;
+            let tx = state.db.transaction()?;
+            // Preserve the newly generated owner grant & home identity, then load disarmed records.
+            let new_owner_verifier: String = tx.query_row(
+                "SELECT verifier FROM grants WHERE scope='owner' AND verifier IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            tx.execute("DELETE FROM grants", [])?;
+            database::load_into_live(&tx, &records, &files)?;
+            database::check_integrity(&tx)?;
+            validate::references(&tx)?;
+            // Bind the single owner grant to the caller's fresh credential; all other grants stay revoked (verifier NULL).
+            let bound = tx.execute(
+                "UPDATE grants SET verifier=?1 WHERE scope='owner'",
+                params![new_owner_verifier],
+            )?;
+            if bound != 1 {
+                return Err(Error::Storage);
             }
-        }
-        Ok(files.len())
-    })();
+            database::check_integrity(&tx)?;
+            tx.commit()?;
+            drop(state);
 
-    match apply_result {
-        Ok(imported_files) => {
-            let imported_home = home.identity(owner)?.to_owned();
-            Ok((
-                home,
-                ImportSummary {
-                    source_home: envelope.source_home,
-                    imported_home,
-                    imported_assistants,
-                    imported_files,
-                },
-            ))
-        }
-        Err(err) => {
+            // Copy validated source & delivery documents into the new home archive directories.
+            for (name, bytes) in &files {
+                if let Some(rest) = name
+                    .strip_prefix("source-")
+                    .and_then(|s| s.strip_suffix(".txt"))
+                {
+                    archive::create(&home.root, archive::SOURCES, rest, bytes)?;
+                } else if let Some(rest) = name
+                    .strip_prefix("delivery-")
+                    .and_then(|s| s.strip_suffix(".txt"))
+                {
+                    archive::create(&home.root, archive::OBJECTS, rest, bytes)?;
+                }
+            }
+            let id = home.identity(owner)?.to_owned();
             drop(home);
-            fs::remove_dir_all(new_home_dir)?;
-            Err(err)
+            let reopened = Home::open_expected(new_home_dir, owner, Some(&id))?;
+            // Compare the persisted rows, sequence high water marks and the
+            // actual bytes, not just the number of contacts that appeared.
+            let state = reopened.state()?;
+            database::check_integrity(&state.db)?;
+            database::verify_contents(&state.db, &records, &files, |_, assistant, version| {
+                match version {
+                    None => Ok(archive::source(&reopened.root, assistant)?.into_bytes()),
+                    Some(v) => archive::sealed(&reopened.root, v),
+                }
+            })?;
+            drop(state);
+            Ok(reopened)
+        })();
+
+        match apply_result {
+            Ok(home) => {
+                let imported_home = home.identity(owner)?.to_owned();
+                Ok((
+                    home,
+                    ImportSummary {
+                        source_home: receipt.source_home,
+                        imported_home,
+                        imported_assistants,
+                        imported_files: files.len(),
+                    },
+                ))
+            }
+            Err(err) => {
+                fs::remove_dir_all(new_home_dir)?;
+                Err(err)
+            }
         }
     }
 }

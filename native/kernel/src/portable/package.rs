@@ -13,7 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MANIFEST: &str = "manifest.json";
+pub(super) const MANIFEST: &str = "manifest.json";
 const FORMAT: u32 = 1;
 // This isolated probe rebuilds in memory. Oversized snapshots fail explicitly,
 // rather than truncating history, attachments or the set of tables.
@@ -176,7 +176,17 @@ fn asset_name(name: &str) -> bool {
     }
 }
 
-pub(super) fn save(path: &Path, manifest: &mut Manifest, files: &Files) -> Result<(PathBuf, Seal)> {
+pub(super) fn seal(manifest: &mut Manifest, files: &Files) -> Result<(Vec<u8>, Seal)> {
+    for name in files.keys() {
+        let readable = manifest.kind == Kind::Readable
+            && matches!(
+                name.as_str(),
+                super::readable::HISTORY | super::readable::GUIDE_NAME
+            );
+        if !readable && !asset_name(name) {
+            return Err(Error::Storage);
+        }
+    }
     manifest.files = files
         .iter()
         .map(|(name, data)| (name.clone(), Stamp::new(data)))
@@ -187,16 +197,16 @@ pub(super) fn save(path: &Path, manifest: &mut Manifest, files: &Files) -> Resul
         source_home: manifest.source_home.clone(),
         manifest_sha256: digest(&bytes),
     };
+    Ok((bytes, seal))
+}
+
+pub(super) fn save(path: &Path, manifest: &mut Manifest, files: &Files) -> Result<(PathBuf, Seal)> {
+    let (bytes, seal) = seal(manifest, files)?;
     let root = fresh(path)?;
     // No rename-over-existing race: exclusive directory and file creation,
     // content first, completion record last. A crash never leaves a writable home.
     let publish = || -> Result<()> {
         for (name, data) in files {
-            let readable = manifest.kind == Kind::Readable
-                && matches!(name.as_str(), "history.txt" | "FORMAT.txt");
-            if !readable && !asset_name(name) {
-                return Err(Error::Storage);
-            }
             write_new(&root, name, data)?;
         }
         write_new(&root, MANIFEST, &bytes)?;

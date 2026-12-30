@@ -15,6 +15,7 @@ on:
           - linux-host
           - vps-candidate
           - windows-candidate
+          - joint-candidate
 
 permissions:
   contents: read
@@ -25,7 +26,7 @@ concurrency:
 
 jobs:
   windows-candidate:
-    if: inputs.target == 'windows-candidate'
+    if: inputs.target == 'windows-candidate' || inputs.target == 'joint-candidate'
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -48,11 +49,13 @@ jobs:
           if-no-files-found: error
 
   linux-host:
-    if: inputs.target == 'linux-host' || inputs.target == 'vps-candidate'
+    if: inputs.target == 'linux-host' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
     uses: ./.github/workflows/linux-host.yml
+    with:
+      joint: ${{ inputs.target == 'joint-candidate' }}
 
   native-offline:
-    if: inputs.target == 'android-candidate' || inputs.target == 'native-offline' || inputs.target == 'vps-candidate'
+    if: inputs.target == 'android-candidate' || inputs.target == 'native-offline' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -72,7 +75,7 @@ jobs:
         shell: pwsh
         run: cargo test --manifest-path native/Cargo.toml --target-dir native/mobile/target/jvm --workspace --release --locked --offline --no-fail-fast
       - name: Reopen one day of private and mixed coding sessions offline
-        if: inputs.target == 'android-candidate'
+        if: inputs.target == 'android-candidate' || inputs.target == 'joint-candidate'
         shell: pwsh
         env:
           DALAPP_CODING_DAYS: '1'
@@ -89,7 +92,21 @@ jobs:
             cargo test --manifest-path native/Cargo.toml --target-dir $build.FullName -p dalapp-kernel --lib --release --locked --offline @testFilter
             $receipt = Get-Content -LiteralPath $env:DALAPP_CODING_RECEIPT -Raw | ConvertFrom-Json
             if ($receipt.scenario -cne $scenario -or $receipt.events -ne 3000) { throw "Incomplete $scenario archive" }
+            if (!$receipt.archive_bytes -or !$receipt.samples -or
+                @($receipt.samples | Where-Object { !$_.working_set_bytes -or !$_.process_peak_bytes -or $null -eq $_.elapsed_ns }).Count) {
+              throw "Missing raw measurements for $scenario"
+            }
           }
+      - name: Preserve raw kernel samples separately from UI and package measurements
+        if: inputs.target == 'android-candidate' || inputs.target == 'joint-candidate'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coding-samples-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/coding-private.json
+            ${{ runner.temp }}/coding-mixed.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Check the desktop JNI bridge offline
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -97,7 +114,9 @@ jobs:
 
   android-candidate:
     needs: linux-host
-    if: "!cancelled() && (inputs.target == 'android-candidate' || (inputs.target == 'vps-candidate' && needs.linux-host.result == 'success'))"
+    outputs:
+      report: ${{ steps.mobile.outputs.report }}
+    if: "!cancelled() && (inputs.target == 'android-candidate' || ((inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate') && needs.linux-host.result == 'success'))"
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -110,13 +129,20 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
       - uses: actions/download-artifact@v4
-        if: inputs.target == 'vps-candidate'
+        if: inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
         with:
           name: dalapp-host-linux-${{ github.sha }}
           path: ${{ runner.temp }}/dalapp-linux
+      - uses: actions/download-artifact@v4
+        if: inputs.target == 'joint-candidate'
+        with:
+          name: linux-synthetic-backup-${{ github.sha }}
+          path: ${{ runner.temp }}/exchange
       - name: Build Rust resident and verify the isolated network APK
+        id: mobile
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
+          DALAPP_INTEROP: ${{ runner.temp }}/exchange
           DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest }}
         shell: pwsh
         run: ./native/mobile/verify-product.ps1
@@ -137,6 +163,41 @@ jobs:
           path: native/mobile/target/android-package/*/dalapp-product-unsigned-aligned.apk
           if-no-files-found: error
           retention-days: 3
+
+  joint:
+    if: inputs.target == 'joint-candidate'
+    needs: [linux-host, windows-candidate, native-offline, android-candidate]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: dalapp-windows-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-synthetic-backup-${{ github.sha }}
+          path: ${{ runner.temp }}/exchange
+      - name: Inventory the frozen legacy Android ZIP without extracting or converting it
+        run: python -I -B tools/cutover/legacy_inventory.py core/data/src/test/resources/dalapp-backup-v5.zip
+      - name: Install the MSI, restore the same Linux archive as Android and reopen after reinstall
+        env:
+          DALAPP_VERIFY_TARGET: ${{ inputs.target }}
+          DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest }}
+          DALAPP_MOBILE_REPORT: ${{ needs.android-candidate.outputs.report }}
+        run: python -I -B native/windows/verify_joint.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joint-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/joint.json
+          if-no-files-found: error
+          retention-days: 7
 
   verify:
     if: inputs.target == 'app'

@@ -1,18 +1,18 @@
-//! Single-home, local and unencrypted exercise. A readable export, a recovery
-//! sample and an isolated reader are three different artifacts. None is an
-//! executable home. The host must supply private parents and keep the trusted
-//! receipt separately. This is neither credential recovery nor ownership transfer.
+//! Owner-only snapshots of one home. A readable export and a recovery
+//! sample are unencrypted. A password backup restores into a new identity.
+//! The host supplies private parents and keeps the trusted receipt separately.
 mod backup;
 mod database;
 mod package;
 mod readable;
 mod validate;
-pub(crate) use backup::backup_prefix;
+pub(crate) use backup::{manifest_first, private_archive};
 pub(crate) use database::check_live;
+pub use readable::ReadableArchive;
 
 pub use backup::{
     BackupReceipt, BackupSelection, ImportSummary, MAX_ARCHIVE_BYTES, MIN_PASSPHRASE_BYTES,
-    import_backup,
+    PreparedBackup, import_backup, prepare_backup,
 };
 
 use crate::{
@@ -49,20 +49,25 @@ pub struct Seal {
     pub manifest_sha256: String,
 }
 
+struct Snapshot {
+    db: Connection,
+    schema: String,
+    records: database::Records,
+    files: Files,
+    assistant_count: usize,
+}
+
 impl Home {
     /// Snapshot under the writer mutex and one SQLite read transaction. The
     /// domain cleanup hooks run only against a transient in-memory projection.
-    fn capture(&self, owner: &Credential, kind: Kind) -> Result<(Connection, Manifest, Files)> {
+    fn capture(&self, owner: &Credential, selection: &BackupSelection) -> Result<Snapshot> {
         let mut state = self.state()?;
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
         let schema = database::check_live(&tx, &self.id)?;
         database::check_integrity(&tx)?;
-        let db = {
-            let mut blobs = Files::new();
-            let original = database::collect(&tx, &mut blobs)?;
-            database::rebuild(&unique()?, &schema, &original, &blobs)?
-        };
+        let (db, assistant_count) =
+            database::selected(&tx, |db| backup::apply_selection(db, selection))?;
         let mut files = Files::new();
         let records = database::collect(&db, &mut files)?;
         validate::documents(&db, &mut files, |_, assistant, version| match version {
@@ -70,16 +75,44 @@ impl Home {
             Some(v) => archive::sealed(&self.root, v),
         })?;
         tx.commit()?;
-        Ok((db, Manifest::new(&self.id, kind, schema, records)?, files))
+        Ok(Snapshot {
+            db,
+            schema,
+            records,
+            files,
+            assistant_count,
+        })
+    }
+
+    pub fn readable_archive(
+        &self,
+        owner: &Credential,
+        selection: &BackupSelection,
+    ) -> Result<ReadableArchive> {
+        let Snapshot {
+            db,
+            schema,
+            records,
+            files,
+            ..
+        } = self.capture(owner, selection)?;
+        let manifest = Manifest::new(&self.id, Kind::Readable, schema, records)?;
+        ReadableArchive::prepare(&db, manifest, files)
     }
 
     pub fn export_readable(&self, owner: &Credential, new_dir: &Path) -> Result<()> {
-        let (db, manifest, files) = self.capture(owner, Kind::Readable)?;
-        readable::save(&db, manifest, files, new_dir)
+        self.readable_archive(owner, &BackupSelection::default())?
+            .save(new_dir)
     }
 
     pub fn recovery_sample(&self, owner: &Credential, new_dir: &Path) -> Result<Seal> {
-        let (_, mut manifest, files) = self.capture(owner, Kind::RecoverySample)?;
+        let Snapshot {
+            schema,
+            records,
+            files,
+            ..
+        } = self.capture(owner, &BackupSelection::default())?;
+        let mut manifest = Manifest::new(&self.id, Kind::RecoverySample, schema, records)?;
         Ok(package::save(new_dir, &mut manifest, &files)?.1)
     }
 
@@ -240,6 +273,6 @@ impl Restored {
 
     pub fn export_readable(&self, new_dir: &Path) -> Result<()> {
         let (_, manifest, files) = package::load(&self.root, &self.seal, Kind::ReadOnly)?;
-        readable::save(&self.db, manifest, files, new_dir)
+        ReadableArchive::prepare(&self.db, manifest, files)?.save(new_dir)
     }
 }

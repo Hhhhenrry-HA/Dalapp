@@ -26,7 +26,7 @@ fn tables() -> impl Iterator<Item = &'static str> {
         .chain(channels::PORTABLE_TABLES.iter().copied())
 }
 
-const LOCAL_TABLES:[&str;3]=["home","request_log","res_memory_undo"];
+const LOCAL_TABLES: [&str; 3] = ["home", "request_log", "res_memory_undo"];
 
 fn empty() -> Result<Connection> {
     let db = Connection::open_in_memory()?;
@@ -374,17 +374,28 @@ pub(super) fn verified_snapshot(
     files: &Files,
 ) -> Result<Connection> {
     let db = rebuild(id, fingerprint, records, files)?;
-    let mut expected = Files::new();
-    if collect(&db, &mut expected)? != *records {
-        return Err(Error::Storage);
-    }
-    super::validate::documents(&db, &mut expected, |name, _, _| {
+    verify_contents(&db, records, files, |name, _, _| {
         files.get(name).cloned().ok_or(Error::Content)
     })?;
+    Ok(db)
+}
+
+/// Use the same comparison for an in-memory projection and a reopened import.
+pub(super) fn verify_contents(
+    db: &Connection,
+    records: &Records,
+    files: &Files,
+    read: impl FnMut(&str, &str, Option<&crate::Version>) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut expected = Files::new();
+    if collect(db, &mut expected)? != *records {
+        return Err(Error::Storage);
+    }
+    super::validate::documents(db, &mut expected, read)?;
     if &expected != files {
         return Err(Error::Content);
     }
-    Ok(db)
+    Ok(())
 }
 
 fn rebuild_unlocked(

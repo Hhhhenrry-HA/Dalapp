@@ -46,5 +46,5 @@ mod service;
 #[cfg(any(windows, target_os = "linux"))]
 pub use service::{
     configure, configure_resource, create, discover_models, identify, open, remove,
-    remove_resource, serve, serve_local_model, shutdown,
+    remove_resource, restore_copy, serve, serve_local_model, shutdown,
 };

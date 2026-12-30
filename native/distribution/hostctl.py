@@ -17,7 +17,7 @@ import user_service as system
 
 # Local operations take input on stdin, never as command-line secrets.
 OFFLINE = ("configure-service", "remove-service", "configure-resource", "remove-resource",
-           "import-copy", "write-original", "export", "sample", "rebuild-indexes")
+           "import-copy", "write-original", "check-home", "export", "backup", "sample", "rebuild-indexes")
 
 
 def owner(user, action):

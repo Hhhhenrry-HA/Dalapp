@@ -480,6 +480,24 @@ impl Resident {
     pub fn readable(&self, new_dir: &Path) -> Result<()> {
         self.core.home.export_readable(&self.core.owner, new_dir)
     }
+    /// Only the platform chooses the private staging file. Release the JNI
+    /// slot before projecting data or writing the archive.
+    pub fn readable_exporter(
+        &self,
+    ) -> impl FnOnce(&dalapp_kernel::portable::BackupSelection, &Path) -> Result<()> + use<> {
+        let core = Arc::clone(&self.core);
+        move |selection, file| {
+            let archive = core.home.readable_archive(&core.owner, selection)?;
+            let output = std::fs::File::create_new(file)?;
+            if let Err(error) = dalapp_adapters::formats::write_readable(output, archive)
+                .and_then(|out| Ok(out.sync_all()?))
+            {
+                std::fs::remove_file(file)?;
+                return Err(error);
+            }
+            Ok(())
+        }
+    }
     /// Local host capability. Release the JNI slot before snapshotting or
     /// encrypting; never accept filesystem paths through a resident intent.
     pub fn backup_exporter(

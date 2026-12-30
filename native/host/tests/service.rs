@@ -25,6 +25,32 @@ fn one(action: &str, root: &Path) -> Value {
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     result.get("ok").unwrap().clone()
 }
+fn run_once(action: &str, root: &Path, value: &Value) -> Value {
+    use std::io::Write;
+    let mut child = command(action, root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(value.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if let Some(secret) = value["password"].as_str() {
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains(secret));
+        }
+        assert_eq!(output.status.success(), result.get("ok").is_some());
+    }
+    result
+}
+#[path = "service/backup.rs"]
+mod backup;
 #[path = "service/connect.rs"]
 mod connect;
 #[path = "service/model.rs"]

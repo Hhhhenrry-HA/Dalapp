@@ -11,18 +11,8 @@ pub(crate) const MAX_BYTES: usize = 20 * 1024 * 1024;
 // Check the exact private copy that is hashed and handed to the draft.
 // A content provider can return different bytes on each open.
 fn sensitive(bytes: &[u8]) -> bool {
-    if crate::portable::backup_prefix(bytes) || bytes.starts_with(b"openssh-key-v1\0") {
+    if crate::portable::private_archive(bytes) || bytes.starts_with(b"openssh-key-v1\0") {
         return true;
-    }
-    if bytes.starts_with(b"PK\x03\x04") && bytes.len() >= 30 {
-        let size = usize::from(u16::from_le_bytes([bytes[26], bytes[27]]));
-        let first = bytes.get(30..30 + size);
-        // Original Android backup exports (including the encrypted variant).
-        return first == Some(&b"dalapp-aes-gcm-v1"[..])
-            || first == Some(&b"manifest.json"[..])
-                && [b"conversations.json".as_slice(), b"assistant_home.json"]
-                    .iter()
-                    .any(|entry| bytes.windows(entry.len()).any(|s| s == *entry));
     }
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
     head.trim_start_matches('\u{feff}').lines().any(|line| {
@@ -245,6 +235,9 @@ pub(crate) fn store_at(
         let hash = digest(&bytes);
         if bytes.len() != item.size_bytes || hash != item.sha256 {
             return Err(Error::Content);
+        }
+        if crate::portable::private_archive(&bytes) {
+            return Err(Error::Denied);
         }
         if classify(&item.name, &item.mime_type) != item.kind {
             return Err(Error::Invalid);
@@ -549,9 +542,14 @@ impl Home {
         let mut hash = Sha256::new();
         let mut buf = [0u8; 32 * 1024];
         let mut remaining = item.size_bytes;
-        if shared {
+        let first = remaining.min(buf.len());
+        file.read_exact(&mut buf[..first])?;
+        let prefix = &buf[..first];
+        if shared || crate::portable::manifest_first(prefix) {
             let mut bytes = Vec::with_capacity(remaining);
-            file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+            bytes.extend_from_slice(prefix);
+            file.take((remaining - first + 1) as u64)
+                .read_to_end(&mut bytes)?;
             if bytes.len() != remaining {
                 return Err(Error::Content);
             }
@@ -561,6 +559,11 @@ impl Home {
             item.sha256 = digest(&bytes);
             return Ok(item);
         }
+        if crate::portable::private_archive(prefix) {
+            return Err(Error::Denied);
+        }
+        hash.update(prefix);
+        remaining -= first;
         loop {
             let count = file.read(&mut buf)?;
             if count == 0 {

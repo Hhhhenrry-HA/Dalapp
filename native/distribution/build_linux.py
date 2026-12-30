@@ -20,7 +20,7 @@ TARGETS = {arch: target.triple for arch, target in r.TARGETS.items()}
 MAX_INPUT = 64 * 1024 * 1024
 READY = "ready"
 INSTALLER = ("hostctl.py", "layout.py", "release.py", "linux_runtime.py", "user_service.py",
-             "dalapp-host.service.in", "family.py", "README.md")
+             "dalapp-host.service.in", "family.py", "owner_archive.py", "README.md")
 RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 

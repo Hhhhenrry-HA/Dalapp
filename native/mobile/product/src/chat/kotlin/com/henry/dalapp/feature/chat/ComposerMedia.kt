@@ -29,6 +29,7 @@ import kotlinx.serialization.json.put
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.integration.assistantDeviceUnlocked
 import com.henry.dalapp.mobile.PhoneHome
+import com.henry.dalapp.mobile.bindingCode
 import java.io.File
 import java.io.InputStream
 import java.util.UUID
@@ -115,8 +116,9 @@ internal fun rememberComposerMedia(draft: EditorDraft, leave: () -> Unit): Compo
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                draft.error = R.string.composer_retry_attachment_capture
+            } catch (e: Exception) {
+                draft.error = if (e.bindingCode() == "denied") R.string.integration_incoming_sensitive
+                    else R.string.composer_retry_attachment_capture
             } finally {
                 if (capture != null && !capture.delete()) draft.error = R.string.resident_failed
                 draft.importing = false

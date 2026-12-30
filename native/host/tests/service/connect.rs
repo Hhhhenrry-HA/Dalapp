@@ -125,22 +125,6 @@ fn wait(mut read: impl FnMut() -> Value, matched: impl Fn(&Value) -> bool) -> Va
     }
 }
 
-fn run_once(action: &str, root: &Path, value: &Value) -> Value {
-    let mut child = command(action, root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(value.to_string().as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
 fn setting(home: &str, service: &str, revision: i64, port: u16, key: &str) -> Value {
     json!({"home":home,"service":service,"revision":revision,
         "models":[{"name":"m","window":65536,"reserve":256,"tools":false,"reasoning":false}],

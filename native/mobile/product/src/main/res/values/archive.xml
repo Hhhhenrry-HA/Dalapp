@@ -1,8 +1,14 @@
 <resources>
     <string name="archive_title">备份与恢复</string>
+    <string name="archive_selection">导出哪些资料</string>
     <string name="archive_export">导出加密备份</string>
-    <string name="archive_scope">包含所选好友的资料、私聊和聊天附件。连接密码、服务密钥和本机草稿留在此设备。</string>
-    <string name="archive_resources">记忆、技能、项目文件和外貌图</string>
+    <string name="archive_readable">导出可读副本</string>
+    <string name="archive_readable_warning">所选资料将存为未加密的 ZIP，拿到文件的人都能阅读。请保存在私人位置。换机恢复请用加密备份。</string>
+    <string name="archive_readable_saved">已保存并核对。解压后打开 history.txt 阅读。</string>
+    <string name="archive_readable_failed">未能核对可读副本。请检查存储空间，换一个能读写的位置重新导出。这次生成的 ZIP 可能不完整。</string>
+    <string name="archive_readable_retry">请重新选择要导出的资料和保存位置。</string>
+    <string name="archive_scope">包含我的资料、所选好友的资料、私聊和聊天附件。连接密码、服务密钥和本机草稿留在此设备。</string>
+    <string name="archive_resources">记忆、技能、项目文件和外貌图（含共享资料）</string>
     <string name="archive_channels">群聊、分身、委托和定时任务</string>
     <string name="archive_partial">多人记录需要完整的参与者。选择全部好友后可一同备份。</string>
     <string name="archive_all">全部好友</string>
@@ -24,7 +30,10 @@
     <string name="archive_confirm_remove">移除 %1$s 恢复的副本？当前聊天和你保存的备份文件都会保留。</string>
     <string name="archive_changed">当前列表已变化，请重新读取后再选。</string>
     <string name="archive_retry_selection">页面已重新打开。请重新输入备份密码并选择文件。</string>
-    <string name="archive_damaged">请检查密码，并确认选中了完整的 Dalapp 加密备份。</string>
+    <string name="archive_damaged">恢复失败。请检查密码和可用空间，并确认选中了完整的 Dalapp 加密备份。</string>
+    <string name="archive_import_limit">这份备份太大，无法导入。请保留原件，在原设备分次导出。</string>
+    <string name="archive_export_failed">未能核对备份。请保留原件，检查存储空间，换一个能读写的位置重新导出。</string>
+    <string name="archive_refresh">副本已保存。请重新读取列表，无需再次导入。</string>
     <string name="archive_limit">备份内容过大，请缩小导出范围。</string>
     <string name="archive_busy">正在处理其他操作，请稍后再试。</string>
     <string name="archive_failed">操作未完成。请检查可用空间和文件位置后重试。</string>

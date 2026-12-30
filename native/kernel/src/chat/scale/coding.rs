@@ -164,45 +164,80 @@ fn seed(home: &Home, target: &Target, group: &Group, cycles: i64) -> Result<[i64
     Ok(middle)
 }
 
-fn timed<T>(label: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
-    let start = Instant::now();
-    let value = action()?;
-    let elapsed = start.elapsed();
-    // Sample outside the timer. Run each size in its own process: the
-    // high-water mark includes seeding, RSS is sampled with the result live.
-    if std::env::var_os("DALAPP_CODING_DAYS").is_some() {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        for line in fs::read_to_string("/proc/self/status")?
-            .lines()
-            .filter(|s| s.starts_with("VmHWM:") || s.starts_with("VmRSS:"))
-        {
-            println!("{label}: {line}");
-        }
-        #[cfg(windows)]
-        {
-            let stats=std::process::Command::new("powershell.exe")
+struct Measurements {
+    bytes: u64,
+    samples: Vec<serde_json::Value>,
+}
+
+impl Measurements {
+    fn begin(root: &std::path::Path, events: i64) -> Result<Self> {
+        let bytes = fs::metadata(root.join(crate::home::DB))?.len();
+        println!("events={events} bytes={bytes}");
+        Ok(Self {
+            bytes,
+            samples: Vec::new(),
+        })
+    }
+
+    fn timed<T>(&mut self, label: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let value = action()?;
+        let elapsed = start.elapsed();
+        let mut sample = json!({"operation":label, "elapsed_ns":elapsed.as_nanos()});
+        // Sample outside the timer. Run each size in its own process: the
+        // high-water mark includes seeding, RSS is sampled with the result live.
+        if std::env::var_os("DALAPP_CODING_DAYS").is_some() {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            for line in fs::read_to_string("/proc/self/status")?
+                .lines()
+                .filter(|s| s.starts_with("VmHWM:") || s.starts_with("VmRSS:"))
+            {
+                let (field, value) = line.split_once(':').ok_or(crate::Error::Content)?;
+                let kb = value
+                    .trim()
+                    .strip_suffix(" kB")
+                    .ok_or(crate::Error::Content)?
+                    .parse::<u64>()
+                    .map_err(|_| crate::Error::Content)?;
+                sample[if field == "VmHWM" {
+                    "process_peak_bytes"
+                } else {
+                    "working_set_bytes"
+                }] = json!(kb * 1024);
+                println!("{label}: {line}");
+            }
+            #[cfg(windows)]
+            {
+                let stats=std::process::Command::new("powershell.exe")
                 .args(["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command"])
                 .arg(format!("Get-Process -Id {} | Select-Object WorkingSet64,PeakWorkingSet64 | ConvertTo-Json -Compress", std::process::id()))
                 .output()?;
-            if !stats.status.success() {
-                return Err(crate::Error::Io(std::io::Error::other(
-                    String::from_utf8_lossy(&stats.stderr).into_owned(),
-                )));
+                if !stats.status.success() {
+                    return Err(crate::Error::Io(std::io::Error::other(
+                        String::from_utf8_lossy(&stats.stderr).into_owned(),
+                    )));
+                }
+                let memory: serde_json::Value =
+                    serde_json::from_slice(&stats.stdout).map_err(|_| crate::Error::Content)?;
+                sample["working_set_bytes"] = memory["WorkingSet64"].clone();
+                sample["process_peak_bytes"] = memory["PeakWorkingSet64"].clone();
+                println!("{label}: {}", String::from_utf8_lossy(&stats.stdout).trim());
             }
-            println!("{label}: {}", String::from_utf8_lossy(&stats.stdout).trim());
         }
+        self.samples.push(sample);
+        println!("{label}={elapsed:?}");
+        Ok(value)
     }
-    println!("{label}={elapsed:?}");
-    Ok(value)
-}
 
-fn finish(root: &std::path::Path, scenario: &str, events: i64) -> Result<()> {
-    clean(root)?;
-    if let Some(path) = std::env::var_os("DALAPP_CODING_RECEIPT") {
-        let receipt = json!({"scenario": scenario, "events": events});
-        fs::write(path, receipt.to_string())?;
+    fn finish(self, root: &std::path::Path, scenario: &str, events: i64) -> Result<()> {
+        clean(root)?;
+        if let Some(path) = std::env::var_os("DALAPP_CODING_RECEIPT") {
+            let receipt = json!({"scenario": scenario, "events": events, "archive_bytes":self.bytes,
+              "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"samples": self.samples});
+            fs::write(path, receipt.to_string())?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 // Four visible events in each private turn. Keep the same active suffix at
@@ -245,13 +280,10 @@ fn private_coding_window() -> Result<()> {
     }
     drop(home);
     let events = turns * 4;
-    println!(
-        "private events={events} bytes={}",
-        fs::metadata(root.join(crate::home::DB))?.len()
-    );
-    let h = timed("reopen", || Home::open(&root, &key))?;
-    let page = timed("open", || h.timeline(&key, &t, "", None, PAGE))?;
-    let older = timed("page", || {
+    let mut metrics = Measurements::begin(&root, events)?;
+    let h = metrics.timed("reopen", || Home::open(&root, &key))?;
+    let page = metrics.timed("open", || h.timeline(&key, &t, "", None, PAGE))?;
+    let older = metrics.timed("page", || {
         h.timeline(&key, &t, "", page.next.as_ref(), PAGE)
     })?;
     assert!(older.turns[0].seq < page.turns.last().unwrap().seq);
@@ -261,30 +293,32 @@ fn private_coding_window() -> Result<()> {
         ("internal_trace", 0),
     ] {
         assert_eq!(
-            timed(needle, || h.find_messages(
-                &key,
-                &JournalScope::Private { target: t.clone() },
-                needle,
-                None,
-                PAGE
-            ))?
-            .hits
-            .len(),
+            metrics
+                .timed(needle, || h.find_messages(
+                    &key,
+                    &JournalScope::Private { target: t.clone() },
+                    needle,
+                    None,
+                    PAGE
+                ))?
+                .hits
+                .len(),
             count
         );
     }
-    let idle = timed("idle seek", || {
-        h.next_idle(&key, &[("local", 1)], |_| false)
-    })?
-    .ok_or(crate::Error::Missing)?;
+    let idle = metrics
+        .timed("idle seek", || {
+            h.next_idle(&key, &[("local", 1)], |_| false)
+        })?
+        .ok_or(crate::Error::Missing)?;
     assert_eq!(idle.target, t);
-    let jobs = timed("memory seek", || h.memory_jobs(&key))?;
+    let jobs = metrics.timed("memory seek", || h.memory_jobs(&key))?;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].assistant, t.assistant);
     assert_eq!(jobs[0].thread, None);
     assert_eq!(Some(jobs[0].through), pending);
     assert_eq!(page.checkpoint.map(|mark| mark.through), pending);
-    let receipt = timed("send", || {
+    let receipt = metrics.timed("send", || {
         h.submit_chat_checked(
             &key,
             &Submission {
@@ -301,7 +335,7 @@ fn private_coding_window() -> Result<()> {
     })?;
     assert!(matches!(receipt, Receipt::Admitted { .. }));
     drop(h);
-    finish(&root, "private", events)
+    metrics.finish(&root, "private", events)
 }
 
 #[test]
@@ -319,25 +353,22 @@ fn coding_history_window() -> Result<()> {
     let [private, work, post] = seed(&home, &t, &group, cycles)?;
     drop(home);
     let events = cycles * 10;
-    println!(
-        "events={events} bytes={}",
-        fs::metadata(root.join(crate::home::DB))?.len()
-    );
-    let h = timed("reopen", || Home::open(&root, &key))?;
-    timed("messages", || h.inbox(&key))?;
-    let first = timed("private", || h.timeline(&key, &t, "", None, PAGE))?;
-    let jobs = timed("jobs", || h.work_list(&key, &t, None, PAGE))?;
+    let mut metrics = Measurements::begin(&root, events)?;
+    let h = metrics.timed("reopen", || Home::open(&root, &key))?;
+    metrics.timed("messages", || h.inbox(&key))?;
+    let first = metrics.timed("private", || h.timeline(&key, &t, "", None, PAGE))?;
+    let jobs = metrics.timed("jobs", || h.work_list(&key, &t, None, PAGE))?;
     let thread = jobs[0].id;
-    let job = timed("work", || h.work_page(&key, &t, thread, None, PAGE))?;
-    let public = timed("group", || h.group_page(&key, &group, None, "", PAGE))?;
-    timed("group activity", || h.group_activity(&key, group.id))?;
-    let older = timed("private page", || {
+    let job = metrics.timed("work", || h.work_page(&key, &t, thread, None, PAGE))?;
+    let public = metrics.timed("group", || h.group_page(&key, &group, None, "", PAGE))?;
+    metrics.timed("group activity", || h.group_activity(&key, group.id))?;
+    let older = metrics.timed("private page", || {
         h.timeline(&key, &t, "", first.next.as_ref(), PAGE)
     })?;
-    let earlier = timed("work page", || {
+    let earlier = metrics.timed("work page", || {
         h.work_page(&key, &t, thread, job.next, PAGE)
     })?;
-    let previous = timed("group page", || {
+    let previous = metrics.timed("group page", || {
         h.group_page(&key, &group, Some(public[0].id), "", PAGE)
     })?;
     assert!(older.turns[0].seq < first.turns.last().unwrap().seq);
@@ -351,25 +382,25 @@ fn coding_history_window() -> Result<()> {
     };
     let room = JournalScope::Group { room: group.id };
     for (scope, expected) in [(&direct, private), (&worker, work), (&room, post)] {
-        let result = timed("scoped lookup", || {
+        let result = metrics.timed("scoped lookup", || {
             h.find_messages(&key, scope, MARKER, None, PAGE)
         })?;
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.hits[0].seq, expected);
     }
-    let at = timed("jump private", || {
+    let at = metrics.timed("jump private", || {
         h.locate_turn(&key, &t, private, first.revision, PAGE)
     })?;
     assert!(at.turns.iter().any(|x| x.seq == private));
-    let at = timed("jump work", || h.locate_work(&key, &t, thread, work, PAGE))?;
+    let at = metrics.timed("jump work", || h.locate_work(&key, &t, thread, work, PAGE))?;
     assert!(at.turns.iter().any(|x| x.seq == work));
     assert!(h.locate_work(&key, &t, thread, private, PAGE).is_err());
-    let at = timed("jump group", || h.locate_post(&key, group.id, post, PAGE))?;
+    let at = metrics.timed("jump group", || h.locate_post(&key, group.id, post, PAGE))?;
     assert!(at.iter().any(|x| x.id == post));
     let all = JournalScope::All;
-    let page = timed("all first", || h.find_messages(&key, &all, MARKER, None, 2))?;
+    let page = metrics.timed("all first", || h.find_messages(&key, &all, MARKER, None, 2))?;
     assert!(page.next.is_some());
-    let next = timed("all next", || {
+    let next = metrics.timed("all next", || {
         h.find_messages(&key, &all, MARKER, page.next, 2)
     })?;
     let addresses = page
@@ -384,21 +415,21 @@ fn coding_history_window() -> Result<()> {
     );
     assert_eq!(page.hits.len() + next.hits.len(), 3);
     assert!(next.next.is_none());
-    let common = timed("tool results", || {
+    let common = metrics.timed("tool results", || {
         h.find_messages(&key, &all, "tool_result_only", None, PAGE)
     })?;
     assert_eq!(common.hits.len(), PAGE);
-    let hidden = timed("no hit", || {
+    let hidden = metrics.timed("no hit", || {
         h.find_messages(&key, &all, "internal_trace", None, PAGE)
     })?;
     assert!(hidden.hits.is_empty());
 
     let installed = &[("local", 1)];
-    let posted = timed("post group", || {
+    let posted = metrics.timed("post group", || {
         h.post_to_group(&key, &group, "post", "progress", &[])
     })?;
     assert!(posted > public.last().unwrap().id);
-    let resumed = timed("continue work", || {
+    let resumed = metrics.timed("continue work", || {
         h.continue_work(
             &key,
             &t,
@@ -418,7 +449,7 @@ fn coding_history_window() -> Result<()> {
         )
     })?;
     assert!(resumed > job.work.run);
-    let receipt = timed("send private", || {
+    let receipt = metrics.timed("send private", || {
         h.submit_chat_checked(
             &key,
             &Submission {
@@ -435,5 +466,5 @@ fn coding_history_window() -> Result<()> {
     })?;
     assert!(matches!(receipt, Receipt::Admitted { .. }));
     drop(h);
-    finish(&root, "mixed", events)
+    metrics.finish(&root, "mixed", events)
 }

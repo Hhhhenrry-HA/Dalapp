@@ -105,7 +105,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .args(["/silent", "/install"])
                 .status()?;
             if !result.success() || tauri::webview_version().is_err() {
-                return Err(io::ErrorKind::Unsupported.into());
+                return Err(io::Error::from(io::ErrorKind::Unsupported).into());
             }
         }
         return Ok(());

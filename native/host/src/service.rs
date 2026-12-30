@@ -4,7 +4,7 @@ use super::{connections, http, local, resources};
 use dalapp_kernel::{Credential, Error, Home, Result};
 use dalapp_resident::{Connection, PROTOCOL, Ports, Resident};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{fs, path::Path};
 
 const HOME: &str = "home";
 
@@ -12,6 +12,50 @@ pub fn create(root: &Path) -> Result<String> {
     let key = local::initialize(root)?;
     let home = Home::create(&root.join(HOME), &key)?;
     Ok(home.identity(&key)?.to_owned())
+}
+
+/// A new local owner and a new home. Neither the old service nor its
+/// credentials, bindings or registration are needed for recovery.
+pub fn restore_copy(
+    root: &Path,
+    backup: dalapp_kernel::portable::PreparedBackup,
+) -> Result<dalapp_kernel::portable::ImportSummary> {
+    if root.try_exists()? {
+        return Err(Error::Conflict);
+    }
+    // initialize exclusively creates the private root. Only after it succeeds
+    // do we own this directory. A crash before publication has no "home".
+    let key = local::initialize(root)?;
+    let staged = root.join("partial");
+    let publish = || -> Result<_> {
+        let (copy, report) = backup.restore(&staged, &key)?;
+        // The kernel has reopened and checked every record and file. Prove
+        // that the credential persisted by this OS can open that same copy.
+        if copy.identity(&local::unlock(root)?)? != report.imported_home {
+            return Err(Error::Storage);
+        }
+        drop(copy);
+        #[cfg(unix)]
+        fs::File::open(&staged)?.sync_all()?;
+        fs::rename(&staged, root.join(HOME))?;
+        Ok(report)
+    };
+    let report = match publish() {
+        Ok(value) => value,
+        Err(error) => {
+            fs::remove_dir_all(root)?;
+            return Err(error);
+        }
+    };
+    // A lost durability acknowledgement after publication must not erase a
+    // readable home. The owner can check its identity and export it offline.
+    #[cfg(unix)]
+    for dir in [root, root.parent().ok_or(Error::Invalid)?] {
+        fs::File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error::Unconfirmed)?;
+    }
+    Ok(report)
 }
 
 /// Offline, exclusive access for a trusted platform's registration or export.

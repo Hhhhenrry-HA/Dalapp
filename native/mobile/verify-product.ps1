@@ -51,7 +51,7 @@ try {
 }
 
 $linuxInputs = @{}
-if ($env:DALAPP_VERIFY_TARGET -eq 'vps-candidate') {
+if ($env:DALAPP_VERIFY_TARGET -in 'vps-candidate','joint-candidate') {
     $pair = Join-Path $env:RUNNER_TEMP 'dalapp-linux'
     $linuxInputs.LinuxApkRoot = Join-Path $pair 'apk'
     $linuxInputs.LinuxManifestSha256 = $env:DALAPP_LINUX_MANIFEST
@@ -72,4 +72,21 @@ foreach ($report in $reports) {
     if (!$suite -or [int]$suite.tests -eq 0 -or [int]$suite.skipped -or [int]$suite.failures -or [int]$suite.errors) {
         throw "Incomplete Android candidate journey: $($report.Name)"
     }
+}
+
+if ($env:DALAPP_VERIFY_TARGET -eq 'joint-candidate') {
+    $sample = Get-Content -Raw -LiteralPath (Join-Path $env:DALAPP_INTEROP 'sample.json') | ConvertFrom-Json
+    $result = Get-Content -Raw -LiteralPath (Join-Path $env:DALAPP_INTEROP 'mobile.json') | ConvertFrom-Json -AsHashtable
+    $frontends = @(Get-ChildItem -LiteralPath (Join-Path $pair 'evidence') -Filter 'service-*.json' | ForEach-Object {
+        (Get-Content -Raw -LiteralPath $_.FullName | ConvertFrom-Json).frontend
+    })
+    if ($frontends.Count -ne 2 -or ($frontends -cne $sample.frontend) -or
+        $result.archive_sha256 -cne $sample.receipt.archive_sha256 -or !$result.home) {
+        throw 'Different Linux and Android recovery fixtures'
+    }
+    $apks = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'target/android-package/*/dalapp-product-unsigned-aligned.apk') -File)
+    if ($apks.Count -ne 1) { throw 'Expected one inspected APK' }
+    $result.frontend = $sample.frontend
+    $result.apk = @{ bytes = $apks[0].Length; sha256 = (Get-FileHash -LiteralPath $apks[0].FullName).Hash.ToLowerInvariant() }
+    "report=$($result | ConvertTo-Json -Compress -Depth 3)" | Out-File -Encoding utf8 -Append $env:GITHUB_OUTPUT
 }

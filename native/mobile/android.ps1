@@ -225,9 +225,13 @@ if ($Product) {
     }
 }
 $zipalign = Join-Path $toolsDir 'zipalign.exe'
+$packagedManifest = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/packaged_manifests/release/processReleaseManifestForPackage/AndroidManifest.xml"
+[xml]$packaged = Get-Content -Raw -Encoding utf8 -LiteralPath $packagedManifest
+$extract = $packaged.manifest.application.GetAttribute('extractNativeLibs', 'http://schemas.android.com/apk/res/android')
+$expectedExtraction = ([bool]$ProxyArchive).ToString().ToLowerInvariant()
+if ($extract -cne $expectedExtraction) { throw 'Native library loading mode does not match the selected package' }
 if ($ProxyArchive) {
-    # AGP extracts installed native executables in this mode, so it no longer
-    # pads the stored ZIP entries itself. Align once, before signing anything.
+    # Align any remaining stored entries before signing.
     & $zipalign -P 16 4 $built[0].FullName $apk
 } else {
     Copy-Item -LiteralPath $built[0].FullName -Destination $apk
@@ -252,11 +256,6 @@ foreach ($triple in $abis.Keys) {
         Assert-AndroidElf $headers $abis[$triple] "$abi/libmihomo.so"
     }
 }
-foreach ($lib in $payloadEntries | Where-Object Name -like 'lib/*') {
-    $entry = [regex]::Escape($lib.Name)
-    # A compressed .so also passes zipalign, but cannot be mapped with extractNativeLibs=false.
-    if (!($alignment -match "\s${entry} \(OK\)\s*$")) { throw "Missing stored, aligned native library: $entry" }
-}
 $actual = [IO.Compression.ZipFile]::OpenRead($apk)
 try {
     # WorkManager / Compose may add baseline profiles, not host payloads.
@@ -265,6 +264,15 @@ try {
     foreach ($source in $payloadEntries) {
         $entries = @($assets | Where-Object { $_.FullName -ceq $source.Name })
         if ($entries.Count -ne 1 -or $entries[0].Length -ne $source.Size) { throw 'Invalid APK asset entry' }
+        if ($source.Name -like 'lib/*') {
+            if ($ProxyArchive) {
+                if ($entries[0].CompressedLength -ge $source.Size) { throw "Expected compressed library: $($source.Name)" }
+            } else {
+                # Direct loading requires both a stored entry and 16 KiB alignment.
+                $entry = [regex]::Escape($source.Name)
+                if (!($alignment -match "\s${entry} \(OK\)\s*$")) { throw "Missing stored, aligned native library: $entry" }
+            }
+        }
         $stream = $entries[0].Open()
         try { Assert-AssetBytes $stream $source.Size $source.Sha256 } finally { $stream.Dispose() }
     }

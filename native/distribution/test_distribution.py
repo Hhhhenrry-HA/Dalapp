@@ -180,20 +180,22 @@ class Offline(unittest.TestCase):
     def test_release_requires_two_live_receipts_bound_to_the_manifest(self):
         folder = self.input / "evidence"
         folder.mkdir()
-        receipt = dict(manifest=self.pin, runtime=True, ready_peer=True, enabled_with_linger=True,
+        receipt = dict(manifest=self.pin, frontend="a" * 64, runtime=True, ready_peer=True, enabled_with_linger=True,
                        refused_live_replacement=True, graceful_exit=True, restarted_after_crash=True,
-                       retained_assistant_after_reinstall=True)
+                       retained_assistant_after_reinstall=True, isolated_restore=True, web_portal=True)
         (folder / "one").write_bytes(r.canonical(dict(receipt, arch="amd64")))
         with self.assertRaises(r.Invalid):
             r.verify_evidence(folder, self.pin)
         other = dict(receipt, arch="arm64")
         for invalid in (dict(other, arch="amd64"), dict(other, manifest="f" * 64),
-                        dict(other, restarted_after_crash=False)):
+                        dict(other, frontend="b" * 64), dict(other, frontend=""),
+                        dict(other, restarted_after_crash=False), dict(other, isolated_restore=False),
+                        dict(other, web_portal=False)):
             (folder / "two").write_bytes(r.canonical(invalid))
             with self.assertRaises(r.Invalid):
                 r.verify_evidence(folder, self.pin)
         (folder / "two").write_bytes(r.canonical(other))
-        r.verify_evidence(folder, self.pin)
+        self.assertEqual(r.verify_evidence(folder, self.pin), receipt["frontend"])
 
     # An old writer may answer during a switch. Accept only the same live
     # process and the same home before and after the identity handshake.

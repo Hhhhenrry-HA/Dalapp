@@ -203,20 +203,26 @@ def verify_assets(apk_root, pin):
 
 def verify_evidence(evidence, pin):
     checks = {"runtime", "ready_peer", "enabled_with_linger", "refused_live_replacement",
-              "graceful_exit", "restarted_after_crash", "retained_assistant_after_reinstall"}
+              "graceful_exit", "restarted_after_crash", "retained_assistant_after_reinstall",
+              "isolated_restore", "web_portal"}
     seen = set()
+    frontend = None
     for report in unsymlinked_dir(evidence).iterdir():
         raw = read_file(report, MAX_MANIFEST)
         try:
             value = json.loads(raw)
         except ValueError:
             raise Invalid("EVIDENCE_FORMAT") from None
-        require(isinstance(value, dict) and set(value) == {"arch", "manifest", *checks}
+        require(isinstance(value, dict) and set(value) == {"arch", "manifest", "frontend", *checks}
                 and canonical(value) == raw and value["manifest"] == pin
                 and isinstance(value["arch"], str) and value["arch"] in TARGETS
                 and value["arch"] not in seen and all(value[key] is True for key in checks), "EVIDENCE")
+        require(isinstance(value["frontend"], str) and SHA256.fullmatch(value["frontend"])
+                and frontend in (None, value["frontend"]), "FRONTEND_MISMATCH")
+        frontend = value["frontend"]
         seen.add(value["arch"])
     require(seen == set(TARGETS), "EVIDENCE_TARGETS")
+    return frontend
 
 
 def main():

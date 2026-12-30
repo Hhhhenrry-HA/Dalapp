@@ -2,6 +2,10 @@ name: Linux host candidate
 
 on:
   workflow_call:
+    inputs:
+      joint:
+        type: boolean
+        default: false
     outputs:
       manifest:
         value: ${{ jobs.assemble.outputs.manifest }}
@@ -81,7 +85,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          path: ${{ runner.temp }}/dalapp-native
+          name: amd64
+          path: ${{ runner.temp }}/dalapp-native/amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: arm64
+          path: ${{ runner.temp }}/dalapp-native/arm64
       - id: combine
         name: Verify source, lock, vendor, architecture and both build receipts
         run: python3 -E -s -B native/distribution/build_linux.py pair --assemble "$RUNNER_TEMP/dalapp-native"
@@ -109,6 +118,15 @@ jobs:
         with:
           name: linux-staging
           path: ${{ runner.temp }}/dalapp-stage
+      - name: Prepare the isolated browser and Android QR reader
+        if: inputs.joint && runner.arch == 'X64'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/web-acceptance"
+          "$RUNNER_TEMP/web-acceptance/bin/pip" install --disable-pip-version-check playwright==1.55.0
+          echo "$RUNNER_TEMP/web-acceptance/bin" >> "$GITHUB_PATH"
+          reader=$(python3 -c 'import tomllib; print(tomllib.load(open("gradle/libs.versions.toml","rb"))["libraries"]["zxing-core"]["version"])')
+          curl -fsSL --retry 3 "https://repo.maven.apache.org/maven2/com/google/zxing/core/$reader/core-$reader.jar" -o "$RUNNER_TEMP/zxing.jar"
+          echo "71de5d89341b5fcf5dd89da7f44e84d825d0e084cdf3ec77c9abe26b0f0ceb13  $RUNNER_TEMP/zxing.jar" | sha256sum -c -
       - name: Prepare the disposable runner's user manager
         id: user_manager
         run: python3 -E -s -B native/distribution/verify_live.py prepare
@@ -116,6 +134,7 @@ jobs:
         run: >-
           python3 -E -s -B native/distribution/verify_live.py accept
           "$RUNNER_TEMP/dalapp-stage/apk" "$DALAPP_MANIFEST" "$RUNNER_TEMP/service-$RUNNER_ARCH.json"
+          ${{ inputs.joint && '--joint' || '' }}
       - name: Restore the runner account's previous linger setting
         if: always() && steps.user_manager.outputs.restore_linger == 'true'
         run: sudo -n loginctl disable-linger "$(id -u)"
@@ -125,6 +144,24 @@ jobs:
           path: ${{ runner.temp }}/service-${{ runner.arch }}.json
           if-no-files-found: error
           retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: inputs.joint && runner.arch == 'X64'
+        with:
+          name: linux-synthetic-backup-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/exchange/sample.dalappbk
+            ${{ runner.temp }}/exchange/sample.json
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: inputs.joint && runner.arch == 'X64'
+        with:
+          name: web-candidate-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/web-chat.png
+            ${{ runner.temp }}/web-reopened.png
+          if-no-files-found: error
+          retention-days: 3
 
   deliver:
     needs: [assemble, service]

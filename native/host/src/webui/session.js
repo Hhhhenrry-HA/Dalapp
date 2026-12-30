@@ -1,12 +1,13 @@
 import { $, h, closeModal, notice } from './view.js';
-import { auth, message } from './strings.js';
+import { auth, message, pc } from './strings.js';
 
 const version = document.querySelector('meta[name="dalapp-ui"]').getAttribute('content');
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const prefix = 'dalapp.desk.';
 let grantId = '',
   scope = '',
-  locked = false;
+  locked = false,
+  local = false;
 
 function clearScenes(keep = '', remove = prefix) {
   try {
@@ -25,7 +26,7 @@ function lock(reason) {
   $('app').hidden = true;
   document.body.classList.remove('verifying');
   $('gate').hidden = false;
-  if (reason !== 'version') {
+  if (!local && reason !== 'version') {
     if (scope) clearScenes('', scope);
     $('text').value = '';
     for (const id of ['messages', 'artifact', 'roster', 'attachment', 'prefContents'])
@@ -37,7 +38,7 @@ function lock(reason) {
 async function post(path, body = {}) {
   if (locked) throw Error('expired');
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
+  const timer = setTimeout(() => controller.abort(), path === 'shell' ? 180000 : 25000);
   let status, reply;
   try {
     const response = await fetch('/api/' + path, {
@@ -58,7 +59,7 @@ async function post(path, body = {}) {
   }
   const hard = { 401: 'expired', 403: 'disabled', 409: 'version' }[status];
   if (hard || locked) {
-    if (hard) lock(hard);
+    if (hard) lock(local ? 'version' : hard);
     throw Error(hard || 'expired');
   }
   if (status === 413) throw Error('budget');
@@ -76,8 +77,10 @@ function promptLogin(note, label, run) {
 function draw({ qr, check }) {
   $('login').innerHTML =
     '<p>' + h(auth.wait) + '</p><canvas id="scan"></canvas><strong>' + h(check) + '</strong>';
-  const canvas = $('scan'),
-    scale = 6;
+  paintCode($('scan'), qr);
+}
+export function paintCode(canvas, qr) {
+  const scale = 6;
   canvas.width = canvas.height = (qr.length + 8) * scale;
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#fff';
@@ -120,6 +123,7 @@ export function connect() {
           promptLogin(start ? auth.ended : auth.intro, start ? auth.renew : auth.start, () => login(true));
           return;
         }
+        local = Boolean(session.desktop);
         grantId = session.grant.id;
         const key = prefix + session.home + '.' + grantId + '.';
         scope = key;
@@ -146,7 +150,8 @@ export function connect() {
           checking = true;
           try {
             const current = await post('session');
-            if (current?.grant?.id !== grantId || current.home !== session.home) return lock('expired');
+            if (current?.grant?.id !== grantId || current.home !== session.home)
+              return lock(local ? 'version' : 'expired');
             if (waiting && !document.hidden) {
               waiting = false;
               $('gate').hidden = true;
@@ -175,7 +180,8 @@ export function connect() {
         }, 30000);
         resolve({
           ...session,
-          host: location.host,
+          host: session.desktop ? pc.here : location.host,
+          shell: session.desktop ? (op, data = {}) => post('shell', { ...data, op }) : undefined,
           read,
           key,
           active: () => !locked,

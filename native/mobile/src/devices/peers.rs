@@ -8,7 +8,7 @@ mod sync;
 mod transfer;
 
 use super::{
-    Account, Editor, Pipe, Settings, field, installed_account, local_permission, ssh, vps,
+    Account, Editor, Pipe, Settings, field, installed_account, local_permission, pc, ssh, vps,
 };
 use dalapp_kernel::{Credential, Error, Result};
 use dalapp_resident::{Code, Envelope, Intent, PROTOCOL, Response};
@@ -41,16 +41,29 @@ fn issue(code: &str) -> Fault {
 fn ok(value: Value) -> Value {
     json!({"status":"ok","value":value})
 }
-fn id() -> Result<String> {
+pub(super) fn id() -> Result<String> {
     Ok(Credential::issue()?.key_bytes()[..16]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
 }
 
+enum Destination {
+    Ssh(Account),
+    Desktop(pc::Device),
+}
+impl Destination {
+    fn grant(&self) -> &vps::Grant {
+        match self {
+            Self::Ssh(a) => a.management.as_ref().expect("paired account"),
+            Self::Desktop(pc) => &pc.grant,
+        }
+    }
+}
+
 struct Link<'a, 'b, 'j, 'v> {
     settings: &'a mut Settings<'b, 'j, 'v>,
-    account: Account,
+    destination: Destination,
     seen: &'a Value,
     pipe: Option<Pipe>,
     cancel: &'a dyn Fn() -> bool,
@@ -58,18 +71,19 @@ struct Link<'a, 'b, 'j, 'v> {
 
 impl Link<'_, '_, '_, '_> {
     fn grant(&self) -> &vps::Grant {
-        self.account.management.as_ref().expect("paired account")
+        self.destination.grant()
     }
     fn book(&mut self) -> &mut Book {
-        &mut self
-            .account
-            .management
-            .as_mut()
-            .expect("paired account")
-            .book
+        match &mut self.destination {
+            Destination::Ssh(a) => &mut a.management.as_mut().expect("paired account").book,
+            Destination::Desktop(pc) => &mut pc.grant.book,
+        }
     }
     fn save(&mut self) -> Flow<()> {
-        Ok(vps::persist(self.settings, &self.account)?)
+        Ok(match &self.destination {
+            Destination::Ssh(a) => vps::persist(self.settings, a)?,
+            Destination::Desktop(pc) => pc.persist(self.settings)?,
+        })
     }
     fn route(&mut self, method: &str, data: &Value, read: bool) -> Flow {
         let frame = json!({"method":method,"secret":self.grant().secret,"home":self.grant().home,
@@ -81,12 +95,15 @@ impl Link<'_, '_, '_, '_> {
                 return Err(Error::Stale.into());
             }
             let result = (|| -> Result<Value> {
+                let account = match &mut self.destination {
+                    Destination::Desktop(pc) => {
+                        return pc.route(self.settings, &frame, self.cancel);
+                    }
+                    Destination::Ssh(account) => account,
+                };
                 if self.pipe.is_none() {
-                    let (pipe, status) = Pipe::manager(
-                        &self.settings.devices.0.network,
-                        &self.account,
-                        self.cancel,
-                    )?;
+                    let (pipe, status) =
+                        Pipe::manager(&self.settings.devices.0.network, account, self.cancel)?;
                     if status["status"] != "connected" {
                         return Ok(status);
                     }
@@ -248,6 +265,8 @@ impl Link<'_, '_, '_, '_> {
                         | "budget"
                         | "AUTH"
                         | "CHANGED"
+                        | "PC_IDENTITY"
+                        | "PC_OFFLINE"
                         | "INACTIVE"
                 )
             )
@@ -281,21 +300,36 @@ pub(super) fn request(
                 })
                 .unwrap_or(true)
     };
+    if req["windows"] == true && req["method"] != "collaborate" {
+        return pc::request(s, req, &cancel);
+    }
     let data = &req["data"];
     let result = if data["op"] == "guest" {
         family::guest(s, req, &cancel)
     } else {
-        let account = installed_account(&s.accounts, req)
-            .filter(|a| a.verified(req["account"].as_str().unwrap_or_default()))
-            .cloned()
-            .ok_or(Error::Stale)?;
-        if req["lan"] != true
-            && let Some(permission) = local_permission(&account.host)
-        {
-            return Ok(permission);
-        }
+        let destination = if req["windows"] == true {
+            let device = pc::selected(s, req)?;
+            if let Some(permission) = device.permission(req) {
+                return Ok(permission);
+            }
+            Destination::Desktop(device)
+        } else {
+            let account = installed_account(&s.accounts, req)
+                .filter(|a| a.verified(req["account"].as_str().unwrap_or_default()))
+                .cloned()
+                .ok_or(Error::Stale)?;
+            if req["lan"] != true
+                && let Some(permission) = local_permission(&account.host)
+            {
+                return Ok(permission);
+            }
+            if account.management.is_none() {
+                return Err(Error::Denied);
+            }
+            Destination::Ssh(account)
+        };
         let seen = &req["seen"];
-        let grant = account.management.as_ref().ok_or(Error::Denied)?;
+        let grant = destination.grant();
         if grant.home.is_empty()
             || seen["home"] != grant.home
             || seen["authorized"] != true
@@ -305,7 +339,7 @@ pub(super) fn request(
         }
         let mut link = Link {
             settings: s,
-            account,
+            destination,
             seen,
             pipe: None,
             cancel: &cancel,

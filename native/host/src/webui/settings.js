@@ -15,6 +15,7 @@ export function settings(ctx) {
     chat: ['桌面', 'keyboard', '聊天与快捷键', '输入 发送 按键 消息 预览 Enter Ctrl 搜索', chatPage],
     access: ['安全', 'shield', auth.sessions, '登录 授权 权限 会话 退出 浏览器 设备', accessPage],
   };
+  if (ctx.native) Object.assign(prefPages, ctx.native.pages);
   const systemNight = matchMedia('(prefers-color-scheme: dark)');
   const night = () => prefs.theme === 'night' || (prefs.theme === 'system' && systemNight.matches);
   const sendKey = () => (prefs.sendKey === 'enter' ? 'Enter' : 'Ctrl + Enter');
@@ -187,6 +188,7 @@ export function settings(ctx) {
     const [, , label, , render] = prefPages[prefPage];
     $('prefHeading').textContent = label;
     contents.innerHTML = render();
+    ctx.native?.page();
     contents.scrollTop = top;
     if (focus)
       contents
@@ -219,6 +221,7 @@ export function settings(ctx) {
   function close() {
     if (!shown()) return;
     $('prefs').hidden = true;
+    ctx.native?.pair.show();
     if ($('workScroll')) $('workScroll').scrollTop = snapshot[1] || 0;
     $('feed').scrollTop = snapshot[0];
     $('text').setSelectionRange(snapshot[2], snapshot[3]);
@@ -229,6 +232,7 @@ export function settings(ctx) {
         ? previousFocus
         : $('person');
     back?.focus({ preventScroll: true });
+    if (ctx.native) window.dispatchEvent(new Event('dalapp-preferences-closed'));
   }
   function command(verb, id) {
     switch (verb) {
@@ -240,6 +244,7 @@ export function settings(ctx) {
         return close();
       case 'pref-back':
         $('prefs').dataset.level = 'list';
+        ctx.native?.pair.show();
         $('prefList').querySelector('[aria-current]')?.focus();
         return;
       case 'clear-prefs-search':

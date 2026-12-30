@@ -5,6 +5,7 @@
 mod api;
 mod approvals;
 mod connect;
+pub mod desktop_link;
 pub use connect::{
     Auth, Connection, Dispatch, Http, HttpBody, HttpRequest, Saved, Setting, configure,
     discover_models, public_ip,

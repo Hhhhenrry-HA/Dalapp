@@ -1,24 +1,5 @@
 use super::*;
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Rights {
-    pub assistants: BTreeSet<String>,
-    pub send: bool,
-    pub stop: bool,
-    pub files: bool,
-    pub write: bool,
-    pub review: bool,
-    pub groups: bool,
-    pub tasks: bool,
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Grant {
-    pub id: String,
-    pub label: String,
-    pub expires: u64,
-    pub rights: Rights,
-}
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Access {
     pub origin: String,
@@ -233,18 +214,7 @@ impl Portal {
         }
         let id = random()?;
         let secret = random()?;
-        let qr = qrcodegen::QrCode::encode_text(
-            &format!("dalapp:web:1:{home}:{id}"),
-            qrcodegen::QrCodeEcc::Medium,
-        )
-        .map_err(|_| Error::Budget)?;
-        let rows: Vec<String> = (0..qr.size())
-            .map(|y| {
-                (0..qr.size())
-                    .map(|x| if qr.get_module(x, y) { '1' } else { '0' })
-                    .collect()
-            })
-            .collect();
+        let rows = matrix(&format!("dalapp:web:1:{home}:{id}"))?;
         pending.insert(
             id.clone(),
             Pending {

@@ -2,6 +2,7 @@
 //! requires an explicit account grant. Secrets stay out of tool definitions.
 pub(super) mod dsh;
 mod files;
+mod pc;
 mod peers;
 mod ssh;
 mod terminal;
@@ -534,7 +535,7 @@ impl Settings<'_, '_, '_> {
             return self.list(editor);
         }
         if op == "vps" {
-            if req["method"] == "collaborate" {
+            if req["method"] == "collaborate" || req["windows"] == true {
                 return peers::request(self, editor, req);
             }
             return vps::request(self, req);

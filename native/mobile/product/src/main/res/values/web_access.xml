@@ -7,14 +7,14 @@
     <string name="web_invalid_site">请输入完整的 HTTPS 网址，域名用小写，后面不要添加路径。</string>
     <string name="web_enable">启用网页访问</string>
     <string name="web_enable_note">请确认这是你管理的专用网址。只有在这台手机扫码并同意后，浏览器才能访问助手。</string>
-    <string name="web_offline">网页服务无法接收请求。请检查服务器并重启助手服务，已有授权仍可撤销。</string>
+    <string name="web_access_offline">网页服务无法接收请求。请检查服务器并重启助手服务，已有授权仍可撤销。</string>
     <string name="web_visit">在电脑浏览器打开上面的网址，点「手机扫码登录」，再用本机拍下二维码。</string>
     <string name="web_disable">关闭网页访问</string>
     <string name="web_disable_note">所有浏览器将失去权限，等待中的登录也会取消。服务器上的任务继续运行。</string>
     <string name="web_scan">扫码登录</string>
     <string name="web_camera">相机打不开，请检查系统相机后再试。</string>
-    <string name="web_cancelled">已取消拍摄。要登录请重新扫码。</string>
-    <string name="web_cleanup">登录照片清理失败，请清理应用缓存。</string>
+    <string name="web_cancelled">已取消拍摄。请重新扫码。</string>
+    <string name="web_cleanup">扫码照片清理失败，请清理应用缓存。</string>
     <string name="web_rescan">未识别到登录二维码，请将完整二维码对准画面中央，靠近后再拍。</string>
     <string name="web_expired">登录请求已失效，请返回上一级，在网页重新获取二维码后再扫。</string>
     <string name="web_wrong_site">二维码与这台服务器不符，请返回核对网址，再重新扫码。</string>
@@ -26,7 +26,7 @@
     <string name="web_permissions">其他权限</string>
     <string name="web_cost">发送和审批可能让助手使用模型、工具或执行命令，产生费用或更改文件。请只授权给可信设备。</string>
     <string name="web_send">发送消息、选择模型</string>
-    <string name="web_stop">停止运行</string>
+    <string name="web_access_stop">停止运行</string>
     <string name="web_groups">查看群聊，允许发送时也可建群和发言</string>
     <string name="web_tasks">查看任务，允许发送时也可委托和追问</string>
     <string name="web_files">查看和下载工作区文件、交付成果</string>

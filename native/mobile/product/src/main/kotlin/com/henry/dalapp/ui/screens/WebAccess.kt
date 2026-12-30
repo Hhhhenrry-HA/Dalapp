@@ -31,7 +31,7 @@ import kotlinx.coroutines.withContext
 
 private val webRights = listOf(
     "send" to R.string.web_send,
-    "stop" to R.string.web_stop,
+    "stop" to R.string.web_access_stop,
     "groups" to R.string.web_groups,
     "tasks" to R.string.web_tasks,
     "files" to R.string.web_files,
@@ -66,7 +66,7 @@ internal fun Vps.webAccess() {
 private fun Vps.WebPanel(status: JsonObject) {
     val site = status.string("origin")
     val online = status.on("online")
-    if (!online) Text(stringResource(R.string.web_offline), color = MaterialTheme.colorScheme.error)
+    if (!online) Text(stringResource(R.string.web_access_offline), color = MaterialTheme.colorScheme.error)
     if (site.isEmpty()) {
         var url by remember { mutableStateOf("") }
         SectionCard(stringResource(R.string.web_site), stringResource(R.string.web_setup)) {
@@ -84,7 +84,7 @@ private fun Vps.WebPanel(status: JsonObject) {
         return
     }
     SectionCard(site, stringResource(R.string.web_visit)) {
-        if (online) WebCamera(site)
+        if (online) ScanCode(R.string.web_scan, R.string.web_rescan) { webRequest(site, it) }
         Action(R.string.web_disable) {
             confirm(R.string.web_disable, R.string.web_disable_note, site) {
                 change { web("disable", site) }
@@ -114,7 +114,7 @@ private fun Vps.WebPanel(status: JsonObject) {
     }
 }
 
-private fun decodeLogin(file: File): String {
+private fun decodeCode(file: File): String {
     val input = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, input)
     check(input.outWidth > 0 && input.outHeight > 0)
@@ -127,13 +127,13 @@ private fun decodeLogin(file: File): String {
         image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
         val source = RGBLuminanceSource(image.width, image.height, pixels)
         QRCodeReader().decode(BinaryBitmap(HybridBinarizer(source))).text.also {
-            require(it.startsWith("dalapp:web:1:") && it.length <= 512)
+            require(it.length <= 1024)
         }
     } finally { image.recycle() }
 }
 
 @Composable
-private fun Vps.WebCamera(site: String) {
+internal fun Vps.ScanCode(label: Int, invalid: Int, scanned: (String) -> Unit) {
     val context = LocalContext.current
     var path by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableIntStateOf(0) }
@@ -147,9 +147,9 @@ private fun Vps.WebCamera(site: String) {
         if (ok && file != null) {
             launch {
                 try {
-                    code = withContext(Dispatchers.IO) { decodeLogin(file) }
+                    code = withContext(Dispatchers.IO) { decodeCode(file) }
                 } catch (cancel: CancellationException) { throw cancel }
-                catch (_: Exception) { error = R.string.web_rescan }
+                catch (_: Exception) { error = invalid }
                 finally { clear(file) }
             }
         } else {
@@ -161,15 +161,15 @@ private fun Vps.WebCamera(site: String) {
         val value = code ?: return@LaunchedEffect
         if (ready) {
             code = null
-            webRequest(site, value)
+            scanned(value)
         }
     }
-    Action(R.string.web_scan, path == null) {
+    Action(label, path == null) {
         error = 0
         try {
             val dir = File(context.cacheDir, "camera")
             check(dir.isDirectory || dir.mkdirs())
-            val photo = File.createTempFile("web-login-", ".jpg", dir)
+            val photo = File.createTempFile("dalapp-code-", ".jpg", dir)
             path = photo.path
             camera.launch(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photo))
         } catch (_: Exception) {

@@ -448,6 +448,13 @@ Windows 桌面工程（Tauri）→ 薄壳 + 独立宿主 → 按用户安装的 
 
 ## VPS Web 与共享前端
 
-- [唯一页面资源](../../native/host/src/webui/mod.rs)在宿主源码中，沿用[已评审桌面样稿](WINDOWS_DESIGN.md#界面基线)。HTML/CSS 与原生模块用 TypeScript 声明及 `checkJs` 检查，直接嵌入宿主。入口页按内容版本定位模块，操作也核对该版本。界面从[端口](../../native/host/src/webui/contracts.d.ts)取得授权和能力。[浏览器入口](../../native/host/src/webui/session.js)负责扫码和同源请求。Windows 本机交接与系统外壳留给下一批。
+- [唯一页面资源](../../native/host/src/webui/mod.rs)在宿主源码中，沿用[已评审桌面样稿](WINDOWS_DESIGN.md#界面基线)。HTML/CSS 与原生模块用 TypeScript 声明及 `checkJs` 检查，直接嵌入宿主。入口页按内容版本定位模块，操作也核对该版本。界面从[端口](../../native/host/src/webui/contracts.d.ts)取得授权和能力。[浏览器入口](../../native/host/src/webui/session.js)负责扫码和同源请求。[Windows 本机入口](#windows-桌面候选)复用同一页面和用例。
 - [Linux 入口](../../native/host/src/local/web/mod.rs)只通过同用户的 [HTTPS 上游](../../native/distribution/README.md#开通-vps-网页)提供页面和有限操作。手机走原 SSH 管理锁和私有管理通道，浏览器不能提供管理指令、原始内核请求或任意路径。浏览器请求由[宿主](../../native/host/src/local/web/actions.rs)重建目标、查权限，交给原常驻执行器；关闭窗口不发送停止。授权和退场见[决定 #309](DECISIONS.md#309-vps-网页与桌面共用前端2026-12-30)。
 - 文件引用与附件分开。引用把路径放入请求；[附件](../../native/kernel/src/chat/attachments.rs)在接收私聊或继续委托的同一事务核对工作区、助手、文件版本并写入原消息附件表。成品只读已交付版本。群聊按原群和获准的成员读取；任务和审批只投影授权范围，审批点击时再次核对当前操作及内容。
+
+## Windows 桌面候选
+
+- [Tauri 2 外壳](../../native/windows/shell/src/main.rs)管理单实例、窗口、托盘、登录启动、系统通知和[更新](../../native/windows/shell/src/update/mod.rs)。[专用协议](../../native/windows/shell/src/protocol.rs)只服务主窗口，系统操作按白名单分发。[桌面适配](../../native/host/src/webui/desktop.js)从上面的共享页面接入，不单独打包另一份前端。
+- [本机客户端](../../native/windows/shell/src/host.rs)连接同一账户的常驻 `dalapp-host`，首次初始化才创建数据。[命名管道](../../native/host/src/local/desktop/mod.rs)核对家、页面版本和进程交接；本机权限仅宿主赋予。聊天、任务、审批和工作区仍走共享用例，关窗不结束任务。文件导入为工作区副本；[固定命令](../../native/host/src/local/desktop/settings.rs)经原生目录选择和确认，按助手、项目、目录身份及修订授权，用原进程树管理执行和停止。
+- [手机配对](../../native/host/src/local/desktop/pairing/mod.rs)由常驻宿主负责。[手机连接](../../native/mobile/src/devices/pc/transport.rs)先核对证书和家，再提交请求。局域网发现只提供候选地址。[设备路由](../../native/mobile/src/devices/peers.rs)区分电脑直连与 VPS 的 SSH，复用[原协作流程](#手机与-vps-跨设备协作)。Windows 不通过 SSH 部署，不向局域网开放本机页面或原生命令登记接口。
+- [存储、授权和退场](DECISIONS.md#310-windows-桌面候选2026-12-30) · [安装、运行与更新](../../native/windows/README.md)。

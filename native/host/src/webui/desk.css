@@ -2189,3 +2189,129 @@ input:checked ~ .optionMark {
 .dialogBody {
   overflow-wrap: anywhere;
 }
+
+/* Windows supplies the actual non-client hit regions. The VPS view has no caption. */
+#bar {
+  display: flex;
+  height: var(--caption);
+  align-items: center;
+  padding-left: 17px;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--sub);
+  background: var(--list);
+  user-select: none;
+  touch-action: none;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+#bar .mark {
+  width: 17px;
+  height: 17px;
+}
+#bar:not([hidden]) ~ #app {
+  top: var(--caption);
+}
+#bar:not([hidden]) ~ #gate {
+  height: calc(100dvh - var(--caption));
+}
+.window {
+  margin-left: auto;
+  height: 100%;
+  gap: 0;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.window button {
+  border-radius: 0;
+  width: 46px;
+  height: 100%;
+  color: var(--sub);
+}
+.window .i {
+  stroke-width: 1.5;
+  stroke-linecap: butt;
+}
+.window button:not(:disabled):hover,
+.snap-hover .window [data-do='maximize'] {
+  background: var(--selection);
+}
+.window .close:not(:disabled):hover {
+  background: #c42b1c;
+  color: white;
+}
+@media (max-width: 850px) {
+  .window button {
+    width: 38px;
+  }
+}
+#thread[data-drop]::after {
+  position: absolute;
+  inset: 14px;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  content: attr(data-drop);
+  pointer-events: none;
+  border: 2px dashed var(--accent);
+  border-radius: 15px;
+  color: var(--accent);
+  background: var(--frost);
+}
+.pc-field {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+  color: var(--sub);
+}
+.pc-field select,
+.pc-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  color: var(--ink);
+  background: var(--paper);
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+}
+.pairing {
+  text-align: center;
+  margin: 12px auto;
+}
+.pairing .prefNote,
+.pairing .prefRow {
+  text-align: left;
+}
+.pairing canvas {
+  width: min(100%, 308px, 41vh);
+  display: block;
+  margin: 12px auto;
+  image-rendering: pixelated;
+}
+.pairing strong {
+  letter-spacing: 0.08em;
+}
+.pairing .actions,
+#pcVersion .actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-block: 10px;
+}
+#pcIntro {
+  max-width: 460px;
+  margin: auto;
+}
+#pcIntro .prefRow b {
+  font-size: 14px;
+}
+#pcProjects .detail {
+  padding-block: 10px;
+  font-family: Consolas, monospace;
+}
+#pcProjects .prefNote {
+  margin-bottom: 12px;
+}

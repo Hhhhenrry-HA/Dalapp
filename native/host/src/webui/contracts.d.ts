@@ -21,6 +21,8 @@ interface Directory {
   rooms: { id: number; title: string; revision: number; members: string[] }[];
 }
 interface DeskPort {
+  desktop?: boolean;
+  shell?(op:string, data?:object): Promise<any>;
   home: string;
   grant: BrowserGrant;
   key: string;

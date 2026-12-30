@@ -50,9 +50,9 @@ fn platform() -> Ports {
 pub fn serve(root: &Path) -> Result<()> {
     let (home, key) = open(root)?;
     let http = http::platform();
-    let mut ports = resources::assemble(root, &home, &key, platform(), &http)?;
+    let (mut ports, commands) = resources::startup(root, &home, &key, platform(), &http)?;
     connections::assemble(root, &home, &key, &mut ports, &http)?;
-    launch(root, home, key, ports)
+    launch(root, home, key, ports, commands)
 }
 
 /// Start that additionally routes one registered service to a same-account
@@ -72,10 +72,10 @@ pub fn serve_local_model(root: &Path, binding: local::model::Binding) -> Result<
         return Err(Error::Stale);
     }
     let http = http::platform();
-    let mut ports = resources::assemble(root, &home, &key, platform(), &http)?;
+    let (mut ports, commands) = resources::startup(root, &home, &key, platform(), &http)?;
     binding.attach(root, &mut ports)?;
     connections::assemble(root, &home, &key, &mut ports, &http)?;
-    launch(root, home, key, ports)
+    launch(root, home, key, ports, commands)
 }
 
 /// Add or change a service while the home is stopped (exclusive writer).
@@ -115,8 +115,14 @@ pub fn discover_models(connection: &Connection) -> Result<Vec<String>> {
     dalapp_resident::discover_models(connection, &*http, cancel)
 }
 
-fn launch(root: &Path, home: Home, key: Credential, ports: Ports) -> Result<()> {
-    let listeners = local::Listeners::bind(root)?;
+fn launch(
+    root: &Path,
+    home: Home,
+    key: Credential,
+    ports: Ports,
+    commands: crate::commands::Commands,
+) -> Result<()> {
+    let listeners = local::Listeners::bind(root, commands)?;
     #[cfg(target_os = "linux")]
     if super::linux::terminating() {
         return Ok(());

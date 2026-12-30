@@ -23,16 +23,14 @@ fn name(id: &str, revision: i64) -> String {
     for byte in Sha256::digest(id.as_bytes()) {
         write!(slot, "{byte:02x}").expect("writing to a String");
     }
-    if cfg!(target_os = "linux") {
-        write!(slot, ".{revision}").expect("writing to a String");
-    }
+    write!(slot, ".{revision}").expect("writing to a String");
     slot
 }
 
 // Never clean unrelated files, even in our own directory.
 fn managed(filename: &str) -> bool {
     let slot = filename.strip_suffix(".new").unwrap_or(filename);
-    let hash = if cfg!(target_os = "linux") {
+    let hash = {
         let Some((hash, rev)) = slot.split_once('.') else {
             return false;
         };
@@ -43,8 +41,6 @@ fn managed(filename: &str) -> bool {
             return false;
         }
         hash
-    } else {
-        slot
     };
     hash.len() == 64
         && hash

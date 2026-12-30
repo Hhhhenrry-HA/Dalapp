@@ -1,7 +1,7 @@
 <resources>
     <string name="peer_title">跨设备协作</string>
     <string name="peer_mine">我的设备</string>
-    <string name="peer_pair_tip">选择已配对的服务器，在原来的助手和对话里继续。</string>
+    <string name="peer_pair_tip">选择已配对的设备，在原来的助手和对话里继续。</string>
     <string name="peer_pair">添加或管理服务器</string>
     <string name="peer_messages">消息与任务</string>
     <string name="peer_original">打开助手的原对话，选择要转达的回复，或交给另一台设备上的助手接手。</string>
@@ -60,7 +60,7 @@
     <string name="peer_key_problem">无法登记或清理受邀设备。请刷新成员列表，检查服务器登录设置。</string>
     <string name="peer_revoked">此设备的访问已停用，请联系主人重新邀请。</string>
     <string name="peer_rooms">跨设备群聊</string>
-    <string name="peer_room_tip">各选一个群即可关联。也可以先分别新建群，选择本机和服务器上的助手。</string>
+    <string name="peer_room_tip">各选一个群即可关联。也可以先分别新建群，选择两台设备上的助手。</string>
     <string name="peer_create">新建群</string>
     <string name="peer_link_rooms">关联两个群</string>
     <string name="peer_unlink">解除关联</string>
@@ -71,8 +71,8 @@
     <string name="peer_taken">这个群已有关联，请先解除原关联。</string>
     <string name="peer_files">文件传输</string>
     <string name="peer_files_tip">先选要发送的文件，再选对方的助手和保存位置。</string>
-    <string name="peer_out">从手机发到服务器</string>
-    <string name="peer_in">从服务器取回手机</string>
+    <string name="peer_out">从手机发到对方设备</string>
+    <string name="peer_in">从对方设备取回手机</string>
     <string name="peer_source">选择文件</string>
     <string name="peer_destination">选择保存位置</string>
     <string name="peer_output">交付成品</string>
@@ -86,7 +86,7 @@
     <string name="peer_profile">主人资料</string>
     <string name="peer_compression">上下文压缩</string>
     <string name="peer_auto">自动同步</string>
-    <string name="peer_scope_tip">打开协作页时同步所选内容。共享记忆双向合并，资料、压缩设置和已启用技能由手机更新到服务器。</string>
+    <string name="peer_scope_tip">打开协作页时同步所选内容。共享记忆双向合并，资料、压缩设置和已启用技能由手机更新到对方设备。</string>
     <string name="peer_enable">开启同步</string>
     <string name="peer_disable">停止同步</string>
     <string name="peer_disable_tip">保留已有内容，停止这项同步。</string>
@@ -96,15 +96,15 @@
     <string name="peer_absent">已删除或没有此项</string>
     <string name="peer_percent">压缩阈值 %1$d%%  %2$s</string>
     <string name="peer_use_phone">保留手机版本</string>
-    <string name="peer_use_server">保留服务器版本</string>
+    <string name="peer_use_server">保留对方版本</string>
     <string name="peer_delete_tip">将删除另一台设备上的对应内容。</string>
     <string name="peer_resolve_tip">将用选中的内容替换另一台设备上的版本。</string>
     <string name="peer_bindings">模型与工具服务</string>
     <string name="peer_publish_tip">将所选服务及密钥发送到这台服务器。模型供本机助手选择，工具只交给选中的助手。服务更新或撤回时会重启助手服务，请避开正在执行的任务。</string>
-    <string name="peer_published">已同步到服务器</string>
+    <string name="peer_published">已同步到对方设备</string>
     <string name="peer_recall">撤回服务</string>
-    <string name="peer_recall_tip">将移除服务器上的这项服务和密钥，相关助手需要改用其他服务。</string>
-    <string name="peer_external_change">服务器已另行配置同名服务。请在管理页核对后再同步。</string>
+    <string name="peer_recall_tip">将移除对方设备上的这项服务和密钥，相关助手需要改用其他服务。</string>
+    <string name="peer_external_change">对方设备已另行配置同名服务。请在管理页核对后再同步。</string>
     <string name="peer_sync_failed">同步未完成</string>
     <string name="peer_stopped">本轮已暂停或结束，请在执行设备上查看详情。</string>
 </resources>

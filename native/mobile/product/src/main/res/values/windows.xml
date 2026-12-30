@@ -1,0 +1,32 @@
+<resources>
+    <string name="pc_name">Windows 电脑</string>
+    <string name="pc_title">电脑 · %1$s</string>
+    <string name="pc_scan">扫码添加 Windows 电脑</string>
+    <string name="pc_match">请核对电脑上的号码。配对后，这部手机可以查看和管理电脑上的助手、聊天、文件及任务。模型和工具需另选。</string>
+    <string name="pc_pair">号码一致，配对</string>
+    <string name="pc_rescan">请在电脑的 Dalapp 中打开配对页，重新拍下完整二维码。</string>
+    <string name="pc_expired">二维码已失效。请在电脑上刷新后重新扫码。</string>
+    <string name="pc_identity">电脑身份与配对记录不符，已停止连接。请核对电脑上的配对信息。</string>
+    <string name="pc_offline">暂时连不上电脑。请确认两端在同一局域网，电脑已打开 Dalapp 并允许专用网络访问。</string>
+    <string name="pc_auth">这部手机没有管理权限。请在电脑上核对配对状态，必要时移除手机上的旧记录，重新扫码。</string>
+    <string name="pc_runtime">请核对电脑和手机的 Dalapp 版本，然后重试。</string>
+    <string name="pc_unpair">解除配对</string>
+    <string name="pc_unpair_note">这部手机将失去访问权，电脑上的助手继续工作。若要收回模型和工具，请先在「同步与冲突」里撤回。</string>
+    <string name="pc_forget">移除记录</string>
+    <string name="pc_forget_note">仅清除此手机上的密钥、同步选择和待核对记录。电脑上的授权仍在，请在电脑上解除配对后再扫码。</string>
+    <string name="pc_assistants">电脑助手与工作区</string>
+    <string name="pc_publish">将所选服务及密钥发送到这台电脑。模型可供电脑助手选择，工具只交给选中的助手。</string>
+    <string name="pc_edit_info">服务地址和密钥将保存在这台电脑上，请确认设备及服务可信。</string>
+    <string name="pc_remove_service">将从电脑移除此服务及密钥。使用它的助手需要重新选择模型。</string>
+    <string name="pc_remove_tool">将从电脑移除此工具，使用它的助手将失去访问权限。</string>
+    <string name="pc_approvals">电脑上待确认的操作</string>
+    <string name="pc_no_approvals">当前没有待确认的操作。</string>
+    <string name="pc_reject">拒绝</string>
+    <string name="pc_allow">允许这一次</string>
+    <string name="pc_approve_note">电脑将按上面显示的内容操作，可能产生费用或修改文件。请确认目标和内容。</string>
+    <string name="pc_details_desktop">请在电脑上核对完整内容并决定是否允许。</string>
+    <string name="pc_before">修改前</string>
+    <string name="pc_after">修改后</string>
+    <string name="pc_stop">停止本轮</string>
+    <string name="pc_stop_note">将请求电脑停止本轮工作，已经完成的操作会保留。</string>
+</resources>

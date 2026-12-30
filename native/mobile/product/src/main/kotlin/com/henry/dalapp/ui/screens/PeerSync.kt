@@ -55,7 +55,7 @@ internal fun Vps.SyncResult(state: JsonObject) {
         SectionCard(title, stringResource(R.string.peer_conflict)) {
             for (phone in listOf(true, false)) {
                 val value = item.getValue(if (phone) "phone" else "server")
-                Text(stringResource(if (phone) R.string.peer_phone else R.string.peer_server),
+                Text(stringResource(if (phone) R.string.peer_phone else remoteLabel),
                     style = MaterialTheme.typography.labelLarge)
                 val preview = when {
                     value is JsonNull -> stringResource(R.string.peer_absent)
@@ -91,7 +91,8 @@ private fun Vps.sources() {
         val state = result.jsonObject.obj("state")
         val published = state.obj("published")
         val targets = result.jsonObject.rows("targets")
-        Text(stringResource(R.string.peer_publish_tip))
+        val publishTip = if (windows) R.string.pc_publish else R.string.peer_publish_tip
+        Text(stringResource(publishTip))
         published.forEach { (key, value) ->
             val binding = value.jsonObject
             val name = binding.obj("source").string("name")
@@ -114,7 +115,7 @@ private fun Vps.sources() {
                     PeerChoice(row.summary(), target == row, ready) { target = row }
                 }
                 Action(R.string.peer_enable, model || target != null) {
-                    confirm(R.string.peer_enable, R.string.peer_publish_tip, name) {
+                    confirm(R.string.peer_enable, publishTip, name) {
                         change {
                             peer("publish") {
                                 put("key", key); put("seen", source)

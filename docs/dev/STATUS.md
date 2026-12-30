@@ -4,6 +4,14 @@
 
 ## 当前交接
 
+- **第六批：Windows 桌面端，候选云端交接。** 基于 `verify/linux-host-20261230` 的 `40e7f6c`，接入[同一 Rust 宿主及共享页面](ARCHITECTURE.md#windows-桌面候选)，覆盖本机助手、工作区与文件、命令、窗口、托盘、通知、自启、安装更新和[手机配对及协作](MOBILE_UX.md#原页候选管理-windows-电脑)。[决定 #310](DECISIONS.md#310-windows-桌面候选2026-12-30) · [独立 Windows x64 供包说明](../../native/windows/README.md)。
+- **本轮仅静态核对**：Rust 解析、锁定依赖清单、共享页面类型和资源、Kotlin PSI 与 Android 资源、安装脚本语法、打包配置及差异。安卓仅接入保留的原生界面和平台入口，未维护或删除旧 Kotlin 业务。七项原入口、编译图、运行图和成品残留沿用[历史证据](../../native/mobile/EVIDENCE.md#原入口与共享内核)。
+- **云端交接**：同一提交在[候选工作流](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)分别选 `windows-candidate` 和 `vps-candidate`，单独生成 Windows x64 安装包，配套手机包带同版 Linux 双架构宿主，接单即交接。本机未构建、运行测试或实连。按[桌面契约](../../native/mobile/EVIDENCE.md#windows-桌面待验)另验真实安装升级、两端协作及失败恢复。正式切换、数据处置、旧版清理、签名及发布留第七批。
+
+### 第五批云端交接
+
+- `40e7f6c` 的[第五批联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52772772524)通过 Linux 双架构及内核离线验证，安卓合并资源时 `web_offline`、`web_stop` 与其他页面重名。第六批将网页授权页两项改用独立名称并同步引用，按候选主资源目录合并静态核对无重名，随同版手机包重验。
+
 - **第五批：VPS Web 与 Windows 共用前端，候选云端交接。** 基于 `verify/linux-host-20261230` 的 `32e5d77`（[第四批云端构建和离线验证已通过](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52760395522)）。按[定稿基线](WINDOWS_DESIGN.md#界面基线)接通[唯一页面资源与 Linux 入口](ARCHITECTURE.md#vps-web-与共享前端)，包括私聊、群聊、工作区与附件、委托及任务、审批、设置、浏览器会话及关页恢复。[管理手机扫码与撤权](MOBILE_UX.md#原页候选网页访问)只改保留的原生界面与系统接入，登录和权限由 Rust 宿主负责；[部署前提](../../native/distribution/README.md#开通-vps-网页)和[决定 #309](DECISIONS.md#309-vps-网页与桌面共用前端2026-12-30)。
 - **证据**：本机仅静态检查（Rust 解析与锁定清单、TypeScript 无输出检查、JS 语法及资源引用、Kotlin PSI、Python 和 Android XML、差异）。未在本机构建、测试、打开浏览器、实连服务器或调用模型。未删除既有 Kotlin 业务；七项安卓原入口、候选依赖图及成品残留沿用原证据。
 - **云端交接**：沿用[联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)的 `vps-candidate`，按第五批提交核对 Linux 双架构、内核离线验证和 Android 候选包，接单即交接。[真实故障和关页恢复](../../native/mobile/EVIDENCE.md#vps-网页待验)、界面对照另验。第六批接 Windows 本机与桌面外壳，第七批正式切换与退场。

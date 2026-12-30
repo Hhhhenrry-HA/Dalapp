@@ -314,7 +314,7 @@ internal class PhoneHome(
             put("home", id)
             put("action", "device_mcp")
             put("op", "vps")
-            put("manifest", AndroidLinuxPackages.manifestPin())
+            if (input["windows"] != JsonPrimitive(true)) put("manifest", AndroidLinuxPackages.manifestPin())
         }.toString().encodeToByteArray()
         return try { session.toolSettings(bytes, VpsVault(resources, assets, slots)).json().jsonObject }
         finally { bytes.fill(0) }

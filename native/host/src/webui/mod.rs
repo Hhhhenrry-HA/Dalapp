@@ -3,11 +3,13 @@ use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
 const HTML: &str = include_str!("index.html");
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
 const FILES: &[(&str, &str, &str)] = &[
     ("/desk.css", CSS, include_str!("desk.css")),
     ("/app.js", JS, include_str!("app.js")),
+    ("/desktop.js", JS, include_str!("desktop.js")),
     ("/conversation.js", JS, include_str!("conversation.js")),
     ("/tasks.js", JS, include_str!("tasks.js")),
     ("/state.js", JS, include_str!("state.js")),

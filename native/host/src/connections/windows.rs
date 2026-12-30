@@ -2,7 +2,7 @@
 //! private inherited DACL already restricts the directory and files to the user.
 use dalapp_kernel::{Error, Result};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::Path,
     ptr::{null, null_mut},
@@ -83,9 +83,13 @@ pub(crate) fn create_dir(dir: &Path) -> Result<()> {
 }
 
 pub(crate) fn create_file(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?)
+    // Vault owns this exact .new name under the writer lock. Unlink an
+    // interrupted stage rather than opening and truncating its target.
+    match File::create_new(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(path)?;
+            Ok(File::create_new(path)?)
+        }
+        other => Ok(other?),
+    }
 }

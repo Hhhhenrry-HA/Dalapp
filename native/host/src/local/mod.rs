@@ -36,7 +36,8 @@ enum Channel {
     Web,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+pub mod desktop;
 mod web;
 #[cfg(target_os = "linux")]
 pub use web::admin_request;
@@ -89,10 +90,12 @@ pub(crate) struct Listeners {
     forward: Listener,
     #[cfg(target_os = "linux")]
     web: web::Portal,
+    #[cfg(windows)]
+    desktop: desktop::Endpoint,
 }
 
 impl Listeners {
-    pub(crate) fn bind(root: &Path) -> io::Result<Self> {
+    pub(crate) fn bind(root: &Path, _commands: crate::commands::Commands) -> io::Result<Self> {
         // Reserve both names before starting work or taking an owner request.
         let forward = Listener::bind(root, Channel::Forward)?;
         let owner = Listener::bind(root, Channel::Owner)?;
@@ -101,6 +104,8 @@ impl Listeners {
             forward,
             #[cfg(target_os = "linux")]
             web: web::Portal::new(root),
+            #[cfg(windows)]
+            desktop: desktop::Endpoint::new(root, _commands),
         })
     }
 
@@ -110,10 +115,14 @@ impl Listeners {
             forward,
             #[cfg(target_os = "linux")]
             web,
+            #[cfg(windows)]
+            desktop,
         } = self;
         let stop = resident.stopping();
         #[cfg(target_os = "linux")]
         let portal = &web;
+        #[cfg(windows)]
+        let portal = &desktop;
         thread::scope(|scope| {
             let forward = thread::Builder::new()
                 .name("dalapp-forward".into())
@@ -125,7 +134,15 @@ impl Listeners {
                 let _http = thread::Builder::new()
                     .name("dalapp-web".into())
                     .spawn_scoped(scope, move || portal.serve(resident))?;
+                #[cfg(windows)]
+                let _phones = thread::Builder::new()
+                    .name("dalapp-pair".into())
+                    .spawn_scoped(scope, move || portal.listen(resident))?;
                 serve_owner(owner, stop, OWNER_LIMIT, &|input| {
+                    #[cfg(windows)]
+                    if let Some(payload) = input.strip_prefix(desktop::PREFIX) {
+                        return portal.exchange(resident, payload);
+                    }
                     #[cfg(target_os = "linux")]
                     if let Some(payload) = input.strip_prefix(web::PREFIX) {
                         return portal.manage(resident, payload);

@@ -39,6 +39,37 @@ fn retain(root: &Path, services: &[Service]) -> Result<()> {
     STORE.retain(root, slots(services))
 }
 
+#[cfg(windows)]
+pub(crate) fn publish(
+    root: &Path,
+    host: &dalapp_resident::Resident,
+    setting: Setting,
+) -> Result<()> {
+    host.save_service(setting, crate::http::platform(), |c| {
+        STORE.stage(root, &c.service, c.revision, c)
+    })?;
+    cleanup(root, host)
+}
+
+#[cfg(windows)]
+pub(crate) fn cleanup(root: &Path, host: &dalapp_resident::Resident) -> Result<()> {
+    let dalapp_resident::Response::Ok(catalog) = host.accept(dalapp_resident::Envelope {
+        home: Some(host.identity().into()),
+        protocol: dalapp_resident::PROTOCOL,
+        intent: dalapp_resident::Intent::ProviderCatalog {},
+    }) else {
+        return Err(dalapp_kernel::Error::Storage);
+    };
+    let current = catalog["services"]
+        .as_array()
+        .ok_or(dalapp_kernel::Error::Content)?
+        .iter()
+        .map(|s| Some((s["id"].as_str()?, s["revision"].as_i64()?)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(dalapp_kernel::Error::Content)?;
+    STORE.retain(root, current.into_iter())
+}
+
 pub fn configure(root: &Path, home: &Home, owner: &Credential, setting: Setting) -> Result<()> {
     retain(root, &home.services(owner)?)?;
     dalapp_resident::configure(

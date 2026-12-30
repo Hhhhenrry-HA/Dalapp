@@ -1,0 +1,13 @@
+{
+  "productName": "Dalapp",
+  "identifier": "app.dalapp.desktop.native",
+  "app": {
+    "windows": [],
+    "security": { "capabilities": [] }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../build/Dalapp.ico"],
+    "windows": { "wix": { "upgradeCode": "DB50B25D-3E32-48CB-9F2C-804D3FE5E960" } }
+  }
+}

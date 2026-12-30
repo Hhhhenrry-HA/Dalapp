@@ -26,11 +26,15 @@ fn code(data: &Value) -> String {
 }
 
 pub(super) fn manage(link: &mut Link<'_, '_, '_, '_>, editor: &mut Editor, data: &Value) -> Flow {
+    let Destination::Ssh(account) = &link.destination else {
+        return Err(Error::Denied.into());
+    };
+    let public = account.public();
     match field(data, "op")? {
         "members" => link.route("family", &json!({"op":"list"}), true),
         "remove" => link.route("family", &json!({"op":"remove","id":data["id"]}), false),
         "invite" => {
-            let challenge = json!({"id":id()?,"home":link.grant().home,"account":link.account.public(),
+            let challenge = json!({"id":id()?,"home":link.grant().home,"account":public,
                 "generation":link.seen["generation"],"target":data["target"],"name":field(data,"name")?,
                 "send":data["send"]==true});
             if challenge["target"]["home"] != link.grant().home {
@@ -49,7 +53,7 @@ pub(super) fn manage(link: &mut Link<'_, '_, '_, '_>, editor: &mut Editor, data:
             if pending.expires <= Instant::now()
                 || reply["challenge"] != request
                 || request["home"] != link.grant().home
-                || request["account"] != link.account.public()
+                || request["account"] != public
                 || request["generation"] != link.seen["generation"]
             {
                 return Err(issue("EXPIRED"));
@@ -115,7 +119,7 @@ pub(super) fn guest(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn()
         "list" => {
             return Ok(
                 json!({"guests":entries.values().map(profile).collect::<Vec<_>>(),
-            "hosts":s.accounts.values().filter(|a|a.management.is_some()).map(Account::public).collect::<Vec<_>>()}),
+            "computers":pc::list(s)?, "hosts":s.accounts.values().filter(|a|a.management.is_some()).map(Account::public).collect::<Vec<_>>()}),
             );
         }
         "preview" | "join" => {

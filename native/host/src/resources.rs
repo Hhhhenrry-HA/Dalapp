@@ -23,6 +23,8 @@ impl ResourceHost for Inert {}
 enum HostResource {
     Tool(ToolBinding),
     Command {
+        #[cfg(windows)]
+        folder_id: (u64, [u8; 16]),
         id: String,
         revision: i64,
         project: String,
@@ -107,7 +109,10 @@ pub fn configure(
     if home.identity(owner)? != setting.home {
         return Err(Error::Denied);
     }
-    let res = Resources::new(home, owner, &Inert);
+    save(root, &Resources::new(home, owner, &Inert), setting)
+}
+
+fn save(root: &Path, res: &Resources<'_>, setting: ResourceSetting) -> Result<Item> {
     let previous = match (setting.id.as_deref(), setting.revision) {
         (None, None) => None,
         (Some(id), Some(rev)) => Some((id, rev)),
@@ -160,6 +165,9 @@ pub fn configure(
                     root,
                 )?;
                 HostResource::Command {
+                    #[cfg(windows)]
+                    folder_id: crate::workspace::Workspace::command_folder(Path::new(&cwd), root)?
+                        .directory_id()?,
                     id: item.id.clone(),
                     revision: item.revision,
                     project,
@@ -187,6 +195,88 @@ pub fn configure(
     })?;
     retain(root, &res.service_items()?)?;
     Ok(item)
+}
+
+#[cfg(windows)]
+pub(crate) fn save_live(
+    root: &Path,
+    host: &dalapp_resident::Resident,
+    setting: ResourceSetting,
+    commands: &mut Commands,
+) -> Result<Item> {
+    host.tool_settings(&setting.home.clone(), |res, tools| {
+        if let ResourceSpec::Command { project, .. } = &setting.spec {
+            let target = setting.owner.as_ref().ok_or(Error::Denied)?;
+            if !res.project_permissions(target)?.iter().any(|p| {
+                p.item.id == *project && p.access == dalapp_kernel::resources::Access::Write
+            }) {
+                return Err(Error::Denied);
+            }
+        }
+        let item = save(root, res, setting)?;
+        match STORE
+            .load(root, &item.id, item.revision)?
+            .ok_or(Error::Missing)?
+        {
+            HostResource::Tool(binding) => tools.replace(&item, binding)?,
+            command => bind_command(res, &item, commands, command)?,
+        };
+        Ok(item)
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_live(
+    root: &Path,
+    host: &dalapp_resident::Resident,
+    id: &str,
+    revision: i64,
+    assistant: Option<&str>,
+    commands: &Commands,
+) -> Result<()> {
+    host.tool_settings(host.identity(), |res, tools| {
+        let item = res
+            .service_items()?
+            .into_iter()
+            .find(|i| i.id == id)
+            .ok_or(Error::Missing)?;
+        match assistant {
+            Some(a) if item.kind == Kind::Command && item.owner.as_deref() == Some(a) => {}
+            None if item.kind != Kind::Command => {}
+            _ => return Err(Error::Denied),
+        }
+        res.delete(id, revision)?;
+        tools.unbind(id);
+        commands.forget(id)?;
+        retain(root, &res.service_items()?)
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn command_info(
+    root: &Path,
+    service: &str,
+    expected: i64,
+    name: &str,
+) -> Result<serde_json::Value> {
+    let Some(HostResource::Command {
+        project,
+        cwd,
+        args,
+        revision,
+        id,
+        ..
+    }) = STORE.load(root, service, expected)?
+    else {
+        return Err(Error::Missing);
+    };
+    if revision != expected || id != service {
+        return Err(Error::Stale);
+    }
+    Ok(
+        serde_json::json!({"id":id,"revision":revision,"name":name,"project":project,"folder":cwd,
+        "script":args.last()}),
+    )
 }
 
 pub fn remove(
@@ -221,7 +311,21 @@ fn bind(
         .ok_or(Error::Missing)?;
     match record {
         HostResource::Tool(binding) => tools.bind(item, binding),
+        command => bind_command(res, item, commands, command),
+    }
+}
+
+fn bind_command(
+    res: &Resources<'_>,
+    item: &Item,
+    commands: &mut Commands,
+    record: HostResource,
+) -> Result<()> {
+    match record {
+        HostResource::Tool(_) => Err(Error::Invalid),
         HostResource::Command {
+            #[cfg(windows)]
+            folder_id,
             id,
             revision,
             project,
@@ -236,6 +340,14 @@ fn bind(
                 return Err(Error::Stale);
             }
             let project = res.item(&project)?;
+            #[cfg(windows)]
+            let _pin = {
+                let folder = crate::workspace::Workspace::open(Path::new(&cwd))?;
+                if folder.directory_id()? != folder_id {
+                    return Err(Error::Stale);
+                }
+                folder.hold()?
+            };
             let cmd = task(&program, &args, &env, &cwd)?;
             let timeout = Duration::from_millis(timeout_ms);
             if allow_input {
@@ -256,6 +368,16 @@ pub fn assemble(
     ports: Ports,
     http: &Arc<dyn Http>,
 ) -> Result<Ports> {
+    Ok(startup(root, home, owner, ports, http)?.0)
+}
+
+pub(crate) fn startup(
+    root: &Path,
+    home: &Home,
+    owner: &Credential,
+    ports: Ports,
+    http: &Arc<dyn Http>,
+) -> Result<(Ports, Commands)> {
     let res = Resources::new(home, owner, &Inert);
     let items = res.service_items()?;
     STORE.recover(root, slots(&items))?;
@@ -280,7 +402,12 @@ pub fn assemble(
     }
     #[cfg(target_os = "linux")]
     let ports = ports.with_public_http(Arc::clone(http));
-    Ok(ports.with_resources(tools.with_extra(commands)))
+    let tools = tools.with_extra(commands.clone());
+    #[cfg(windows)]
+    let ports = ports.with_editable_tools(tools);
+    #[cfg(target_os = "linux")]
+    let ports = ports.with_resources(tools);
+    Ok((ports, commands))
 }
 
 /// Inspect the registered slot without exposing other revisions.

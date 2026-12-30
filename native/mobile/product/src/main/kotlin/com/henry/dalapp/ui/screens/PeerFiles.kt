@@ -46,7 +46,7 @@ internal fun Vps.delivery(remote: Boolean, target: JsonObject, run: Long, audien
 
 private fun Vps.selectDevice(remote: Boolean, parcel: Parcel?) {
     open(if (parcel == null) R.string.peer_source else R.string.peer_destination, { people(remote) }) { result ->
-        Text(stringResource(if (remote) R.string.peer_server else R.string.peer_phone))
+        Text(stringResource(if (remote) remoteLabel else R.string.peer_phone))
         if (result.jsonArray.isEmpty()) Text(stringResource(R.string.vps_empty))
         result.jsonArray.map { it.jsonObject }.forEach { row ->
             OutlinedButton(onClick = { selectSpace(remote, row, parcel) }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
@@ -88,7 +88,7 @@ private fun Vps.pick(remote: Boolean, space: JsonObject, label: String, parcel: 
         val listing = result.jsonObject
         val entries = listing.rows("entries")
         SectionCard(label, path.ifEmpty { "/" }) {
-            Text(stringResource(if (remote) R.string.peer_server else R.string.peer_phone))
+            Text(stringResource(if (remote) remoteLabel else R.string.peer_phone))
             if (parcel != null) {
                 var name by remember { mutableStateOf(parcel.name) }
                 var delivered by remember { mutableStateOf<String?>(null) }

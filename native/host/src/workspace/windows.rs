@@ -250,6 +250,25 @@ pub(super) fn reader(file: &File) -> io::Result<File> {
     file.try_clone()
 }
 
+/// During dispatch, deny renames on each already validated directory. The
+/// original read-only selection remains movable between commands.
+pub(super) fn hold(file: &File) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, ReOpenFile};
+    // SAFETY: file is live, opened on a directory. ReOpenFile returns a new owned handle.
+    let pinned = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if pinned == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    checked(pinned, true)
+}
+
 /// Open a direct write handle relative to the already-verified parent directory handle,
 /// refusing reparse points, hardlinks, replaced files, or concurrent stamp changes
 /// before truncating or writing a single byte.

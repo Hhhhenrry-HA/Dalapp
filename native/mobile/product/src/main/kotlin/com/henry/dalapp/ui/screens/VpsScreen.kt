@@ -35,7 +35,10 @@ internal class Vps(
     private val scope: CoroutineScope,
     first: VpsPage? = null,
 ) {
+    val windows = account?.on("windows") == true
+    val remoteLabel get() = if (windows) R.string.pc_name else R.string.peer_server
     val id = account?.string("id").orEmpty()
+    val label = if (windows) id.takeLast(8) else id
     private val pages = mutableStateListOf(
         first ?: VpsPage(R.string.vps_manage, { inspectHost() }) { Overview(it.jsonObject) }
     )
@@ -53,10 +56,11 @@ internal class Vps(
     val ready get() = !busy && !uncertain
     private var job: Job? = null
 
-    suspend fun call(method: String, data: JsonObject = buildJsonObject {}): JsonElement {
+    suspend fun call(method: String, data: JsonObject = buildJsonObject {}, destination: JsonObject? = account): JsonElement {
         val reply = devices.connect("vps", buildJsonObject {
-            put("account", id)
-            account?.let { put("pin", it.string("pin")) }
+            put("account", destination?.string("id").orEmpty())
+            if (destination?.on("windows") == true || method == "pc_preview" || method == "pc_pair") put("windows", true)
+            destination?.let { put("pin", it.string("pin")) }
             put("method", method)
             seen?.let { put("seen", it) }
             put("data", data)
@@ -83,9 +87,9 @@ internal class Vps(
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 val code = failure.bindingCode()
-                issue = vpsIssue(code)
+                issue = connectionIssue(code)
                 if (issue == R.string.vps_unknown || issue == R.string.vps_changed ||
-                    issue == R.string.vps_check_edit || issue == R.string.vps_auth) uncertain = true
+                    issue == R.string.vps_check_edit || issue == R.string.vps_auth || issue == R.string.pc_auth) uncertain = true
             } finally { if (isActive) busy = false }
         }
     }
@@ -120,7 +124,7 @@ internal class Vps(
         refresh()
     }
 
-    fun confirm(label: Int, why: Int, subject: String = id, action: () -> Unit) {
+    fun confirm(label: Int, why: Int, subject: String = this.label, action: () -> Unit) {
         if (ready) prompt = VpsConfirmation(label, why, subject, action)
     }
 
@@ -135,7 +139,18 @@ internal class Vps(
     }
 }
 
+internal fun Vps.connectionIssue(code: String?) = when {
+    windows && code == "AUTH" -> R.string.pc_auth
+    windows && code == "CHECK_EDIT" -> R.string.vps_unknown
+    windows && code in setOf("unsupported", "unavailable") -> R.string.pc_runtime
+    else -> vpsIssue(code)
+}
+
 internal fun vpsIssue(code: String?) = when (code) {
+    "PC_OFFLINE" -> R.string.pc_offline
+    "PC_IDENTITY" -> R.string.pc_identity
+    "PC_QR" -> R.string.pc_rescan
+    "PC_EXPIRED" -> R.string.pc_expired
     "WEB_EXPIRED" -> R.string.web_expired
     "WEB_SITE" -> R.string.web_invalid_site
     "WEB_WRONG_SITE" -> R.string.web_wrong_site
@@ -178,13 +193,14 @@ internal fun VpsPages(ui: Vps, exit: () -> Unit) {
     val back = { ui.back(exit) }
     BackHandler(onBack = back)
     LaunchedEffect(ui) { ui.refresh() }
+    if (ui.windows && ui.root && ui.issue == R.string.pc_offline) with(ui) { Reconnect() }
     SubPageScaffold(stringResource(ui.page.title), back, actions = {
         IconButton(enabled = !ui.busy, onClick = ui::refresh) {
             Icon(Icons.Rounded.Refresh, stringResource(R.string.remote_files_refresh))
         }
     }) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding()) {
-            if (ui.id.isNotEmpty()) Text(ui.id, Modifier.padding(horizontal = DalappSpacing.Page),
+            if (ui.id.isNotEmpty()) Text(if (ui.windows) stringResource(R.string.pc_title, ui.label) else ui.id, Modifier.padding(horizontal = DalappSpacing.Page),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             if (ui.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
             if (ui.issue != 0) {

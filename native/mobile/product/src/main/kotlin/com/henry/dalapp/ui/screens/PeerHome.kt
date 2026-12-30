@@ -51,6 +51,28 @@ internal fun FamilyScreen(resident: AndroidResident, pair: () -> Unit, exit: () 
                         Text(item.string("id"))
                     }
                 }
+                directory.rows("computers").forEach { computer ->
+                    val name = stringResource(R.string.pc_title, computer.string("id").takeLast(8))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { selected = computer }, enabled = ready, modifier = Modifier.weight(1f)) {
+                            Text(name)
+                        }
+                        TextButton(enabled = ready, onClick = {
+                            confirm(R.string.pc_forget, R.string.pc_forget_note, name) {
+                                change { call("pc_forget", destination = computer) }
+                            }
+                        }) { Text(stringResource(R.string.pc_forget)) }
+                    }
+                }
+                ScanCode(R.string.pc_scan, R.string.pc_rescan) { qr ->
+                    val request = buildJsonObject { put("qr", qr) }
+                    open(R.string.pc_scan, { call("pc_preview", request) }) { preview ->
+                        val check = preview.jsonObject.string("check")
+                        SectionCard(stringResource(R.string.peer_match, check), stringResource(R.string.pc_match)) {
+                            Action(R.string.pc_pair) { launch { selected = call("pc_pair", request).jsonObject } }
+                        }
+                    }
+                }
                 Action(R.string.peer_pair, click = pair)
             }
             Invitations(directory.rows("guests"))
@@ -59,7 +81,23 @@ internal fun FamilyScreen(resident: AndroidResident, pair: () -> Unit, exit: () 
             if (!state.on("authorized")) throw HomeFailure("AUTH")
             if (!state.on("active")) throw HomeFailure("INACTIVE")
             syncHome()
-        }) { Collaboration(it.jsonObject) }
+        }) {
+            if (windows) {
+                PreferenceBlock {
+                    Menu(R.string.pc_assistants) { assistants() }
+                    Menu(R.string.pc_approvals) { computerApprovals() }
+                    Menu(R.string.vps_providers) { providers() }
+                    Menu(R.string.vps_skills) { skills() }
+                    Menu(R.string.vps_tasks) { tasks() }
+                }
+            }
+            Collaboration(it.jsonObject)
+            if (windows) Action(R.string.pc_unpair) {
+                confirm(R.string.pc_unpair, R.string.pc_unpair_note) {
+                    launch { call("revoke"); selected = null }
+                }
+            }
+        }
         Vps(devices, host, scope, first)
     }
     key(ui) { VpsPages(ui) { if (host == null) exit() else selected = null } }
@@ -73,22 +111,24 @@ private suspend fun Vps.syncHome(): JsonElement = try {
     peer("sync")
 } catch (failure: Exception) {
     if (failure is kotlinx.coroutines.CancellationException) throw failure
-    buildJsonObject { put("issue", vpsIssue(failure.bindingCode())) }
+    buildJsonObject { put("issue", connectionIssue(failure.bindingCode())) }
 }
 
 @Composable
 private fun Vps.Collaboration(sync: JsonObject) {
     SectionCard(stringResource(R.string.peer_messages), stringResource(R.string.peer_original)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Action(R.string.peer_server) { contacts(true) }
+            Action(remoteLabel) { contacts(true) }
             Action(R.string.peer_phone) { contacts(false) }
         }
         Menu(R.string.peer_rooms) { rooms() }
     }
     PreferenceBlock {
         Menu(R.string.peer_files) { transfer() }
-        Menu(R.string.peer_family) { members() }
-        Menu(R.string.web_access) { webAccess() }
+        if (!windows) {
+            Menu(R.string.peer_family) { members() }
+            Menu(R.string.web_access) { webAccess() }
+        }
         Menu(R.string.peer_sync) { syncSettings() }
     }
     if ("issue" in sync) {
@@ -100,7 +140,7 @@ private fun Vps.Collaboration(sync: JsonObject) {
 }
 
 private fun Vps.contacts(remote: Boolean) {
-    open(if (remote) R.string.peer_server else R.string.peer_phone, { people(remote) }) { result ->
+    open(if (remote) remoteLabel else R.string.peer_phone, { people(remote) }) { result ->
         if (result.jsonArray.isEmpty()) Text(stringResource(R.string.vps_empty))
         result.jsonArray.forEach { entry ->
             val contact = entry.jsonObject
@@ -121,7 +161,7 @@ internal fun Vps.Reconnect() {
         owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
             while (true) {
                 delay(if (issue == 0) 12000L else 30000L)
-                if (ready && prompt == null && issue in listOf(0, R.string.vps_busy, deviceMessage("connection"))) refresh()
+                if (ready && prompt == null && issue in listOf(0, R.string.vps_busy, R.string.pc_offline, deviceMessage("connection"))) refresh()
             }
         }
     }

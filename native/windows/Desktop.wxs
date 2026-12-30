@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Dalapp Desktop" Manufacturer="Dalapp" Version="$(var.Version)" Scope="perUser"
+           UpgradeCode="$(var.Upgrade)" InstallerVersion="500" Language="2052" Codepage="936">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="已安装更新版本的 Dalapp Desktop。" />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Dalapp.ico" SourceFile="$(var.Dir)\Dalapp.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Dalapp.ico" />
+    <Property Id="DALAPPUPDATE" Secure="yes" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="Programs" Name="Programs">
+        <Directory Id="DalappDesktopDir" Name="Dalapp Desktop">
+          <!-- Only the application image is owned by MSI. The resident
+               store and user preferences are not installation components. -->
+          <Component Id="Desktop" Guid="86BDBD58-1C84-4293-AD68-2F6F0493BA84">
+            <File Id="Window" Source="$(var.Dir)\dalapp.exe" />
+            <File Id="Resident" Source="$(var.Dir)\dalapp-host.exe" />
+            <File Id="Bootstrap" Source="$(var.Dir)\MicrosoftEdgeWebview2Setup.exe" />
+            <RegistryValue Root="HKCU" Key="Software\Dalapp\Native" Name="Image" Value="$(var.Version)" Type="string" KeyPath="yes" />
+            <RemoveFolder Id="RemoveImage" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="Shortcut" Guid="*">
+        <Shortcut Id="Show" Name="Dalapp Desktop" Target="[#Window]" WorkingDirectory="DalappDesktopDir" Icon="Dalapp.ico">
+          <ShortcutProperty Id="WindowId" Key="System.AppUserModel.ID" Value="$(var.AppId)" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="Software\Dalapp\Native" Name="Installed" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <StandardDirectory Id="StartupFolder">
+      <Component Id="Login" Guid="*">
+        <Shortcut Id="Start" Name="Dalapp Desktop" Target="[#Window]" Arguments="--login" WorkingDirectory="DalappDesktopDir" Icon="Dalapp.ico" />
+        <RegistryValue Root="HKCU" Key="Software\Dalapp\Native" Name="Login" Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Dalapp" Title="Dalapp" Level="1">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="Shortcut" />
+      <ComponentRef Id="Login" />
+    </Feature>
+    <CustomAction Id="EnsureRuntime" FileRef="Window" ExeCommand="--ensure-webview" Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="CloseDesktop" FileRef="Window" ExeCommand="--close-window" Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="StopResident" FileRef="Window" ExeCommand="--stop-existing" Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="Launch" Directory="DalappDesktopDir" ExeCommand="&quot;[DalappDesktopDir]dalapp.exe&quot;" Return="asyncNoWait" Impersonate="yes" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseDesktop" Before="StopResident" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
+      <Custom Action="StopResident" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
+      <Custom Action="EnsureRuntime" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="Launch" After="InstallFinalize" Condition="NOT Installed AND NOT REMOVE AND NOT DALAPPUPDATE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

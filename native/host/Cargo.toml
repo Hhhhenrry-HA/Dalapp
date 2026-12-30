@@ -12,8 +12,12 @@ getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+qrcodegen = "1.8.0"
 
 [target.'cfg(windows)'.dependencies]
+rustls.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+if-addrs = "0.14"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinHttp", "Win32_Security",
     "Win32_Security_Authorization",
@@ -25,7 +29,6 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 httparse = "1.10.1"
-qrcodegen = "1.8.0"
 url = "2.5"
 
 [dev-dependencies]

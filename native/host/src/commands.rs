@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -19,6 +20,8 @@ mod linux;
 /// Configuration and startup have the same contract. Only startup retains
 /// the handles, for the lifetime of this exact registration.
 struct Location {
+    #[cfg(windows)]
+    folder: Option<crate::workspace::Workspace>,
     #[cfg(target_os = "linux")]
     pinned: linux::Pinned,
 }
@@ -29,6 +32,15 @@ impl Location {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            #[cfg(windows)]
+            folder: _root
+                .map(|root| {
+                    crate::workspace::Workspace::command_folder(
+                        task.get_current_dir().expect("absolute paths"),
+                        root,
+                    )
+                })
+                .transpose()?,
             #[cfg(target_os = "linux")]
             pinned: linux::Pinned::open(task, _root)?,
         })
@@ -63,12 +75,29 @@ struct Registered {
     timeout: Duration,
     allow_input: bool,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Commands {
-    bindings: BTreeMap<String, Registered>,
+    bindings: Arc<RwLock<BTreeMap<String, Arc<Registered>>>>,
     root: Option<PathBuf>,
 }
 impl Commands {
+    fn lookup(&self, service: &Item) -> Option<Arc<Registered>> {
+        self.bindings
+            .read()
+            .ok()?
+            .get(&service.id)
+            .filter(|v| &v.item == service)
+            .cloned()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn forget(&self, id: &str) -> Result<()> {
+        self.bindings
+            .write()
+            .map_err(|_| Error::Poisoned)?
+            .remove(id);
+        Ok(())
+    }
     pub(crate) fn for_root(root: &Path) -> Self {
         Self {
             root: Some(root.to_owned()),
@@ -116,28 +145,27 @@ impl Commands {
             return Err(Error::Invalid);
         }
         let location = Location::open(&task, timeout, self.root.as_deref())?;
-        if self.bindings.contains_key(&item.id) {
+        let mut registry = self.bindings.write().map_err(|_| Error::Poisoned)?;
+        if registry.contains_key(&item.id) {
             return Err(Error::Conflict);
         }
-        self.bindings.insert(
+        registry.insert(
             item.id.clone(),
-            Registered {
+            Arc::new(Registered {
                 item,
                 project: project.id.clone(),
                 task,
                 location,
                 timeout,
                 allow_input,
-            },
+            }),
         );
         Ok(())
     }
 }
 impl ResourceHost for Commands {
     fn available(&self, service: &Item) -> bool {
-        self.bindings
-            .get(&service.id)
-            .is_some_and(|binding| &binding.item == service)
+        self.lookup(service).is_some()
     }
     fn invoke(
         &self,
@@ -146,11 +174,7 @@ impl ResourceHost for Commands {
         request: Request<'_>,
         control: &Control<'_>,
     ) -> Result<Outcome> {
-        let Some(binding) = self
-            .bindings
-            .get(&service.id)
-            .filter(|v| &v.item == service)
-        else {
+        let Some(binding) = self.lookup(service) else {
             return Ok(Outcome::NotSent);
         };
         let Request::Command {
@@ -164,7 +188,6 @@ impl ResourceHost for Commands {
         if input.is_some() && !binding.allow_input {
             return Ok(Outcome::NotSent);
         }
-        #[cfg(target_os = "linux")]
         if input.is_some_and(|file| file.version.project != project) {
             return Ok(Outcome::NotSent);
         }
@@ -172,6 +195,16 @@ impl ResourceHost for Commands {
             return Ok(Outcome::NotSent);
         }
         let Ok(mut task) = binding.location.command(&binding.task) else {
+            return Ok(Outcome::NotSent);
+        };
+        #[cfg(windows)]
+        let Ok(_hold) = binding
+            .location
+            .folder
+            .as_ref()
+            .map(|f| f.hold())
+            .transpose()
+        else {
             return Ok(Outcome::NotSent);
         };
         let receipt = operation.to_owned();

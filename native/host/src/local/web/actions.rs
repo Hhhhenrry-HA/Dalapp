@@ -1,6 +1,5 @@
 //! Translate individual browser use cases. No browser-provided envelope,
 //! target home, approval kind, request namespace or owner action is trusted.
-use super::access::{Grant, Rights};
 use super::*;
 use dalapp_resident::Code;
 
@@ -59,7 +58,7 @@ impl Client<'_> {
     }
     fn permitted(&self, a: &Value) -> bool {
         a.as_str()
-            .is_some_and(|id| self.rights.assistants.contains(id))
+            .is_some_and(|id| self.rights.local || self.rights.assistants.contains(id))
     }
     fn target(&self, d: &Value) -> Result<Value> {
         require(self.permitted(&d["assistant"]))?;
@@ -554,7 +553,7 @@ fn request_id(d: &Value, grant: &Grant) -> Result<String> {
     Ok(format!("web:{}:{}", grant.id, token(d)?))
 }
 
-pub(super) fn use_case(host: &Resident, grant: &Grant, d: &Value) -> Result<Value> {
+pub(in crate::local) fn use_case(host: &Resident, grant: &Grant, d: &Value) -> Result<Value> {
     let rights = &grant.rights;
     let c = Client { host, rights };
     let op = field(d, "op")?;

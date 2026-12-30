@@ -1,3 +1,4 @@
+import { desktopControls } from './desktop.js';
 import { connect } from './session.js';
 import { state } from './state.js';
 import { settings } from './settings.js';
@@ -18,7 +19,7 @@ import {
   notice,
   resizePane,
 } from './view.js';
-import { auth, word as w, nav, modes, message } from './strings.js';
+import { auth, pc, word as w, nav, modes, message } from './strings.js';
 
 const keyOf = (r) => (!r ? '' : r.room ? 'g:' + r.room : r.id ? 'w:' + r.id : 'a:' + r.assistant);
 
@@ -93,7 +94,15 @@ async function mount(port) {
     problem: () => problem,
     mode: () => mode,
   };
+  const native = port.desktop
+    ? desktopControls(port.shell, {
+        ...common,
+        closePrefs: () => prefsUi.close(),
+        busy: () => files.uploading() || store.busy.size > 0 || store.queued.size > 0,
+      })
+    : null;
   const prefsUi = settings({
+    native,
     ...common,
     grant: port.grant,
     prefs,
@@ -104,11 +113,13 @@ async function mount(port) {
   });
   const jobs = tasks(common);
   const files = workspace({
+    native,
+    checkAttach: () => chat.checkAttach(),
     ...common,
     attach: (a) => chat.attach(a),
     open: () => changeMode('split', false, false),
   });
-  const chat = conversation({ ...common, prefsUi, files, tasks: jobs });
+  const chat = conversation({ ...common, native, prefsUi, files, tasks: jobs });
   const contact = (r, label) => {
     const id = keyOf(r);
     const draft = store.scene(id).text;
@@ -154,10 +165,11 @@ async function mount(port) {
         .join(''),
     );
     $('finder').placeholder = w.search + nav[desktop.section];
-    $('addFriend').hidden = !(rights.groups && rights.send && people.length);
+    $('addFriend').hidden = !native && !(rights.groups && rights.send && people.length);
     replace(
       $('listFoot'),
-      action('settings', avatar('me', 27) + w.mine, 'self', '', 'access') +
+      action('settings', avatar('me', 27) + (native ? pc.here : w.mine), 'self', '', 'access') +
+        (native?.updateLink() || '') +
         tool('settings', 'settings', w.settings, '', 19),
     );
     $('app').dataset.drawer = drawer ? '1' : '0';
@@ -167,13 +179,17 @@ async function mount(port) {
     const match = (value) => String(value).toLowerCase().includes(search);
     let html = '';
     if (desktop.section === 'devices') {
-      if (match(host)) html = row('settings', 'cloud', host, auth.sessions, 'access');
+      if (match(host))
+        html = row('settings', native ? 'pc' : 'cloud', host, native ? pc.access : auth.sessions, 'access');
     } else if (desktop.section === 'tasks') html = jobs.list(match);
     else {
       for (const p of people) if (match(p.name)) html += contact({ assistant: p.id }, p.name);
       for (const g of rooms) if (match(g.title)) html += contact({ room: g.id }, g.title);
     }
-    replace($('roster'), html || '<p class="noMatch">' + (search ? w.matches : w.noPeople) + '</p>');
+    replace(
+      $('roster'),
+      html || '<p class="noMatch">' + (search ? w.matches : native ? pc.empty : w.noPeople) + '</p>',
+    );
   }
   function title() {
     const controls = canWork()
@@ -240,7 +256,7 @@ async function mount(port) {
   }
   function select(next, restore = false) {
     const address = keyOf(next);
-    if (key !== address || !route) {
+    if (key !== address || (!route && !$('pcIntro'))) {
       key = address;
       route = next;
       desktop.route = next;
@@ -319,6 +335,7 @@ async function mount(port) {
   function find() {
     if (prefsUi.shown()) {
       $('prefs').dataset.level = 'list';
+      native?.pair.show();
       $('prefSearch').focus();
       $('prefSearch').select();
     } else {
@@ -380,6 +397,7 @@ async function mount(port) {
         failures = 0;
         return refresh();
     }
+    if (native && verb.startsWith('pc.')) return native.command(verb.slice(3), id);
     if (verb.startsWith('fs.')) return files.command(verb.slice(3), id);
     if (taskActions.includes(verb)) return jobs.command(verb, id);
     return chat.command(verb, id);
@@ -396,12 +414,16 @@ async function mount(port) {
     'stop',
     'exit',
     'fs.save',
+    'fs.copy',
     'fs.apply',
   ]);
   let committing = false;
+  let pendingActivation = false,
+    taking = false,
+    destination;
   async function perform(verb, id = '') {
     if (!port.active() || committing) return;
-    const changing = mutations.has(verb);
+    const changing = mutations.has(verb) || verb.startsWith('pc.');
     if (changing) committing = true;
     try {
       await command(verb, id);
@@ -413,6 +435,7 @@ async function mount(port) {
       }
     } finally {
       if (changing) committing = false;
+      if (native && (pendingActivation || destination)) activate();
     }
   }
 
@@ -430,6 +453,7 @@ async function mount(port) {
   };
   $('text').oncompositionend = () => {
     composing = false;
+    if (native) activate();
   };
   $('dialog').oncancel = (event) => {
     if (committing) event.preventDefault();
@@ -469,6 +493,7 @@ async function mount(port) {
   window.addEventListener('resize', () => {
     if (innerWidth <= 850 && mode === 'split') perform('mode', 'chat');
     layout();
+    native?.pair.show();
     files.header();
     if ($('desk').style.getPropertyValue('--pane') && $('work').offsetWidth && !prefsUi.shown())
       resizePane($('work').offsetWidth);
@@ -490,6 +515,62 @@ async function mount(port) {
   navigation();
   title();
   await refresh();
+  function occupied() {
+    return (
+      document.hidden ||
+      $('dialog').open ||
+      committing ||
+      composing ||
+      files.uploading() ||
+      files.editing() ||
+      prefsUi.shown() ||
+      !port.active()
+    );
+  }
+  async function activate() {
+    if (!native || taking || occupied() || (!pendingActivation && !destination)) return;
+    taking = true;
+    try {
+      if (!destination) {
+        pendingActivation = false;
+        destination = await port.shell('activation');
+      }
+      if (!destination || occupied()) return;
+      if (destination.assistant || destination.room) {
+        const next = destination;
+        destination = null;
+        await go(next);
+      } else {
+        desktop.section = 'tasks';
+        $('finder').value = search = '';
+        await refresh();
+        if (occupied() || problem) return;
+        const dest = destination;
+        destination = null;
+        await jobs.openRun(dest);
+      }
+    } catch (e) {
+      error(e);
+    } finally {
+      taking = false;
+      if (pendingActivation && !destination) activate();
+    }
+  }
+  if (native) {
+    const receive = () => {
+      pendingActivation = true;
+      activate();
+    };
+    window.addEventListener('dalapp-activated', () => {
+      if (occupied() && !document.hidden) notice(pc.wait);
+      receive();
+    });
+    window.addEventListener('dalapp-visible', receive);
+    $('dialog').addEventListener('close', activate);
+    window.addEventListener('dalapp-preferences-closed', activate);
+    window.addEventListener('dalapp-file-finished', activate);
+    receive();
+  }
   $('app').classList.add('ready');
 }
 connect()

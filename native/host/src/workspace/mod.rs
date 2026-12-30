@@ -28,6 +28,39 @@ pub struct Workspace {
     identity: Arc<Vec<File>>,
 }
 
+#[cfg(windows)]
+impl Workspace {
+    pub(crate) fn directory_id(&self) -> io::Result<(u64, [u8; 16])> {
+        platform::id(self.identity.last().ok_or_else(changed)?)
+    }
+    pub(crate) fn command_folder(path: &Path, private: &Path) -> io::Result<Self> {
+        let selected = Self::open(path)?;
+        let private = Self::open(private)?;
+        let selected_id = selected.directory_id()?;
+        let private_id = private.directory_id()?;
+        for handle in selected.identity.iter() {
+            if platform::id(handle)? == private_id {
+                return Err(changed());
+            }
+        }
+        for handle in private.identity.iter() {
+            if platform::id(handle)? == selected_id {
+                return Err(changed());
+            }
+        }
+        Ok(selected)
+    }
+    pub fn hold(&self) -> io::Result<Vec<File>> {
+        let handles = self
+            .identity
+            .iter()
+            .map(platform::hold)
+            .collect::<io::Result<Vec<_>>>()?;
+        same(&handles, &platform::root(&self.root)?)?;
+        Ok(handles)
+    }
+}
+
 pub struct Snapshot {
     owner: Arc<Vec<File>>,
     relative: String,

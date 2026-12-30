@@ -14,6 +14,7 @@ on:
           - native-offline
           - linux-host
           - vps-candidate
+          - windows-candidate
 
 permissions:
   contents: read
@@ -23,6 +24,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows-candidate:
+    if: inputs.target == 'windows-candidate'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Windows desktop toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          dotnet tool install --global wix --version 5.0.2
+      - name: Package isolated Windows desktop
+        shell: pwsh
+        run: ./native/windows/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dalapp-windows-candidate-${{ github.sha }}
+          path: native/windows/build/dalapp-v*-windows-x64.msi
+          if-no-files-found: error
+
   linux-host:
     if: inputs.target == 'linux-host' || inputs.target == 'vps-candidate'
     uses: ./.github/workflows/linux-host.yml

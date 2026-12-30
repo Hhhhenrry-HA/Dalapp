@@ -22,7 +22,7 @@ private enum class Tool(val label: Int, val kind: String, val type: String) {
 internal fun Vps.tools(target: JsonObject) {
     open(R.string.vps_tools, { intent("profile") { put("target", target) } }) { profile ->
         SectionCard(profile.jsonObject.string("name"), stringResource(R.string.vps_tool_info)) {
-            Tool.entries.forEach { tool ->
+            Tool.entries.filterNot { windows && it == Tool.Command }.forEach { tool ->
                 Menu(tool.label) { toolList(target, tool) }
             }
         }
@@ -44,7 +44,7 @@ private fun Vps.toolList(target: JsonObject, tool: Tool) {
                     Action(R.string.vps_replace) { toolEditor(target, tool, item) }
                 } else Text(stringResource(R.string.vps_shared_tool))
                 Action(R.string.ext_delete) {
-                    confirm(R.string.ext_delete, R.string.vps_remove_tool, item.string("name")) {
+                    confirm(R.string.ext_delete, if (windows) R.string.pc_remove_tool else R.string.vps_remove_tool, item.string("name")) {
                         change {
                             call("remove-resource", buildJsonObject {
                                 put("id", item.string("id")); put("revision", item.number("revision"))
@@ -98,7 +98,7 @@ private fun Vps.toolEditor(target: JsonObject, tool: Tool, old: JsonObject? = nu
                 Tool.Search -> endpoint.isNotBlank() && token.isNotBlank()
             }
             Action(R.string.ext_save, name.isNotBlank() && complete) {
-                confirm(R.string.ext_save, R.string.vps_edit_info, name) {
+                confirm(R.string.ext_save, if (windows) R.string.pc_edit_info else R.string.vps_edit_info, name) {
                     val data = buildJsonObject {
                         if (old != null) {
                             put("id", old.string("id")); put("revision", old.number("revision"))

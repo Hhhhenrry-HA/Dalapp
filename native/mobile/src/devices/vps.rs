@@ -24,7 +24,7 @@ pub(super) struct Grant {
 }
 
 impl Grant {
-    fn issue(home: &str) -> Result<Self> {
+    pub(super) fn issue(home: &str) -> Result<Self> {
         let key = Credential::issue()?;
         let mut secret = String::with_capacity(64);
         for byte in key.key_bytes() {

@@ -14,7 +14,7 @@ import kotlinx.serialization.json.*
 private const val PAGE = 40
 
 internal fun Vps.assistants(after: String? = null) {
-    open(R.string.vps_assistants, {
+    open(if (windows) R.string.pc_assistants else R.string.vps_assistants, {
         intent("contacts") { put("after", after); put("limit", PAGE) }
     }) { result ->
         val contacts = result.jsonArray.map { it.jsonObject }

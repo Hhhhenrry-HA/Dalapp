@@ -1,6 +1,6 @@
 import { $, h, action, row, modal, closeModal, notify, avatar, icon } from './view.js';
 import { sha, download } from './workspace.js';
-import { jobs as j, word as w, phase, fileWords as f } from './strings.js';
+import { jobs as j, word as w, pc, phase, fileWords as f } from './strings.js';
 
 const headline = (text) => '<div class="list-heading">' + h(text) + '</div>';
 const itemKey = (item) => String(item.run) + ':' + (item.operation || item.ticket?.revision || '');
@@ -64,7 +64,13 @@ function details(a, ctx) {
     return d.reply
       .map((p, index) => (p.file ? inspect(index, p.file.path, p.file.size) : field(j.reply, p.text)))
       .join('');
-  return field(j.tool, d.call.name) + field(j.command, text(d.call.arguments));
+  if (d.unavailable) return field(j.tool, w.different);
+  const command = d.command;
+  return (
+    (command
+      ? field(j.tool, command.name) + field(pc.location, command.folder) + field(pc.script, command.script)
+      : field(j.tool, d.call.name)) + field(j.command, text(d.call.arguments))
+  );
 }
 
 export function tasks(ctx) {
@@ -200,7 +206,7 @@ export function tasks(ctx) {
           details(item, ctx) +
             '<div class="actions row">' +
             action('decision', j.deny, 'button', '', 'no') +
-            action('decision', j.allow, 'button primary', '', 'yes') +
+            (item.detail.unavailable ? '' : action('decision', j.allow, 'button primary', '', 'yes')) +
             '</div>',
         );
       }
@@ -333,5 +339,15 @@ export function tasks(ctx) {
       }
     }
   }
-  return { refresh, list, command, marker, pending: () => approvals.length };
+  async function openRun({ run, review }) {
+    const item = approvals.find((a) => a.run === run);
+    if (review && item) return command('review', itemKey(item));
+    for (const page of lists.values()) {
+      const hit = page.items.find((i) => i.run === run);
+      if (hit)
+        return page.op === 'works' ? command('work', String(hit.id)) : command('scheduled', String(run));
+    }
+    if (review) notify(j.done);
+  }
+  return { refresh, list, command, openRun, marker, pending: () => approvals.length };
 }

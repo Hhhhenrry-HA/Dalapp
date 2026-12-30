@@ -24,7 +24,7 @@ internal fun Vps.providers() {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Action(R.string.vps_replace) { provider(name) }
                     Action(R.string.ext_delete) {
-                        confirm(R.string.ext_delete, R.string.vps_provider_remove, name) {
+                        confirm(R.string.ext_delete, if (windows) R.string.pc_remove_service else R.string.vps_provider_remove, name) {
                             change {
                                 call("remove-service", buildJsonObject {
                                     put("service", name); put("revision", service.number("revision"))
@@ -73,7 +73,7 @@ private fun Vps.provider(name: String) {
             }
             Action(R.string.ext_save, address.isNotBlank() && ids.isNotEmpty() &&
                 (!newModels || (window.toIntOrNull() ?: 0) > (reserve.toIntOrNull() ?: Int.MAX_VALUE))) {
-                confirm(R.string.ext_save, R.string.vps_edit_info, name) {
+                confirm(R.string.ext_save, if (windows) R.string.pc_edit_info else R.string.vps_edit_info, name) {
                     val data = buildJsonObject {
                         put("service", name)
                         put("revision", result.jsonObject.number("revision") + 1)

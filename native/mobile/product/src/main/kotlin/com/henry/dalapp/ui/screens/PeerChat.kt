@@ -73,6 +73,14 @@ internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Action(R.string.peer_work) { work(remote, contact) }
                 Action(R.string.peer_delegate) { composeAt(remote, contact, "", true) }
+                if (remote && windows && after == null) {
+                    val assistant = target.string("assistant")
+                    val last = chat.rows("records").firstOrNull()
+                    Action(R.string.pc_approvals) { computerApprovals(assistant) }
+                    if (last != null && last.text("phase") in setOf("Accepted", "Requesting", "Writing", "AwaitingApproval")) {
+                        ComputerStop(assistant, name, last.getValue("run"))
+                    }
+                }
             }
         }
 
@@ -117,7 +125,7 @@ private fun Vps.Handoff(remote: Boolean, name: String, text: String) {
     if (text.isBlank()) return
     Action(R.string.peer_forward) {
         open(R.string.peer_forward, { people(!remote) }) { list ->
-            Text(stringResource(if (remote) R.string.peer_phone else R.string.peer_server))
+            Text(stringResource(if (remote) R.string.peer_phone else remoteLabel))
             if (list.jsonArray.isEmpty()) Text(stringResource(R.string.vps_empty))
             list.jsonArray.map { it.jsonObject }.forEach { other ->
                 SectionCard(other.summary()) {
@@ -138,7 +146,7 @@ private fun Vps.composeAt(remote: Boolean, contact: JsonObject, text: String, ta
         val chat = readAt(remote, "peer_dialog") { put("target", target) }
         buildJsonObject { put("chat", chat); put("receipt", seen) }
     }) { result ->
-        SectionCard(contact.summary(), stringResource(if (remote) R.string.peer_server else R.string.peer_phone)) {
+        SectionCard(contact.summary(), stringResource(if (remote) remoteLabel else R.string.peer_phone)) {
             val chat = result.jsonObject.obj("chat")
             Checked(result.jsonObject.getValue("receipt"), remote, key) {
                 ComposeAt(remote, key, chat, text, null, true)
@@ -215,6 +223,11 @@ private fun Vps.thread(remote: Boolean, contact: JsonObject, id: Long, before: L
         val head = data.obj("work")
         if (before == null) Reconnect()
         Text(head.string("title"), style = MaterialTheme.typography.titleMedium)
+        if (windows && remote && before == null && head.on("active")) {
+            val assistant = target.string("assistant")
+            if (head.on("approval")) Action(R.string.pc_approvals) { computerApprovals(assistant) }
+            ComputerStop(assistant, contact.string("name"), head.getValue("run"), JsonPrimitive(id))
+        }
         data.text("next").toLongOrNull()?.let { next ->
             Action(R.string.peer_older) { thread(remote, contact, id, next) }
         }

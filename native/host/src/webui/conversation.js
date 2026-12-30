@@ -13,7 +13,7 @@ import {
   notice,
   notify,
 } from './view.js';
-import { auth, word as w, errors, phase, jobs, fileWords as f } from './strings.js';
+import { auth, pc, word as w, errors, phase, jobs, fileWords as f } from './strings.js';
 
 const working = (status) =>
   ['Accepted', 'Requesting', 'AwaitingApproval', 'Writing', 'Stopping'].includes(status);
@@ -98,6 +98,7 @@ export function conversation(ctx) {
     $('offline').hidden = true;
     $('messages').lastMarkup = undefined;
     if (!route) paint();
+    else ctx.native?.pair.show();
   }
   async function fetchPage(next) {
     if (route.room) return read('room', { ...route, before: next });
@@ -201,7 +202,7 @@ export function conversation(ctx) {
         '<div class="emptyThread">' +
         (route
           ? avatar(key, 68) + '<b>' + h(title()) + '</b>' + (route.room ? w.groupHint : w.start)
-          : w.empty) +
+          : ctx.native?.pair.empty() || w.empty) +
         '</div>';
     const feed = $('feed'),
       messages = $('messages');
@@ -216,6 +217,7 @@ export function conversation(ctx) {
           : oldTop;
       restored = true;
     }
+    if (!route) ctx.native?.pair.show();
     compose();
   }
 
@@ -226,7 +228,9 @@ export function conversation(ctx) {
       (pending
         ? errors.pending
         : !route
-          ? w.noPeople
+          ? ctx.native
+            ? ''
+            : w.noPeople
           : !rights.send
             ? w.readOnly
             : !route.room && !model?.ready
@@ -332,6 +336,12 @@ export function conversation(ctx) {
       }
     }, 650);
   }
+  function checkAttach() {
+    if (!route?.assistant || route.id || !head) throw Error('oneFile');
+    if (store.queued.has(key) || posting) throw Error('busy');
+    if (scene.attachment) throw Error('attachment');
+    return scene;
+  }
   function attach(attachment) {
     if (!route || route.room || store.queued.has(key)) return;
     scene.attachment = attachment;
@@ -410,7 +420,13 @@ export function conversation(ctx) {
     }
     if (rights.files && route?.room) links.push(row('delivery', 'file', f.products));
     if (rights.tasks && rights.send && route?.assistant) links.push(row('commission', 'tasks', jobs.new));
-    if (rights.groups && rights.send) links.push(row('create', 'people', w.newGroup));
+    if (ctx.native)
+      links.push(
+        row('pc.friend', 'userplus', pc.new),
+        row('settings', 'term', pc.commands, '', 'commands'),
+      );
+    if (rights.groups && rights.send && ctx.people().length)
+      links.push(row('create', 'people', w.newGroup));
     links.push(row('settings', 'settings', w.settings));
     modal(title() || 'Dalapp', links.join(''));
   }
@@ -427,7 +443,7 @@ export function conversation(ctx) {
             info(w.policy, model?.mode === 'Automatic' ? w.automatic : w.ask)) +
         '</dl>' +
         (route.room ? '<p class="detail">' + h(head?.group.announcement || w.groupHint) + '</p>' : '') +
-        row('settings', 'shield', w.grant, auth.sessions, 'access'),
+        row('settings', 'shield', w.grant, ctx.native ? pc.access : auth.sessions, 'access'),
     );
   }
 
@@ -480,7 +496,11 @@ export function conversation(ctx) {
                 model.model === choice.name && choice.service === model.service,
               ),
             )
-            .join('') || '<p>' + w.none + '</p>',
+            .join('') ||
+            '<p>' +
+              w.none +
+              '</p>' +
+              (ctx.native ? row('settings', 'phone', pc.access, pc.services, 'access') : ''),
         );
       case 'choose':
         if (key !== modelMenu.key) throw Error('stale');
@@ -492,6 +512,12 @@ export function conversation(ctx) {
         closeModal();
         return ctx.refresh();
       case 'attach':
+        if (ctx.native && !route.id)
+          return modal(
+            f.attach,
+            row('fs.local', 'plus', pc.localFile, pc.copy) +
+              row('fs.fileList', 'folder', f.files, f.quoteHint),
+          );
         closeModal();
         if (rights.send) notify(f.quoteHint);
         return ctx.changeMode('split', true);
@@ -547,5 +573,5 @@ export function conversation(ctx) {
       }
     }
   }
-  return { bind, refresh, command, running, title, attach, resetInput, paint };
+  return { bind, refresh, command, running, title, attach, checkAttach, resetInput, paint };
 }

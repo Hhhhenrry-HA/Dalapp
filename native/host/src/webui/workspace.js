@@ -1,5 +1,5 @@
 import { $, h, icon, action, tool, row, modal, closeModal, notify } from './view.js';
-import { auth, fileWords as f, message } from './strings.js';
+import { auth, pc, fileWords as f, message } from './strings.js';
 
 const base = (path) => path.split('/').at(-1);
 const size = (bytes) =>
@@ -337,45 +337,172 @@ export function workspace(ctx) {
     Object.assign(at, { path, query, tab: 'files', offsets: [], filesScroll: 0 });
     await load();
   }
+  async function transfer(file, dest, ticket, progress) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const request = {
+      ...dest,
+      name: file.name,
+      request: nonce(),
+      size: bytes.length,
+      digest: await sha(bytes),
+    };
+    let offset = 0;
+    while (ticket === revision) {
+      const chunk = bytes.subarray(offset, offset + 131072);
+      progress(f.progress + ' · ' + size(offset) + ' / ' + size(bytes.length));
+      const result = await write('upload', { ...request, offset, bytes: Array.from(chunk) });
+      if (result.file) {
+        if (result.file.digest !== request.digest) throw Error('integrity');
+        return result.file;
+      }
+      if (!chunk.length || result.offset !== offset + chunk.length) throw Error('integrity');
+      offset = result.offset;
+    }
+    throw Error('stale');
+  }
   async function upload(file) {
     if (!file || uploading) return;
     if (file.size > projects.max_input) return notify(f.limit);
-    const ticket = revision,
-      dest = folder();
+    const ticket = revision;
     uploading = true;
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const transfer = {
-        ...dest,
-        name: file.name,
-        request: nonce(),
-        size: bytes.length,
-        digest: await sha(bytes),
-      };
-      let offset = 0;
-      while (ticket === revision) {
-        const chunk = bytes.subarray(offset, offset + 131072);
-        $('path').textContent = f.progress + ' · ' + size(offset) + ' / ' + size(bytes.length);
-        const result = await write('upload', { ...transfer, offset, bytes: Array.from(chunk) });
-        if (result.file) {
-          if (result.file.digest !== transfer.digest) throw Error('integrity');
-          notify(f.done);
-          if (ticket === revision) await load();
-          return;
-        }
-        if (!chunk.length || result.offset !== offset + chunk.length) throw Error('integrity');
-        offset = result.offset;
-      }
+      await transfer(file, folder(), ticket, (info) => ($('path').textContent = info));
+      notify(f.done);
+      if (ticket === revision) await load();
     } finally {
       uploading = false;
       if (ticket === revision) $('path').textContent = '/' + at.path;
+      if (ctx.native) window.dispatchEvent(new Event('dalapp-file-finished'));
     }
+  }
+
+  async function offer(file) {
+    if (!file || uploading) throw Error('oneFile');
+    const ticket = revision,
+      draft = ctx.checkAttach();
+    modal(f.attach, '<p id="choosing">' + f.loading + '</p>');
+    const loading = $('choosing');
+    const available = await read('projects', { assistant });
+    if (!loading.isConnected) return;
+    if (ticket !== revision || draft !== ctx.checkAttach()) throw Error('stale');
+    if (file.size > available.max_input) {
+      loading.textContent = f.limit;
+      return;
+    }
+    const items = available.items.filter((p) => p.access === 'write');
+    if (!items.length) throw Error('destination');
+    modal(
+      f.attach,
+      '<p>' +
+        h(file.name) +
+        ' · ' +
+        size(file.size) +
+        '</p><p>' +
+        pc.copy +
+        '</p><label class="pc-field">' +
+        f.project +
+        '<select id="copyTo">' +
+        items
+          .map(
+            ({ item }, i) =>
+              '<option value="' +
+              i +
+              '" ' +
+              (item.id === at.project ? 'selected' : '') +
+              '>' +
+              h(item.name) +
+              '</option>',
+          )
+          .join('') +
+        '</select></label><p id="copyState" role="status"></p><div class="actions">' +
+        action('fs.copy', pc.sendFile, 'button primary') +
+        '</div>',
+    );
+    const select = $('copyTo');
+    select.copy = async () => {
+      if (ticket !== revision || draft !== ctx.checkAttach()) throw Error('stale');
+      const { item, epoch } = items[Number(select.value)];
+      const target = { assistant, project: item.id, revision: item.revision, epoch };
+      const progress = $('copyState');
+      const accept = $('dialogBody').querySelector('[data-do="fs.copy"]');
+      let copied = false;
+      uploading = accept.disabled = select.disabled = true;
+      try {
+        const { directory } = await read('list', { ...target, path: '', query: '', offset: 0 });
+        if (ticket !== revision || draft !== ctx.checkAttach()) throw Error('stale');
+        const saved = await transfer(
+          file,
+          { ...target, directory },
+          ticket,
+          (info) => (progress.textContent = info),
+        );
+        copied = true;
+        progress.textContent = f.uploaded;
+        if (ticket !== revision || draft !== ctx.checkAttach()) throw Error('stale');
+        closeModal();
+        ctx.attach({ file: { ...target, entry: { path: saved.path, id: saved.id } }, snapshot: true });
+        notify(f.uploaded);
+        if (at.tab === 'files' && at.project === item.id && ctx.mode() !== 'chat') await load();
+      } catch (e) {
+        if (!copied) {
+          progress.textContent = '';
+          if (!['uncertain', 'stale', 'integrity'].includes(e.message))
+            accept.disabled = select.disabled = false;
+        }
+        throw e;
+      } finally {
+        uploading = false;
+      }
+    };
+  }
+  if (ctx.native) {
+    const thread = $('thread');
+    const hover = (on) => {
+      if (on) thread.dataset.drop = pc.drop;
+      else delete thread.dataset.drop;
+    };
+    document.addEventListener('dragover', (event) => {
+      if (!event.dataTransfer.types.includes('Files')) return;
+      event.preventDefault();
+      const valid = !$('dialog').open && Boolean(assistant) && thread.contains(event.target);
+      event.dataTransfer.dropEffect = valid ? 'copy' : 'none';
+      hover(valid);
+    });
+    document.addEventListener('dragleave', (e) => {
+      if (!e.relatedTarget) hover(false);
+    });
+    document.addEventListener('drop', (e) => {
+      hover(false);
+      if (!e.dataTransfer.types.includes('Files')) return;
+      e.preventDefault();
+      if ($('dialog').open || !thread.contains(e.target)) return;
+      const files = e.dataTransfer.files;
+      if (files.length !== 1 || e.dataTransfer.items[0]?.webkitGetAsEntry()?.isDirectory)
+        return notify(message(Error('oneFile')));
+      offer(files[0]).catch(ctx.error);
+    });
   }
 
   async function command(verb, id) {
     if (uploading) return notify(f.uploading);
     const ticket = revision;
     switch (verb) {
+      case 'local': {
+        ctx.checkAttach();
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.onchange = () => {
+          if (input.files.length && ticket === revision && ctx.route()?.assistant === assistant)
+            offer(input.files[0]).catch(ctx.error);
+        };
+        input.click();
+        return;
+      }
+      case 'copy':
+        return $('copyTo').copy();
+      case 'fileList':
+        closeModal();
+        return ctx.changeMode('split', true);
       case 'tab':
         at.tab = id;
         return load();
@@ -500,5 +627,13 @@ export function workspace(ctx) {
       }
     }
   }
-  return { bind, header, load, command, openProduct, uploading: () => uploading };
+  return {
+    bind,
+    header,
+    load,
+    command,
+    openProduct,
+    editing: () => at?.edit != null,
+    uploading: () => uploading,
+  };
 }

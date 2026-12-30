@@ -51,7 +51,7 @@ private fun Vps.linkRooms() {
         Text(stringResource(R.string.peer_room_tip))
         listOf(false, true).forEach { remote ->
             val selected = if (remote) server else phone
-            SectionCard(stringResource(if (remote) R.string.peer_server else R.string.peer_phone)) {
+            SectionCard(stringResource(if (remote) remoteLabel else R.string.peer_phone)) {
                 result.jsonObject.rows(if (remote) "server" else "phone").forEach { group ->
                     val label = group.string("title") + " · " + group.getValue("members").jsonArray.size
                     PeerChoice(label, selected == group, ready) { if (remote) server = group else phone = group }
@@ -73,7 +73,7 @@ private fun Vps.createRoom(remote: Boolean) {
     open(R.string.peer_create, { people(remote) }) { entries ->
         var title by remember { mutableStateOf("") }
         val selected = remember { mutableStateListOf<JsonObject>() }
-        Text(stringResource(if (remote) R.string.peer_server else R.string.peer_phone))
+        Text(stringResource(if (remote) remoteLabel else R.string.peer_phone))
         PlainField(stringResource(R.string.vps_name), title) { title = it }
         entries.jsonArray.map { it.jsonObject }.forEach { row ->
             val target = row.obj("target")
@@ -124,7 +124,7 @@ private fun Vps.room(pair: JsonObject, before: Long? = null) {
                 val remote = end.on("remote")
                 val group = end.obj("group")
                 val key = end.obj("key")
-                SectionCard(group.string("title"), stringResource(if (remote) R.string.peer_server else R.string.peer_phone)) {
+                SectionCard(group.string("title"), stringResource(if (remote) remoteLabel else R.string.peer_phone)) {
                     Checked(end.getValue("receipt"), remote, key) {
                         val invited = remember(group) { mutableStateListOf<JsonObject>() }
                         end.rows("names").forEach { row ->

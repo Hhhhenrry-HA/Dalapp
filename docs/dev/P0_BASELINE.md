@@ -93,3 +93,8 @@ $flags = @('--offline','--no-daemon','--no-build-cache','--no-configuration-cach
 
 - [`faf95f7` 的 Windows 候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/artifacts/18261261448)完成实际打包。原 MSI 11,137,024 字节（解开外层 ZIP 后），SHA-256 `4cb5f4b3da1573a3d84369149343a71b71fd843538661934f02737a11731e87b`。较旧正式 MSI 减少 84.79%。旧包内置 JRE，候选依赖系统 WebView2，安装后占用和升级另验。
 - [私聊、混合工作原始记录](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/artifacts/18259869009)：云端 Windows x64 各 3,000 个事件；库文件分别为 70,459,392 / 45,080,576 字节，内核重开单次为 9.95 / 10.26 毫秒，含建样进程峰值为 15,278,080 / 17,027,072 字节。仅记该提交的独立工作区测量；同轮 Linux ARM64 失败，整轮未通过。
+
+### 第七批第二轮云端对照
+
+- [`d20dafb` 的 Windows 候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18262560097) 11,145,216 字节，SHA-256 `e424c2632c515141f59133ad7815eedeb24085778529d43fe3875aeb136ceec0`，较 v0.0.37 的 MSI 减少 84.78%。
+- [内核样本](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18261399304)：在该轮 Windows x64 临时主机，私聊、混合各 3,000 个事件。库文件 70,459,392 / 45,080,576 字节，重开单次 5.95 / 6.84 毫秒，含建样进程峰值 14,761,984 / 17,395,712 字节。按上面的口径仅作内核取样。

@@ -6,6 +6,12 @@ on:
       joint:
         type: boolean
         default: false
+      source_run:
+        type: string
+        default: ''
+      source_manifest:
+        type: string
+        default: ''
     outputs:
       manifest:
         value: ${{ jobs.assemble.outputs.manifest }}
@@ -18,6 +24,7 @@ env:
 
 jobs:
   build:
+    if: inputs.source_run == ''
     name: Rebuild and test on ${{ matrix.runner }}
     strategy: &platforms
       fail-fast: false
@@ -104,12 +111,18 @@ jobs:
 
   service:
     needs: assemble
+    if: >-
+      !cancelled() && (needs.assemble.result == 'success'
+      || (inputs.joint && inputs.source_run != '' && inputs.source_manifest != ''))
+    permissions:
+      actions: read
+      contents: read
     name: Exercise the shipped user service on ${{ matrix.runner }}
     strategy: *platforms
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     env:
-      DALAPP_MANIFEST: ${{ needs.assemble.outputs.manifest }}
+      DALAPP_MANIFEST: ${{ inputs.source_manifest || needs.assemble.outputs.manifest }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -117,10 +130,18 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: linux-staging
+          run-id: ${{ inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/dalapp-stage
       - name: Prepare the isolated browser and Android QR reader
         if: inputs.joint && runner.arch == 'X64'
         run: |
+          # The minimal VM can render Latin text but no Chinese characters.
+          if ! fc-list :lang=zh-cn | grep -F 'Noto Sans CJK SC' > /dev/null; then
+            sudo -n apt-get -o Acquire::Retries=3 update -qq
+            sudo -n apt-get -o Acquire::Retries=3 install -y --no-install-recommends fonts-noto-cjk
+          fi
+          fc-list :lang=zh-cn | grep -F 'Noto Sans CJK SC'
           python3 -m venv "$RUNNER_TEMP/web-acceptance"
           "$RUNNER_TEMP/web-acceptance/bin/pip" install --disable-pip-version-check playwright==1.55.0
           echo "$RUNNER_TEMP/web-acceptance/bin" >> "$GITHUB_PATH"
@@ -145,7 +166,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - uses: actions/upload-artifact@v4
-        if: inputs.joint && runner.arch == 'X64'
+        if: inputs.joint && runner.arch == 'X64' && inputs.source_run == ''
         with:
           name: linux-synthetic-backup-${{ github.sha }}
           path: |

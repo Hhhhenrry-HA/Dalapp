@@ -7,8 +7,10 @@ from pathlib import Path
 import re
 from statistics import median
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as xml
+import zipfile
 
 
 def run(*args, timeout=45):
@@ -54,12 +56,13 @@ def process(package):
 
 def labels():
     # Use the UI's own accessible names for navigation, not a copy contract.
-    resources = xml.parse("app/src/main/res/values/home.xml")
-    return {node.attrib["name"]: node.text for node in resources.findall("string")}
+    base = Path("app/src/main/res/values")
+    return {node.attrib["name"]: node.text for name in ("home", "assistant_drawer")
+            for node in xml.parse(base / f"{name}.xml").findall("string")}
 
 
-def control(package, label):
-    deadline = time.monotonic() + 25
+def control(package, label, scroll=False):
+    deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
         target = f"/data/local/tmp/dalapp-{time.monotonic_ns()}.xml"
         reply = shell("uiautomator", "dump", target)
@@ -71,13 +74,22 @@ def control(package, label):
         if start == -1 or end < start:
             time.sleep(0.5)
             continue
-        for node in xml.fromstring(view[start:end + len("</hierarchy>")]).iter("node"):
-            if (node.get("package") == package and node.get("enabled") == "true"
-                    and label in (node.get("text"), node.get("content-desc"))):
-                x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", node.get("bounds")))
+        tree = xml.fromstring(view[start:end + len("</hierarchy>")])
+        area = None
+        for node in tree.iter("node"):
+            if node.get("package") != package or node.get("enabled") != "true":
+                continue
+            x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", node.get("bounds")))
+            if scroll and node.get("scrollable") == "true" and y2 > y1:
+                area = ((x1 + x2) // 2, y1 + (y2 - y1) * 3 // 4, y1 + (y2 - y1) // 4)
+            if (label in (node.get("text"), node.get("content-desc"))
+                    or label.startswith(":id/") and node.get("resource-id", "").endswith(label)):
                 if x2 > x1 and y2 > y1:
                     return str((x1 + x2) // 2), str((y1 + y2) // 2)
-    raise RuntimeError(f"navigation unavailable: {package}")
+        if area:
+            x, start, end = area
+            shell("input", "swipe", str(x), str(start), str(x), str(end), "350")
+    raise RuntimeError(f"navigation unavailable: {package} / {label}")
 
 
 def launch(package, resume=False):
@@ -92,7 +104,7 @@ def launch(package, resume=False):
     elapsed = time.monotonic_ns() - started
     state = dict(re.findall(r"^(\w+):\s*(\S+)", report, re.MULTILINE))
     require(state.get("Status") == "ok" and package in report, "activity launch failed")
-    require(resume or state.get("LaunchState") == "COLD", "not a cold launch")
+    require(resume or state.get("LaunchState") == "COLD", f"unexpected cold launch: {state.get('LaunchState')}")
     return {"launch_state": state.get("LaunchState"), "shell_elapsed_ns": elapsed,
             "wait_ms": int(state["WaitTime"])}
 
@@ -121,22 +133,54 @@ def exercise(package, report):
     shell("am", "force-stop", package)
 
 
+def legacy_export(package, root):
+    # Frozen selectors for the signed v0.0.37 app and API 35 DocumentsUI.
+    # Only after both performance profiles, never on a real phone.
+    navigation = labels()
+    launch(package)
+    shell("input", "tap", *control(package, navigation["home_me"]))
+    for label in (navigation["assistant_drawer_settings"], "备份与恢复", "选择保存位置并导出"):
+        shell("input", "tap", *control(package, label, scroll=True))
+    shell("input", "tap", *control("com.android.documentsui", ":id/button1"))
+    path = root / "legacy-synthetic.zip"
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        files = [name for name in shell("ls", "-1", "/sdcard/Download").splitlines()
+                 if re.fullmatch(r"dalapp-backup-\d{8}-\d{4}\.zip", name)]
+        if files:
+            name, = files
+            adb("pull", "/sdcard/Download/" + name, str(path))
+            if zipfile.is_zipfile(path):
+                break
+        time.sleep(1)
+    else:
+        raise RuntimeError("original export not saved")
+    inventory = Path(__file__).with_name("legacy_inventory.py")
+    result = json.loads(run(sys.executable, "-I", "-B", inventory, path))
+    require(result["format"] == "dalapp-backup-v6" and not result["declared_secrets"]
+            and result["archive_sha256"] == digest(path), "unexpected previous format")
+    shell("am", "force-stop", package)
+    return result
+
+
 def accept():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
             os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
-            os.environ.get("DALAPP_VERIFY_TARGET") == "joint-candidate", "disposable VM only")
+            os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck"), "disposable VM only")
     root = Path(os.environ["RUNNER_TEMP"])
     old = root / "previous.apk"
-    unsigned, = (root / "candidate").glob("*.apk")
+    unsigned = Path(os.environ["CANDIDATE_APK"])
     current = root / "isolated.apk"
     require(digest(old) == os.environ["PREVIOUS_SHA"] and
             digest(unsigned) == json.loads(os.environ["DALAPP_MOBILE_REPORT"])["apk"]["sha256"],
             "APK payload mismatch")
     wait_ready()
-    result = {"revision": os.environ["GITHUB_SHA"], "sdk": shell("getprop", "ro.build.version.sdk"),
+    result = {"revision": os.environ["DALAPP_PRODUCT_SHA"], "inspection": os.environ["GITHUB_SHA"],
+              "sdk": shell("getprop", "ro.build.version.sdk"),
               "abi": shell("getprop", "ro.product.cpu.abi"), "packages": {}}
-    for package, apk, source in (("com.henry.dalapp", old, old),
+    previous_package = "com.henry.dalapp"
+    for package, apk, source in ((previous_package, old, old),
                                  ("com.henry.dalapp.localcandidate", current, unsigned)):
         report = {"sha256": digest(source), "bytes": source.stat().st_size, "samples": []}
         result["packages"][package] = report
@@ -147,6 +191,8 @@ def accept():
             report["reopened"] = True
         finally:
             (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    result["legacy_export"] = legacy_export(previous_package, root)
+    (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 
 

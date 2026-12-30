@@ -16,6 +16,11 @@ on:
           - vps-candidate
           - windows-candidate
           - joint-candidate
+          - joint-recheck
+      source_run:
+        description: Original joint run ID (joint-recheck only)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -25,6 +30,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  original:
+    if: inputs.target == 'joint-recheck'
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      receipt: ${{ steps.source.outputs.receipt }}
+      manifest: ${{ steps.source.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Check the original candidate, build receipts and unchanged product sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL: ${{ inputs.source_run }}
+        run: |
+          [[ "$ORIGINAL" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ORIGINAL" > "$RUNNER_TEMP/source.json"
+          sha=$(jq -er 'select(.event=="workflow_dispatch" and .head_branch==env.GITHUB_REF_NAME and .head_repository.full_name==env.GITHUB_REPOSITORY and .path==".github/workflows/verify.yml") | .head_sha' "$RUNNER_TEMP/source.json")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$sha" HEAD
+          git diff --exit-code --no-renames --name-only "$sha" HEAD -- . \
+            ':!docs/dev/STATUS.md' ':!docs/dev/DECISIONS.md' ':!docs/dev/P0_BASELINE.md' \
+            ':!native/mobile/EVIDENCE.md' \
+            ':!.github/workflows/verify.yml' ':!.github/workflows/linux-host.yml' \
+            ':!native/distribution/verify_browser.py' ':!native/windows/verify_joint.py' \
+            ':!native/windows/verify_window.ps1' ':!tools/cutover/android_pair.py'
+          gh run download "$ORIGINAL" -n "joint-candidate-$sha" -D "$RUNNER_TEMP/original"
+          receipt="$RUNNER_TEMP/original/joint.json"
+          jq -e --arg sha "$sha" '.commit==$sha and .independent_homes and .windows_reinstall' "$receipt"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "receipt=$(jq -c . "$receipt")" >> "$GITHUB_OUTPUT"
+          echo "manifest=$(jq -er .linux_manifest "$receipt")" >> "$GITHUB_OUTPUT"
+
   windows-candidate:
     if: inputs.target == 'windows-candidate' || inputs.target == 'joint-candidate'
     runs-on: windows-2025
@@ -51,8 +96,23 @@ jobs:
   linux-host:
     if: inputs.target == 'linux-host' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
     uses: ./.github/workflows/linux-host.yml
+    permissions:
+      actions: read
+      contents: read
     with:
       joint: ${{ inputs.target == 'joint-candidate' }}
+
+  linux-recheck:
+    if: inputs.target == 'joint-recheck'
+    needs: original
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/linux-host.yml
+    with:
+      joint: true
+      source_run: ${{ inputs.source_run }}
+      source_manifest: ${{ needs.original.outputs.manifest }}
 
   native-offline:
     if: inputs.target == 'android-candidate' || inputs.target == 'native-offline' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
@@ -165,10 +225,17 @@ jobs:
           retention-days: 3
 
   android-pair:
-    if: inputs.target == 'joint-candidate'
-    needs: android-candidate
+    if: >-
+      !cancelled() && ((inputs.target == 'joint-candidate' && needs.android-candidate.result == 'success')
+      || (inputs.target == 'joint-recheck' && needs.original.result == 'success'))
+    needs: [android-candidate, original]
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 18
+    env:
+      DALAPP_MOBILE_REPORT: ${{ needs.original.outputs.receipt || needs.android-candidate.outputs.report }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -179,7 +246,9 @@ jobs:
           java-version: '21'
       - uses: actions/download-artifact@v4
         with:
-          name: android-candidate-${{ github.sha }}
+          name: android-candidate-${{ needs.original.outputs.sha || github.sha }}
+          run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/candidate
       - name: Fetch the pinned old signed APK for comparison
         env:
@@ -199,12 +268,19 @@ jobs:
           keytool -genkeypair -alias ephemeral -keyalg RSA -keystore "$RUNNER_TEMP/guest.p12" -storepass isolated -keypass isolated -dname CN=Disposable -validity 1
           signer="$ANDROID_HOME/build-tools/$tools/apksigner"
           "$signer" verify "$RUNNER_TEMP/previous.apk"
-          "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/isolated.apk" "$RUNNER_TEMP"/candidate/*.apk
+          shopt -s nullglob globstar
+          candidates=("$RUNNER_TEMP"/candidate/**/*.apk)
+          [[ ${#candidates[@]} == 1 ]]
+          expected=$(jq -er .apk.sha256 <<< "$DALAPP_MOBILE_REPORT")
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          echo "$expected  ${candidates[0]}" | sha256sum --check
+          echo "CANDIDATE_APK=${candidates[0]}" >> "$GITHUB_ENV"
+          "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/isolated.apk" "${candidates[0]}"
           "$signer" verify "$RUNNER_TEMP/isolated.apk"
       - name: Compare actual cold starts and foreground resumes offline
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
-          DALAPP_MOBILE_REPORT: ${{ needs.android-candidate.outputs.report }}
+          DALAPP_PRODUCT_SHA: ${{ needs.original.outputs.sha || github.sha }}
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           if [[ ! -w /dev/kvm ]]; then
@@ -229,8 +305,15 @@ jobs:
           retention-days: 7
 
   joint:
-    if: inputs.target == 'joint-candidate'
-    needs: [linux-host, windows-candidate, native-offline, android-candidate]
+    if: >-
+      !cancelled() && ((inputs.target == 'joint-candidate' && needs.linux-host.result == 'success'
+      && needs.windows-candidate.result == 'success' && needs.native-offline.result == 'success'
+      && needs.android-candidate.result == 'success')
+      || (inputs.target == 'joint-recheck' && needs.original.result == 'success'))
+    needs: [linux-host, windows-candidate, native-offline, android-candidate, original]
+    permissions:
+      actions: read
+      contents: read
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -242,23 +325,28 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: dalapp-windows-candidate-${{ github.sha }}
+          name: dalapp-windows-candidate-${{ needs.original.outputs.sha || github.sha }}
+          run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/windows
       - uses: actions/download-artifact@v4
         with:
-          name: linux-synthetic-backup-${{ github.sha }}
+          name: linux-synthetic-backup-${{ needs.original.outputs.sha || github.sha }}
+          run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/exchange
       - name: Inventory the frozen legacy Android ZIP without extracting or converting it
         run: python -I -B tools/cutover/legacy_inventory.py core/data/src/test/resources/dalapp-backup-v5.zip
       - name: Install the MSI, restore the same Linux archive as Android and reopen after reinstall
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
-          DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest }}
+          DALAPP_LINUX_MANIFEST: ${{ needs.original.outputs.manifest || needs.linux-host.outputs.manifest }}
           DALAPP_MOBILE_REPORT: ${{ needs.android-candidate.outputs.report }}
+          DALAPP_ORIGINAL_RECEIPT: ${{ needs.original.outputs.receipt }}
         run: python -I -B native/windows/verify_joint.py
       - uses: actions/upload-artifact@v4
         with:
-          name: joint-candidate-${{ github.sha }}
+          name: ${{ inputs.target }}-${{ github.sha }}
           path: ${{ runner.temp }}/joint.json
           if-no-files-found: error
           retention-days: 7

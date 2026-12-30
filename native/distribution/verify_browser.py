@@ -82,7 +82,7 @@ def journey(ctl, assistant, path, enable, admin):
             # Only this synthetic origin is accessible to the isolated profile.
             context = engine.chromium.launch_persistent_context(
                 profile, channel="chrome", headless=True, ignore_https_errors=True,
-                viewport={"width": 1280, "height": 800}, service_workers="block")
+                viewport={"width": 1280, "height": 800}, service_workers="block", locale="zh-CN")
             try:
                 context.route("**/*", lambda route: route.continue_() if
                               route.request.url.startswith(origin + "/") else route.abort())
@@ -106,12 +106,14 @@ def journey(ctl, assistant, path, enable, admin):
             page.locator('#roster [data-do="select"]').click()
             page.locator("#text").fill(draft)
             expect(page.locator("#text")).to_have_value(draft)
-            page.screenshot(path=Path(os.environ["RUNNER_TEMP"]) / "web-chat.png", scale="css")
+            page.screenshot(path=Path(os.environ["RUNNER_TEMP"]) / "web-chat.png",
+                            scale="css", animations="disabled")
         r.require(ctl("restart")["home"] == assistant["home"], "WEB_HOME")
         with window() as page:
             expect(page.locator("#text")).to_have_value(draft, timeout=15000)
             page.set_viewport_size({"width": 580, "height": 760})
-            page.screenshot(path=Path(os.environ["RUNNER_TEMP"]) / "web-reopened.png", scale="css")
+            page.screenshot(path=Path(os.environ["RUNNER_TEMP"]) / "web-reopened.png",
+                            scale="css", animations="disabled")
             r.require(not admin("revoke", origin=origin, id=grant["id"])["sessions"], "WEB_REVOKE")
             expect(page.locator("#app")).to_be_hidden(timeout=40000)
             expect(page.locator("#authButton")).to_be_visible()

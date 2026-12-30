@@ -8,10 +8,11 @@
 
 - [首轮联合候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/job/163425816645)的 Linux ARM64 离线恢复在重新取得写锁时返回 `Locked`。修复并发启动子进程暂留同一锁句柄导致的关库重开竞态：全部连接关闭后主动解锁，仍有写者立即拒绝。保留原始失败场景，另固定旧句柄晚关的时序。
 
-- **联合候选，已授权提交与云端验收。** 基于 `verify/linux-host-20261230` 的 `0e90de7`，按[两步决定](DECISIONS.md#311-第七批分两步交付2026-12-30)施工。[第六批联合供包已通过](../../native/mobile/EVIDENCE.md#联合候选的证据边界)；[Windows x64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52784519628) 的宿主构建通过，Tauri 窗口编译在 `main.rs:108` 报 E0277。本轮改为先构造 I/O 错误再返回，待复验 MSI。
+- **[第二轮联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360)**：候选 `verify/linux-host-20261230` 的 `d20dafb`。Linux AMD64 / ARM64、Chrome、Windows x64 MSI、内核、长聊天与 JNI 见[联合记录](../../native/mobile/EVIDENCE.md#联合候选的证据边界)和[新旧对照](P0_BASELINE.md#第七批切换前对照)。安卓与成品联验跟进中。Windows Tauri 编译错误已修复。
 - **接通与修复。** [按家导出、备份与隔离恢复](ARCHITECTURE.md#数据与升级)，手机增加单独确认的可读副本、保存后回读和防误发，Linux / Windows 增加[所有者入口和旧包盘点说明](../../native/distribution/README.md#离线导出与恢复演练)。[新旧对照](P0_BASELINE.md#第七批切换前对照)定位安卓包体退步，调整安装时解压的原生库打包方式，待新包取证。
+- **复核。** 原 APK 归档带一层随机目录，按唯一 APK 和原摘要定位；补 Windows 安装快捷方式、关窗恢复与唯一宿主，Chrome 中文截图，原正式版 V6 空账户导出盘点。按[原物复核](DECISIONS.md#314-联验原物复核2026-12-31)保留原始记录，产品输入变更则重新全量构建。本机只做静态检查。
 - **安卓口径。** [七项原入口](ANDROID_END_STATE.md)的 Agent 循环、模型请求与流、上下文压缩、私聊历史、工具与审批、群聊、定时任务沿用第六批[主机原页、落盘与重开记录及成品核验](../../native/mobile/EVIDENCE.md#联合候选的证据边界)。本轮未新增完成项、未删正式旧业务；新候选的两张依赖图、DEX、设备现场待验。保留正式应用、Swing、旧服务端及真实设备原件。
-- **提交前静态检查。** Rust 解析与锁定依赖、Kotlin 语法与资源、Python / PowerShell 语法、工作流及打包配置、Git 差异。未本机构建、运行测试。按主人要求在 [Verify Dalapp](../../.github/workflows/verify.yml) 单独选择 `joint-candidate`，按[联验证据和待验项](../../native/mobile/EVIDENCE.md#联合候选的证据边界)复验。真实设备与旧资料另按[切换条件](IMPLEMENTATION_PLAN.md#切换条件)取得授权。主人已授权通过后切换、清理被替代的实现并发布，仍有阻断项时保留正式版。
+- **切换前。** 隔离应用未接正式更新源。真实设备与旧资料按[切换条件](IMPLEMENTATION_PLAN.md#切换条件)另取得授权；[发布授权已确认](DECISIONS.md#313-第七批交接与发布授权2026-12-31)，阻断项解决前保留正式版。
 
 ### 第六批云端交接
 

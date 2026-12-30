@@ -68,14 +68,21 @@ def accept():
     require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            and os.environ.get("DALAPP_VERIFY_TARGET") == "joint-candidate", "disposable VM only")
+            and os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck"),
+            "disposable VM only")
     temp = Path(os.environ["RUNNER_TEMP"])
     msi, = (temp / "windows").glob("dalapp-v*-windows-x64.msi")
     packet = temp / "exchange/sample.dalappbk"
     sample = json.loads(packet.with_name("sample.json").read_bytes())
     receipt = sample["receipt"]
-    phone = json.loads(os.environ["DALAPP_MOBILE_REPORT"])
-    require(sample["commit"] == os.environ["GITHUB_SHA"]
+    recheck = os.environ["DALAPP_VERIFY_TARGET"] == "joint-recheck"
+    if recheck:
+        phone = json.loads(os.environ["DALAPP_ORIGINAL_RECEIPT"])
+        require(phone["windows_reinstall"] and phone["independent_homes"]
+                and phone["msi"]["sha256"] == digest(msi), "missing or different original installation")
+    else:
+        phone = json.loads(os.environ["DALAPP_MOBILE_REPORT"])
+    require(sample["commit"] == (phone["commit"] if recheck else os.environ["GITHUB_SHA"])
             and sample["manifest"] == os.environ["DALAPP_LINUX_MANIFEST"]
             and sample["frontend"] == phone["frontend"]
             and receipt["archive_sha256"] == digest(packet) == phone["archive_sha256"],
@@ -97,7 +104,9 @@ def accept():
         result = host(program, "restore-copy", root,
                       data={"file": str(packet), "password": password, "receipt": receipt})["summary"]
         home = result["imported_home"]
-        require(len({receipt["source_home"], home, phone["home"]}) == 3
+        if not recheck:
+            require(len({receipt["source_home"], home, phone["home"]}) == 3, "phone recovery identity reused")
+        require(home != receipt["source_home"]
                 and result["imported_assistants"] == [sample["assistant"]]
                 and result["imported_files"] == receipt["file_count"], "incorrect restoration")
         identity = {"home": home, "protocol": sample["protocol"]}
@@ -109,14 +118,21 @@ def accept():
     try:
         require(host(program, "check-home", root) == identity, "home changed after reinstall")
         check_export(program, root, sample, home)
+        subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File",
+                        Path(__file__).with_name("verify_window.ps1"), "-ExpectedHome", home],
+                       timeout=300, check=True)
+        require(host(program, "check-home", root) == identity, "desktop did not release the restored home")
+        check_export(program, root, sample, home)
     finally:
         installed(msi, False)
 
     report = {"commit": sample["commit"], "linux_manifest": sample["manifest"],
               "frontend": info["frontend"], "protocol": info["protocol"],
-              "archive_sha256": digest(packet), "independent_homes": True,
-              "windows_reinstall": True, "apk": phone["apk"],
+              "archive_sha256": digest(packet), "inspection": os.environ["GITHUB_SHA"],
+              "windows_reinstall": True, "desktop_hide_and_reopen": True, "apk": phone["apk"],
               "msi": {"bytes": msi.stat().st_size, "sha256": digest(msi)}}
+    if not recheck:
+        report["independent_homes"] = True
     output = json.dumps(report, indent=2)
     (temp / "joint.json").write_text(output, encoding="utf-8")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:

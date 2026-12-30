@@ -151,8 +151,7 @@ def compile_status(package):
     return sorted(set(re.findall(r"\[status=([\w-]+)]\s+\[reason=([\w-]+)]", data)))
 
 
-def measure_home(packages, result, navigation):
-    samples = result["home"] = {package: [] for package in packages}
+def measure_home(packages, samples, navigation):
     for turn in range(6):
         order = packages if turn % 2 == 0 else reversed(packages)
         for package in order:
@@ -171,13 +170,16 @@ def measure_home(packages, result, navigation):
 
 def diagnose(packages, result):
     navigation = labels()
-    for mode in ("installed", "precompiled"):
+    for mode, compiler in (("installed", None), ("verified", "verify"), ("precompiled", "speed")):
         samples = result[mode] = {}
         for package in packages:
-            if mode == "precompiled":
-                reply = adb("shell", "cmd", "package", "compile", "-m", "speed", "-f", package, timeout=180)
+            if compiler:
+                reply = adb("shell", "cmd", "package", "compile", "-m", compiler, "-f", package, timeout=180)
                 require(reply == "Success", "diagnostic ART compilation failed")
-            samples[package] = {"art": compile_status(package), "cold": []}
+            art = compile_status(package)
+            require(art and (not compiler or any(state == compiler for state, _ in art)),
+                    f"unexpected ART status {mode}: {art}")
+            samples[package] = {"art": art, "cold": []}
         for turn in range(4):
             order = packages if turn % 2 == 0 else reversed(packages)
             for package in order:
@@ -186,8 +188,9 @@ def diagnose(packages, result):
                 cold["offset_ms"] = startup_events(package, process(package))
                 samples[package]["cold"].append(cold)
                 shell("am", "force-stop", package)
-        if mode == "installed":
-            measure_home(packages, result, navigation)
+        if mode != "precompiled":
+            home = result[mode + "_home"] = {package: [] for package in packages}
+            measure_home(packages, home, navigation)
 
 
 def exercise(package, report):
@@ -341,6 +344,8 @@ def accept():
         try:
             require(not shell("pm", "list", "packages", package), "fresh guest required")
             adb("install", "-g", str(apk), timeout=150)
+            report["free_data_kib"] = int(shell("df", "-k", "/data").splitlines()[-1].split()[3])
+            report["art_at_install"] = compile_status(package)
             exercise(package, report)
             report["reopened"] = True
         finally:

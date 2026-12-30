@@ -47,6 +47,44 @@ def running(program, root, identity):
             server.wait(timeout=15)
 
 
+def image(msi):
+    # Read installer tables only; the old program must never start in the new account.
+    # This comparison runs under the joint runner's pinned Windows Python 3.12.
+    import msilib
+    db = msilib.OpenDatabase(str(msi), msilib.MSIDBOPEN_READONLY)
+
+    def query(sql):
+        view = db.OpenView(sql)
+        try:
+            view.Execute(None)
+            while record := view.Fetch():
+                yield record
+        finally:
+            view.Close()
+
+    properties = {row.GetString(1): row.GetString(2)
+                  for row in query("SELECT `Property`,`Value` FROM `Property`")}
+    files = [(row.GetString(1).split("|")[-1].casefold(), row.GetInteger(2))
+             for row in query("SELECT `FileName`,`FileSize` FROM `File`")]
+    return {"version": properties["ProductVersion"], "series": properties["UpgradeCode"].strip("{}").lower(),
+            "file_count": len(files), "payload_bytes": sum(size for _, size in files),
+            "jar_count": sum(name.endswith(".jar") for name, _ in files)}, files
+
+
+def inspect_images(msi, previous):
+    require(digest(previous) == os.environ["PREVIOUS_SHA"], "wrong baseline installer")
+    prior, old = image(previous)
+    current, files = image(msi)
+    config = Path(__file__).parent / "shell/tauri.conf.json"
+    series = json.loads(config.read_bytes())["bundle"]["windows"]["wix"]["upgradeCode"]
+    require(prior["series"] != current["series"] == series.lower(), "unsafe installer family")
+    require(prior["jar_count"] and any(name == "javaw.exe" for name, _ in old), "unexpected legacy image")
+    require(sorted(name for name, _ in files) == ["dalapp-host.exe", "dalapp.exe", "microsoftedgewebview2setup.exe"],
+            "unexpected desktop payload")
+    prior.update(bytes=previous.stat().st_size, sha256=os.environ["PREVIOUS_SHA"])
+    return {"previous": prior, "candidate": current}, sorted(files)
+
+
 def installed(msi, install):
     engine = Path(os.environ["SystemRoot"]) / "System32/msiexec.exe"
     subprocess.run([engine, "/i" if install else "/x", msi, "/qn", "/norestart", "DALAPPUPDATE=1"],
@@ -73,6 +111,7 @@ def accept():
             "disposable VM only")
     temp = Path(os.environ["RUNNER_TEMP"])
     msi, = (temp / "windows").glob("dalapp-v*-windows-x64.msi")
+    images, expected = inspect_images(msi, temp / "previous.msi")
     packet = temp / "exchange/sample.dalappbk"
     sample = json.loads(packet.with_name("sample.json").read_bytes())
     receipt = sample["receipt"]
@@ -96,6 +135,9 @@ def accept():
     root.parent.mkdir(parents=True)
     installed(msi, True)
     try:
+        actual = sorted((p.relative_to(program.parent).as_posix().casefold(), p.stat().st_size)
+                        for p in program.parent.rglob("*") if p.is_file())
+        require(expected == actual, "installed files differ from the package")
         info = host(program, "build-info")
         require(info == {"platform": "windows", "arch": "x86_64", "protocol": sample["protocol"],
                          "frontend": sample["frontend"]}, "different desktop frontend or protocol")
@@ -131,7 +173,7 @@ def accept():
         installed(msi, False)
 
     report = {"commit": sample["commit"], "linux_manifest": sample["manifest"],
-              "frontend": info["frontend"], "protocol": info["protocol"],
+              "frontend": info["frontend"], "protocol": info["protocol"], "images": images,
               "archive_sha256": digest(packet), "inspection": os.environ["GITHUB_SHA"],
               "windows_reinstall": True, "desktop_hide_and_reopen": True, "apk": phone["apk"],
               "msi": {"bytes": msi.stat().st_size, "sha256": digest(msi)}}

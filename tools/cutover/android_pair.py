@@ -57,12 +57,15 @@ def process(package):
 def labels():
     # Use the UI's own accessible names for navigation, not a copy contract.
     base = Path("app/src/main/res/values")
-    return {node.attrib["name"]: node.text for name in ("home", "assistant_drawer")
-            for node in xml.parse(base / f"{name}.xml").findall("string")}
+    resources = (base / "home.xml", base / "assistant_drawer.xml",
+                 Path("native/mobile/product/src/main/res/values/archive.xml"))
+    return {node.attrib["name"]: node.text for path in resources
+            for node in xml.parse(path).findall("string")}
 
 
 def control(package, label, scroll=False):
     deadline = time.monotonic() + 40
+    visible = set()
     while time.monotonic() < deadline:
         target = f"/data/local/tmp/dalapp-{time.monotonic_ns()}.xml"
         reply = shell("uiautomator", "dump", target)
@@ -76,20 +79,23 @@ def control(package, label, scroll=False):
             continue
         tree = xml.fromstring(view[start:end + len("</hierarchy>")])
         area = None
+        visible.clear()
         for node in tree.iter("node"):
+            visible.add(node.get("package", "") + "/" + node.get("class", "").rsplit(".", 1)[-1])
             if node.get("package") != package or node.get("enabled") != "true":
                 continue
             x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", node.get("bounds")))
             if scroll and node.get("scrollable") == "true" and y2 > y1:
                 area = ((x1 + x2) // 2, y1 + (y2 - y1) * 3 // 4, y1 + (y2 - y1) // 4)
             if (label in (node.get("text"), node.get("content-desc"))
+                    or label == ":password" and node.get("password") == "true"
                     or label.startswith(":id/") and node.get("resource-id", "").endswith(label)):
                 if x2 > x1 and y2 > y1:
                     return str((x1 + x2) // 2), str((y1 + y2) // 2)
         if area:
             x, start, end = area
             shell("input", "swipe", str(x), str(start), str(x), str(end), "350")
-    raise RuntimeError(f"navigation unavailable: {package} / {label}")
+    raise RuntimeError(f"navigation unavailable: {package} / {label}, controls: {sorted(visible)}")
 
 
 def launch(package, resume=False):
@@ -133,15 +139,23 @@ def exercise(package, report):
     shell("am", "force-stop", package)
 
 
+def tap(package, label, scroll=False):
+    shell("input", "tap", *control(package, label, scroll))
+
+
+def open_backups(package):
+    navigation = labels()
+    launch(package)
+    for name in ("home_me", "assistant_drawer_settings", "archive_title"):
+        tap(package, navigation[name], scroll=True)
+
+
 def legacy_export(package, root):
     # Frozen selectors for the signed v0.0.37 app and API 35 DocumentsUI.
     # Only after both performance profiles, never on a real phone.
-    navigation = labels()
-    launch(package)
-    shell("input", "tap", *control(package, navigation["home_me"]))
-    for label in (navigation["assistant_drawer_settings"], "备份与恢复", "选择保存位置并导出"):
-        shell("input", "tap", *control(package, label, scroll=True))
-    shell("input", "tap", *control("com.android.documentsui", ":id/button1"))
+    open_backups(package)
+    tap(package, "选择保存位置并导出", scroll=True)
+    tap("com.android.documentsui", ":id/button1")
     path = root / "legacy-synthetic.zip"
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
@@ -163,6 +177,70 @@ def legacy_export(package, root):
     return result
 
 
+def verify_readable(path, sample):
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        manifest = json.loads(archive.read("manifest.json"))
+        files = manifest["files"]
+        require(archive.testzip() is None and sorted(names) == sorted(["manifest.json", *files])
+                and not manifest["missing"] and "history.txt" in files, "incomplete readable copy")
+        for name, stamp in files.items():
+            data = archive.read(name)
+            require(len(data) == stamp["bytes"] and hashlib.sha256(data).hexdigest() == stamp["sha256"],
+                    "readable file changed")
+        tables = manifest["records"]["tables"]
+        require(manifest["source_home"] != sample["receipt"]["source_home"]
+                and not tables["assistants"] and not tables["res_files"]
+                and not any(row["id"] == sample["memory"] for row in tables["res_items"])
+                and sample["name"] not in archive.read("history.txt").decode("utf-8"),
+                "restored records leaked into the live account")
+    return {"bytes": path.stat().st_size, "sha256": digest(path), "isolated": True}
+
+
+def guest_recovery(package, root, revision):
+    """Only the published synthetic fixture, after the two measured accounts."""
+    document = root / "exchange/sample.dalappbk"
+    sample = json.loads(document.with_name("sample.json").read_bytes())
+    expected = json.loads(os.environ["DALAPP_MOBILE_REPORT"])["archive_sha256"]
+    require(sample["commit"] == revision and digest(document) == expected == sample["receipt"]["archive_sha256"],
+            "wrong Linux backup")
+    download = "/sdcard/Download/" + document.name
+    adb("push", str(document), download)
+    shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + download)
+    navigation = labels()
+    picker = "com.android.documentsui"
+    open_backups(package)
+    tap(package, navigation["archive_select"], scroll=True)
+    tap(package, ":password")
+    # The public fixture text is typed only into a masked phone field.
+    phrase = sample["fixture_key"]
+    require(re.fullmatch("[a-z-]+", phrase), "unexpected fixture input")
+    shell("input", "text", phrase)
+    tap(package, navigation["archive_select"])
+    tap(picker, document.name)
+    control(package, navigation["archive_view"], scroll=True)
+
+    # A fresh process must find this same assistant in the read-only inbox.
+    open_backups(package)
+    tap(package, navigation["archive_view"], scroll=True)
+    control(package, navigation["archive_read_only"])
+    tap(package, sample["name"])
+    control(package, navigation["archive_work"])
+    print("Reopened the Linux fixture via the installed Android archive reader")
+
+    open_backups(package)
+    tap(package, navigation["archive_readable"], scroll=True)
+    tap(package, navigation["archive_destination"])
+    tap(picker, ":id/button1")
+    control(package, navigation["archive_readable_saved"])
+    path = root / "current-readable.zip"
+    adb("pull", "/sdcard/Download/Dalapp.zip", str(path))
+    result = verify_readable(path, sample)
+    require(shell("sha256sum", download).split()[0] == expected, "source archive changed")
+    shell("am", "force-stop", package)
+    return {"archive_sha256": expected, "reopened": True, "readable": result}
+
+
 def accept():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
@@ -180,8 +258,9 @@ def accept():
               "sdk": shell("getprop", "ro.build.version.sdk"),
               "abi": shell("getprop", "ro.product.cpu.abi"), "packages": {}}
     previous_package = "com.henry.dalapp"
+    candidate_package = previous_package + ".localcandidate"
     for package, apk, source in ((previous_package, old, old),
-                                 ("com.henry.dalapp.localcandidate", current, unsigned)):
+                                 (candidate_package, current, unsigned)):
         report = {"sha256": digest(source), "bytes": source.stat().st_size, "samples": []}
         result["packages"][package] = report
         try:
@@ -192,6 +271,8 @@ def accept():
         finally:
             (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     result["legacy_export"] = legacy_export(previous_package, root)
+    (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    result["guest_recovery"] = guest_recovery(candidate_package, root, result["revision"])
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 

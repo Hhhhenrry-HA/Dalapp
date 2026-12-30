@@ -255,12 +255,23 @@ jobs:
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/candidate
-      - name: Fetch the pinned old signed APK for comparison
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-synthetic-backup-${{ needs.original.outputs.sha || github.sha }}
+          run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/exchange
+      - &previous-release
+        name: Fetch the previous Dalapp release for comparison
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: v0.0.37
+          SUFFIX: ${{ runner.os == 'Windows' && '-windows-x64.msi' || '.apk' }}
         run: |
-          gh release download v0.0.37 --pattern dalapp-v0.0.37.apk --repo "$GITHUB_REPOSITORY" --output "$RUNNER_TEMP/previous.apk"
-          pin=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.0.37" --jq '.assets[] | select(.name == "dalapp-v0.0.37.apk") | .digest')
+          asset="dalapp-$TAG$SUFFIX"
+          gh release download "$TAG" --pattern "$asset" --repo "$GITHUB_REPOSITORY" --output "$RUNNER_TEMP/previous.${SUFFIX##*.}"
+          pin=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .digest' | tr -d '\r')
           [[ "$pin" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "PREVIOUS_SHA=${pin#sha256:}" >> "$GITHUB_ENV"
       - name: Prepare disposable Android x64 and sign a private copy for this VM
@@ -347,6 +358,7 @@ jobs:
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/exchange
+      - *previous-release
       - name: Inventory the frozen legacy Android ZIP without extracting or converting it
         run: python -I -B tools/cutover/legacy_inventory.py core/data/src/test/resources/dalapp-backup-v5.zip
       - name: Install the MSI, restore the same Linux archive as Android and reopen after reinstall

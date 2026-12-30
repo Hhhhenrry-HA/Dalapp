@@ -120,3 +120,9 @@ $flags = @('--offline','--no-daemon','--no-build-cache','--no-configuration-cach
 | `d20dafb` | 1591 | 1901 / 2044 | 158 / 167 | 158846 / 166090 |
 
 两边各轮系统均返回 COLD / HOT，进程连续且完成导航。冷启动中位慢 757 ms、个人页多 28,025 KiB，按退步处理。第一处可直接消除的空跑见[决定 #315](DECISIONS.md#315-安卓空账户启动不拉起网页组件2026-12-31)，修后仍用成套原包重验。
+
+### 第七批第四轮云端对照
+
+[原始测量](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535/artifacts/18267097617) · `4d8509a`，Windows x64，私聊、混合各 3,000 个事件。建样后库文件分别 70,459,392 / 45,080,576 字节，内核单次重开 7.96 / 8.19 毫秒，含建样进程峰值 14,774,272 / 17,498,112 字节。第三轮因后台摘要场景失败，跳过取样，没有可合并的测量。
+
+[Windows x64 MSI](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535/artifacts/18266632175) 11,149,312 字节，SHA-256 `1ab2a7e4cee4fc299457f389abd708f9bec487ff5df7d6d45ead44aa012040b7`，较原正式 MSI 减少 84.77%。本次也已直接读取旧正式发布资产，核对文件大小及摘要与[切换前对照](#第七批切换前对照)一致。

@@ -324,6 +324,10 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 
 **第二轮 `d20dafb`**：[ARM64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/job/163433737993)原失败的离线恢复重开和子进程旧句柄晚关闭场景通过。[AMD64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18261017902) 与 [ARM64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18259974625) 的服务回执同版，运行中拒绝替换、崩溃重启、独立恢复、重装读回助手均通过。Chrome 读码、批准、关页停服再开、恢复草稿、撤权和刷新通过；首次截图中文缺字，窄窗截在过渡中，补齐云端字体后重新取图。
 
+- [Android 原页及依赖](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18262429683)：原页报告无失败、错误或跳过；旧业务编译 / 运行图 0 / 0。原入口、手动 SSH、模型、群聊、任务及 JNI 在包内，受检旧业务类、面板与测试替身均未见。[成品大小及校验](../../docs/dev/P0_BASELINE.md#第七批第二轮云端对照)。
+- [跨端回执](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18264100932)：Linux 导出的同一合成包在 Android JNI 与 Windows 安装后的宿主各自恢复，三家身份独立；Windows 重装保留资料，页面版本相同。旧 V5 样本清单与条目相符。原[安卓同机对照](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/job/163455653220)因归档子目录未取到 APK，没有启动。
+- [原物复核 `390bab1`](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52806259894)：[Chrome 中文宽窄截图](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52806259894/artifacts/18263802178)可读，草稿重开、撤权通过。安卓已定位原 APK，模拟器启动器找不到虚拟设备；Windows 检测到进程有可见窗口，需区分真正的主窗口与其他窗口。固定虚拟设备目录、追踪主窗口及异常弹窗后复验。
+
 | 证据 | 核对内容 |
 |---|---|
 | `dalapp-host-linux-*`、`linux-acceptance-*` | 两种架构的实际服务、重启与重装、运行中拒绝备份、停机离线恢复、重开重导记忆和文件、网页版本和错误来源拒绝 |

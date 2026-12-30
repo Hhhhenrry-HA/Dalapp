@@ -260,11 +260,18 @@ jobs:
           echo "PREVIOUS_SHA=${pin#sha256:}" >> "$GITHUB_ENV"
       - name: Prepare disposable Android x64 and sign a private copy for this VM
         run: |
+          export ANDROID_USER_HOME="$RUNNER_TEMP/dalapp-android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           tools=$(jq -er .BuildTools gradle/android-targets.json)
           image="system-images;android-35;default;x86_64"
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           "$sdk/sdkmanager" --install "build-tools;$tools" "platform-tools" "emulator" "$image"
-          echo no | "$sdk/avdmanager" create avd --name dalapp-check -k "$image" --device pixel_6
+          echo no | "$sdk/avdmanager" create avd --name dalapp-check -k "$image" --device pixel_6 --path "$ANDROID_AVD_HOME/dalapp-check.avd"
+          "$sdk/avdmanager" list avd
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx dalapp-check
           keytool -genkeypair -alias ephemeral -keyalg RSA -keystore "$RUNNER_TEMP/guest.p12" -storepass isolated -keypass isolated -dname CN=Disposable -validity 1
           signer="$ANDROID_HOME/build-tools/$tools/apksigner"
           "$signer" verify "$RUNNER_TEMP/previous.apk"

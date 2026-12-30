@@ -9,6 +9,48 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:DALAPP_VERIFY_TARGET -notin 'joint-candidate', 'joint-recheck') {
     throw 'Disposable Windows joint runner only'
 }
+# MainWindowHandle picks the first visible top-level HWND, including
+# notification-area helpers. Track the parent of the native snap button
+# through all three states, and record any other visible window classes.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class DesktopWindow {
+    delegate bool Visit(IntPtr handle, IntPtr arg);
+    [DllImport("user32")] static extern bool EnumWindows(Visit visitor, IntPtr arg);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string type, string title);
+    [DllImport("user32", CharSet=CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
+    [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    public static IntPtr Find(uint owner, bool trace) {
+        IntPtr main = IntPtr.Zero;
+        int count = 0;
+        bool dialog = false;
+        EnumWindows((hwnd, _) => {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid != owner) return true;
+            bool caption = FindWindowEx(hwnd, IntPtr.Zero, "DalappSnapOverlay", null) != IntPtr.Zero;
+            if (caption) { main = hwnd; count++; }
+            if (IsWindowVisible(hwnd)) {
+                var name = new StringBuilder(256);
+                GetClassName(hwnd, name, name.Capacity);
+                if (trace) Console.WriteLine($"visible: {name}, main={caption}");
+                if (name.ToString() == "#32770") dialog = true;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (dialog || count > 1) throw new Exception("Unexpected dialog or duplicate main window");
+        return main;
+    }
+    public static bool Close(uint pid, IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && Find(pid, true) == hwnd &&
+        PostMessageW(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+}
+'@
 $programs = [Environment]::GetFolderPath('Programs')
 $startup = [Environment]::GetFolderPath('Startup')
 $install = Join-Path $env:LOCALAPPDATA 'Programs\Dalapp Desktop'
@@ -52,8 +94,10 @@ function Confirm-Resident {
 
 function Shown {
     $window.Refresh()
-    if ($window.HasExited) { throw 'Original window process exited' }
-    return $window.MainWindowHandle -ne [IntPtr]::Zero
+    if ($window.HasExited -or [DesktopWindow]::Find($window.Id, $false) -ne $first) {
+        throw 'Original desktop window was lost or replaced'
+    }
+    return [DesktopWindow]::IsWindowVisible($first)
 }
 
 $login = Shortcut $startup '--login'
@@ -67,18 +111,18 @@ try {
     Await-State 'WebView2 startup' {
         Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe' AND ParentProcessId = $($window.Id)"
     }
+    Await-State 'native caption' { [DesktopWindow]::Find($window.Id, $false) -ne [IntPtr]::Zero }
+    $first = [DesktopWindow]::Find($window.Id, $true)
     Confirm-Resident
     if (Shown) { throw 'A login launch unexpectedly opened the desktop' }
     Invoke-Item -LiteralPath $open
     Await-State 'visible window' { Shown }
-    $first = $window.MainWindowHandle
     Confirm-Resident
-    if (!$window.CloseMainWindow()) { throw 'Could not close desktop window' }
+    if (![DesktopWindow]::Close($window.Id, $first)) { throw 'Could not close desktop window' }
     Await-State 'hidden window' { !(Shown) }
     Confirm-Resident
     Invoke-Item -LiteralPath $open
     Await-State 'reopened window' { Shown }
-    if ($window.MainWindowHandle -ne $first) { throw 'The window was replaced' }
     Confirm-Resident
     & $desktop --close-window
     Await-State 'desktop exit' { $window.HasExited }

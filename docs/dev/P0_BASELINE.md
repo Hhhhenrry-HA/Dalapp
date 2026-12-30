@@ -98,3 +98,14 @@ $flags = @('--offline','--no-daemon','--no-build-cache','--no-configuration-cach
 
 - [`d20dafb` 的 Windows 候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18262560097) 11,145,216 字节，SHA-256 `e424c2632c515141f59133ad7815eedeb24085778529d43fe3875aeb136ceec0`，较 v0.0.37 的 MSI 减少 84.78%。
 - [内核样本](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18261399304)：在该轮 Windows x64 临时主机，私聊、混合各 3,000 个事件。库文件 70,459,392 / 45,080,576 字节，重开单次 5.95 / 6.84 毫秒，含建样进程峰值 14,761,984 / 17,395,712 字节。按上面的口径仅作内核取样。
+
+**Android 成品。** [未签名 APK](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18263823006) 88,251,641 字节，SHA-256 `a93cceceb13b7a58d952ff6048318561eee5ec2c46e59635bd396069b0e997e9`。相比旧 v0.0.37 正式 APK 减少 32.18%，相比第六批未签名 APK 减少 52.44%。下列为成品内条目（字节），不含解压后的其他应用数据。代理两库逐一与[目标清单](../../gradle/android-targets.json)核对，内嵌 Linux 与[对应云端原件](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52799699360/artifacts/18262875052)逐件同摘要。
+
+| 文件 | 原始长度 | 在 APK 中 |
+|---|---:|---:|
+| `lib/arm64-v8a/libdalapp_mobile.so` | 23,182,704 | 8,097,373 |
+| `lib/arm64-v8a/libmihomo.so` | 48,754,520 | 16,574,295 |
+| `lib/x86_64/libdalapp_mobile.so` | 23,947,928 | 8,444,897 |
+| `lib/x86_64/libmihomo.so` | 52,973,584 | 17,978,305 |
+| `assets/dalapp-host-linux/dalapp-host-linux-amd64` | 19,487,032 | 7,530,702 |
+| `assets/dalapp-host-linux/dalapp-host-linux-arm64` | 18,664,376 | 7,123,785 |

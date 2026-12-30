@@ -317,6 +317,7 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 - 比较旧版和候选版时须区分正式成品和测试样本，保留同场景原始耗时、样本量及失败；缺端、错误或不同设备的数据不得汇成提升结论。（性能回退被掩盖）
 - 在同一台临时 x86_64 Android 系统先后安装核对过的旧正式包和经临时签名的本次候选，冷启动、回前台、实际进入个人页后均要能再次操作，按两个包各自的进程记录启动时间和内存。启动崩溃、进程被替换、无有效样本要显式失败。（升级不可用、性能退步被掩盖）
 
+- 冷启动退步时，保留原测量，另让两包轮流先启动，记录系统进程到首屏阶段和实际编译状态；临时全量编译后的诊断结果分列，不能替换默认安装的成绩。（性能退步被掩盖）
 - 只盘点主人指定的旧版副本。清单与实物不符、压缩包有重复条目或原格式缺失时须明确拦下；旧加密包保留给对应原程序。盘点不得写原件、泄露正文或让旧授权复活。（丢数据、泄密）
 - 在一次性系统里使用旧正式 APK 的空账户从原设置页导出不含凭据的 ZIP，须按该版本的清单核对每一件文件，回传摘要和分区计数，不能借此替代真实资料交接。（丢数据、泄露凭据）
 - 恢复前应能从各自的原程序和导出清单分清哪些资料已保留，哪些需要另取原件或重新授权。原身份和未确认操作保留到交接完毕，缺少可验证版本的交付不得拿同名新文件代替。（丢数据、重复执行）
@@ -342,6 +343,14 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 - [AMD64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535/job/163481902717) 和 [ARM64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535/job/163481902794) 的实装服务均在独立 64 KiB 盘拒绝恢复，返回存储错误且目标目录不存在。移开密钥、未发布资料两种情况下旧身份不可打开，初始化和覆盖拒绝，放回后核对原身份，备份摘要不变。服务崩溃、停机、恢复与重装回执同版。[网页宽窄截图](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535/artifacts/18265449129)中文及重开后的草稿已核对。
 
 - 跳过明细：[双架构](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52812196535/job/163476602796)的[进程子入口](../host/tests/process.rs)和[短写入口](../host/tests/workspace/owner.rs)在各自父用例以独立子进程实走，[Windows 命令子入口](../probe/tests/command.rs)同理。两种 Linux 均跑混合工作窗口，未另跑大规模纯私聊。Windows 在工作区后单列两种长聊取样，含默认跳过的纯私聊。上述取样不计手机首屏。
+
+**[第五轮 `f564e6f`](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518)**：[内核、后台摘要、JNI](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/job/163502933990)通过。[长聊和包体](../../docs/dev/P0_BASELINE.md#第七批第五轮云端对照)按同一轮取证。
+
+- [AMD64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/job/163507752942) 和 [ARM64](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/job/163507753004) 都在独立账号模拟旧数据目录。旧目录存在时安装返回 `OLD_WRITER`，原件逐字节相同，未写候选安装目录或用户服务。只移除本轮临时样本后，首次安装、崩溃重启、拒绝运行中替换、隔离恢复、密钥及存储故障、重装读回均通过。未运行旧服务或迁移实际旧库。[同版程序](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/artifacts/18269583067)与[网页](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/artifacts/18270570976)供跨端核对。
+
+- [安卓原页和依赖](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/artifacts/18272606043)的单站清理用例使用实际 OkHttp Android 资源和 JNI，前轮报错的清除、重开、只保留当前登录分区已通过，原页无失败、错误或跳过。编译 / 运行图旧业务 0 / 0；[包内检查](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/job/163508364402)原聊天、模型、群聊、任务、工作和 Rust 常驻入口齐全，受检旧执行器、面板及测试替身未见。双 64 位代理核对平台清单，Linux 两份程序匹配同轮服务，随包域名表与 OkHttp 5.5.0 的原始资源相符。
+- [Windows 实装及联合回执](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/artifacts/18270843884)：同一 Linux 备份经 Android JNI 和 Windows 实装恢复，三份家身份互异；页面版本与双架构服务一致。V5 冻结样本盘点通过；旧 Windows 安装清单只读核对，安装新版后模拟旧资料原件不变，缺密钥或恢复未发布拒绝接管，放回后重开原身份。候选卸载重装、登录快捷方式后台运行、开窗、隐藏及重开均核对原进程和原件。
+- [手机实装对照](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52819970518/artifacts/18273265882)：API 35、x86_64、断网，从系统选件恢复同一 Linux 合成包，重启应用后找到原助手。原账户再导出可读 ZIP（2,039 字节），逐文件校验内容和清单，未混入恢复资料，原包未改。v0.0.37 空账户从实际设置页导出 V6（6,458 字节），无凭据，逐项盘点通过。只留计数及摘要。
 
 | 证据 | 核对内容 |
 |---|---|

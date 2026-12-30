@@ -110,9 +110,64 @@ def launch(package, resume=False):
     elapsed = time.monotonic_ns() - started
     state = dict(re.findall(r"^(\w+):\s*(\S+)", report, re.MULTILINE))
     require(state.get("Status") == "ok" and package in report, "activity launch failed")
-    require(resume or state.get("LaunchState") == "COLD", f"unexpected cold launch: {state.get('LaunchState')}")
+    require(state.get("LaunchState") == ("HOT" if resume else "COLD"),
+            f"unexpected launch: {state.get('LaunchState')}")
     return {"launch_state": state.get("LaunchState"), "shell_elapsed_ns": elapsed,
-            "wait_ms": int(state["WaitTime"])}
+            "wait_ms": int(state["WaitTime"]),
+            "total_ms": int(state["TotalTime"]) if "TotalTime" in state else None}
+
+
+def startup_events(package, pid):
+    # Keep offsets for this launch only. Never upload logcat or UI contents.
+    tags = ("am_proc_start", "am_proc_bound", "wm_on_create_called", "wm_on_start_called",
+            "wm_on_resume_called", "wm_activity_launch_time")
+    events = shell("logcat", "-b", "events", "-d", "-v", "threadtime", "-v", "epoch",
+                   "-t", "2000", *(tag + ":I" for tag in tags), "'*:S'")
+    offsets = {}
+    for line in events.splitlines():
+        row = re.match(r"\s*(\d+\.\d+)\s+(\d+)\s+\d+\s+\w\s+(\w+)\s*:\s*\[(.*)]", line)
+        if not row:
+            continue
+        stamp, emitter, tag, payload = row.groups()
+        fields = payload.split(",")
+        now = round(float(stamp) * 1000)
+        if tag == "am_proc_start" and fields[1:2] == [pid] and fields[3:4] == [package]:
+            start = now
+            offsets = {tag: 0}
+        if not offsets:
+            continue
+        if tag == "am_proc_bound" and fields[1:2] == [pid]:
+            offsets[tag] = now - start
+        elif tag.startswith("wm_on_") and emitter == pid and "MainActivity" in payload:
+            offsets.setdefault(tag, now - start)
+        elif tag == "wm_activity_launch_time" and package + "/" in payload:
+            offsets[tag] = now - start
+            break
+    return offsets
+
+
+def compile_status(package):
+    data = shell("dumpsys", "package", package)
+    return sorted(set(re.findall(r"\[status=([\w-]+)]\s+\[reason=([\w-]+)]", data)))
+
+
+def diagnose(packages, result):
+    navigation = labels()
+    for mode in ("installed", "precompiled"):
+        samples = result[mode] = {}
+        for package in packages:
+            if mode == "precompiled":
+                reply = adb("shell", "cmd", "package", "compile", "-m", "speed", "-f", package, timeout=180)
+                require(reply == "Success", "diagnostic ART compilation failed")
+            samples[package] = {"art": compile_status(package), "cold": []}
+        for turn in range(4):
+            order = packages if turn % 2 == 0 else reversed(packages)
+            for package in order:
+                cold = launch(package)
+                control(package, navigation["home_me"])
+                cold["offset_ms"] = startup_events(package, process(package))
+                samples[package]["cold"].append(cold)
+                shell("am", "force-stop", package)
 
 
 def exercise(package, report):
@@ -270,6 +325,10 @@ def accept():
             report["reopened"] = True
         finally:
             (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    try:
+        diagnose((previous_package, candidate_package), result)
+    finally:
+        (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     result["legacy_export"] = legacy_export(previous_package, root)
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     result["guest_recovery"] = guest_recovery(candidate_package, root, result["revision"])

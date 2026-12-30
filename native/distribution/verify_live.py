@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -98,7 +99,7 @@ def crash_and_wait(unit, home, ctl):
         pause = min(pause * 2, 2)
 
 
-def verify_recovery(ctl, user, unit, assistant, memory, project, version, exchange):
+def verify_recovery(ctl, user, unit, assistant, memory, project, version, exchange, joint):
     """Run the installed binary against an independent, unregistered copy."""
     program = verified_slot(user, system.managed_unit(unit))
     # The interop fixture is public synthetic content, never a service secret.
@@ -110,10 +111,14 @@ def verify_recovery(ctl, user, unit, assistant, memory, project, version, exchan
     r.require(archive.parent == user / layout.ROOT and saved["receipt"]["source_home"] == home
               and r.digest(private_file(archive, 1 << 20, 0o600)) == saved["receipt"]["archive_sha256"],
               "BACKUP_RECEIPT")
+    payload = r.canonical(dict(saved, password=password))
+    if joint:
+        tool = Path(__file__).resolve().parents[2] / "tools/cutover/recovery_faults.py"
+        subprocess.run([sys.executable, "-I", "-B", tool, program], input=payload, timeout=240, check=True)
     with tempfile.TemporaryDirectory(dir=user / layout.INSTALL) as parent:
         restored = Path(parent) / "isolated"
         result = invoke("restore", program, "restore-copy", restored,
-                        payload=r.canonical(dict(saved, password=password)), timeout=60)
+                        payload=payload, timeout=60)
         summary = json.loads(result.stdout)["ok"]["summary"]
         new_home = summary["imported_home"]
         r.require(summary["source_home"] == home and new_home != home
@@ -209,7 +214,7 @@ def accept(apk, pin, report, joint):
         evidence["graceful_exit"] = ctl("stop")["stopped"] and not ctl("status")["active"]
         r.require(evidence["graceful_exit"], "UNCLEAN_EXIT")
         exchange = report.parent / "exchange" if joint and arch == "amd64" else None
-        verify_recovery(ctl, user, unit, assistant, memory, project, version, exchange)
+        verify_recovery(ctl, user, unit, assistant, memory, project, version, exchange, joint)
         evidence["isolated_restore"] = True
         ctl("uninstall")
         ctl("install", source, pin, "--init", error="EXISTING_HOME")

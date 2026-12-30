@@ -61,7 +61,8 @@ jobs:
             ':!docs/dev/STATUS.md' ':!docs/dev/DECISIONS.md' ':!docs/dev/P0_BASELINE.md' \
             ':!native/mobile/EVIDENCE.md' \
             ':!.github/workflows/verify.yml' ':!.github/workflows/linux-host.yml' \
-            ':!native/distribution/verify_browser.py' ':!native/windows/verify_joint.py' \
+            ':!native/distribution/verify_browser.py' ':!native/distribution/verify_live.py' \
+            ':!tools/cutover/recovery_faults.py' ':!native/windows/verify_joint.py' \
             ':!native/windows/verify_window.ps1' ':!tools/cutover/android_pair.py'
           gh run download "$ORIGINAL" -n "joint-candidate-$sha" -D "$RUNNER_TEMP/original"
           receipt="$RUNNER_TEMP/original/joint.json"
@@ -133,6 +134,10 @@ jobs:
           cargo fetch --manifest-path native/Cargo.toml --locked
       - name: Test Rust workspace offline
         shell: pwsh
+        # Each lifecycle case already starts concurrent workers. Keep unrelated
+        # databases from competing for the hosted Windows disk during fsync.
+        env:
+          RUST_TEST_THREADS: '1'
         run: cargo test --manifest-path native/Cargo.toml --target-dir native/mobile/target/jvm --workspace --release --locked --offline --no-fail-fast
       - name: Reopen one day of private and mixed coding sessions offline
         if: inputs.target == 'android-candidate' || inputs.target == 'joint-candidate'

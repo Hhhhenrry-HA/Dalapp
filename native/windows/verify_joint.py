@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 
@@ -101,8 +102,11 @@ def accept():
         password = sample["fixture_key"]
         require(host(program, "inspect-backup", packet, data={"password": password}) == receipt,
                 "incorrect source or archive")
-        result = host(program, "restore-copy", root,
-                      data={"file": str(packet), "password": password, "receipt": receipt})["summary"]
+        restore = {"file": str(packet), "password": password, "receipt": receipt}
+        tool = Path(__file__).resolve().parents[2] / "tools/cutover/recovery_faults.py"
+        subprocess.run([sys.executable, "-I", "-B", tool, program],
+                       input=json.dumps(restore).encode(), timeout=240, check=True)
+        result = host(program, "restore-copy", root, data=restore)["summary"]
         home = result["imported_home"]
         if not recheck:
             require(len({receipt["source_home"], home, phone["home"]}) == 3, "phone recovery identity reused")

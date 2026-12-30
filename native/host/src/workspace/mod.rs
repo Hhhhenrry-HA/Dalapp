@@ -1,18 +1,24 @@
 //! Read-only imports. A preview pins the approved object identities and records
 //! content; approval never promotes a caller-supplied path into a write target.
 
+#[cfg(target_os = "linux")]
+mod owner;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+pub use owner::owner_file;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::outside_private;
 
 use dalapp_kernel::resources::MAX_FILE_BYTES;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -100,13 +106,17 @@ impl<'a> DirectEdit<'a> {
             ));
         }
         let snapshot = workspace.preview(relative)?;
+        Ok(Self::from_snapshot(workspace, snapshot, bytes))
+    }
+
+    fn from_snapshot(workspace: &'a Workspace, snapshot: Snapshot, bytes: Vec<u8>) -> Self {
         let after_digest = sha256_hex(&bytes);
-        Ok(Self {
+        Self {
             workspace,
             snapshot,
             bytes,
             after_digest,
-        })
+        }
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -230,25 +240,26 @@ impl Workspace {
             return Err(changed());
         }
         same(chain, &self.walk(relative)?)?;
-        use std::fmt::Write;
-        let mut digest = String::with_capacity(64);
-        for byte in Sha256::digest(&data) {
-            write!(digest, "{byte:02x}").expect("writing only to a String");
-        }
+        let digest = sha256_hex(&data);
         Ok((data, after, digest))
     }
 
     pub fn preview(&self, relative: &str) -> io::Result<Snapshot> {
         let chain = self.walk(relative)?;
+        Ok(self.snapshot(relative, chain)?.0)
+    }
+
+    fn snapshot(&self, relative: &str, chain: Vec<File>) -> io::Result<(Snapshot, Vec<u8>)> {
         let (data, stamp, digest) = self.capture(relative, &chain)?;
-        Ok(Snapshot {
+        let snapshot = Snapshot {
             owner: Arc::clone(&self.identity),
             relative: relative.into(),
             chain,
             stamp,
             size: data.len(),
             digest,
-        })
+        };
+        Ok((snapshot, data))
     }
 
     pub fn read(&self, approved: &Snapshot) -> io::Result<Vec<u8>> {
@@ -283,17 +294,24 @@ impl Workspace {
         if stamp != approved.stamp || data.len() != approved.size || digest != approved.digest {
             return Err(changed());
         }
-        let target = chain.last().ok_or_else(changed)?;
+        drop(data);
         let parent = if chain.len() >= 2 {
             &chain[chain.len() - 2]
         } else {
             roots.last().ok_or_else(changed)?
         };
         let leaf = parts.last().ok_or_else(changed)?;
-        let mut handle = platform::writer(parent, leaf, target, &approved.stamp)?;
-        handle.set_len(0)?;
-        handle.write_all(bytes)?;
-        handle.sync_all()?;
+        #[cfg(target_os = "linux")]
+        platform::replace(self, approved, parent, leaf, bytes)?;
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let target = chain.last().ok_or_else(changed)?;
+            let mut handle = platform::writer(parent, leaf, target, &approved.stamp)?;
+            handle.set_len(0)?;
+            handle.write_all(bytes)?;
+            handle.sync_all()?;
+        }
         Ok(())
     }
 }

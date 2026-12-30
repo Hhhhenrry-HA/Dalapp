@@ -14,11 +14,16 @@ mod platform;
 
 use capture::{Capture, Output};
 use std::{
-    io::{self, Write},
+    io,
     path::Path,
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    thread::{self, JoinHandle},
+    process::{Child, Command, ExitStatus, Stdio},
     time::Duration,
+};
+#[cfg(windows)]
+use std::{
+    io::Write,
+    process::ChildStdin,
+    thread::{self, JoinHandle},
 };
 
 #[derive(Debug)]
@@ -61,6 +66,7 @@ pub(crate) fn run_captured(
     if !prepare(command, cancelled)? {
         return Ok((Outcome::Stopped, None));
     }
+    #[cfg(windows)]
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
@@ -85,6 +91,7 @@ pub(crate) fn run_captured(
     Ok((outcome, output))
 }
 
+#[cfg(windows)]
 fn feed_stdin(stdin: Option<ChildStdin>, input: Option<&[u8]>) -> Option<JoinHandle<()>> {
     let (mut pipe, bytes) = (stdin?, input?.to_vec());
     thread::Builder::new()
@@ -97,13 +104,16 @@ fn feed_stdin(stdin: Option<ChildStdin>, input: Option<&[u8]>) -> Option<JoinHan
         .ok()
 }
 
+pub(crate) fn absolute_paths(command: &Command) -> bool {
+    Path::new(command.get_program()).is_absolute()
+        && command.get_current_dir().is_some_and(Path::is_absolute)
+}
+
 fn prepare(command: &mut Command, cancelled: &dyn Fn() -> bool) -> io::Result<bool> {
     if cancelled() {
         return Ok(false);
     }
-    if !Path::new(command.get_program()).is_absolute()
-        || !command.get_current_dir().is_some_and(Path::is_absolute)
-    {
+    if !absolute_paths(command) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "registered executable and directory must be absolute",

@@ -1,14 +1,28 @@
-# P3 候选用户 unit 模板；不安装、不注册。@SLOT@ 必须用已验收的槽位标识替换。
 [Unit]
 Description=Dalapp candidate host
+StartLimitIntervalSec=10min
+StartLimitBurst=4
 
 [Service]
 Type=exec
 UMask=0077
 NoNewPrivileges=yes
-WorkingDirectory=%h/.local/share/dalapp-host-candidate/home
-ExecStart="%h/.local/share/dalapp-host-candidate/slots/@SLOT@/dalapp-host" serve "%h/.local/share/dalapp-host-candidate/home"
-ExecStop="%h/.local/share/dalapp-host-candidate/slots/@SLOT@/dalapp-host" shutdown "%h/.local/share/dalapp-host-candidate/home"
-KillMode=control-group
-TimeoutStopSec=30s
-Restart=no
+Environment=@EXPECTED@=
+EnvironmentFile=@IDENTITY@
+WorkingDirectory=@ROOT@
+ExecStartPre=/usr/bin/test -n "${@EXPECTED@}"
+ExecStart="@EXECUTABLE@" serve "@ROOT@"
+ExecStartPost="@EXECUTABLE@" wait-ready "@ROOT@"
+TimeoutStartSec=90s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=120s
+# A signal death (including an unhandled SIGTERM) is not a clean shutdown.
+ExecStopPost=/usr/bin/test "${SERVICE_RESULT}:${EXIT_CODE}:${EXIT_STATUS}" = success:exited:0
+Restart=on-failure
+RestartSec=3s
+RestartSteps=3
+RestartMaxDelaySec=30s
+
+[Install]
+WantedBy=default.target

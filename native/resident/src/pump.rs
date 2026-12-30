@@ -276,11 +276,16 @@ impl Core {
             .iter()
             .map(|(&id, worker)| (id, Arc::clone(&worker.cancel)))
             .collect();
+        let mut result = Ok(());
         for (id, cancel) in entries {
-            let _ = self.stop_run(id);
+            if let Err(e) = self.stop_run(id)
+                && !matches!(e, Error::Missing)
+            {
+                result = Err(e);
+            }
             cancel.store(true, Ordering::Release);
         }
-        Ok(())
+        result
     }
 }
 
@@ -413,7 +418,9 @@ pub(super) fn supervise(core: Arc<Core>, rx: Receiver<()>) -> Result<()> {
             }
             Ok(())
         };
-        let result = service();
+        // Wake the listeners and release workers even if the clock itself
+        // unwinds. A failed supervisor must never leave a healthy-looking API.
+        let result = catch_unwind(AssertUnwindSafe(service)).unwrap_or(Err(Error::Poisoned));
         core.closing.store(true, Ordering::Release);
         core.stop_active()?;
         result

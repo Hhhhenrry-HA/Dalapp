@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: Android build to verify
+        description: Build to verify
         required: true
         type: choice
         default: app
@@ -12,6 +12,7 @@ on:
           - app
           - android-candidate
           - native-offline
+          - linux-host
 
 permissions:
   contents: read
@@ -21,6 +22,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  linux-host:
+    if: inputs.target == 'linux-host'
+    uses: ./.github/workflows/linux-host.yml
+
   native-offline:
     if: inputs.target == 'android-candidate' || inputs.target == 'native-offline'
     runs-on: windows-2025

@@ -38,6 +38,8 @@ fn registered_worker() -> io::Result<()> {
     let Ok(mode) = env::var(MODE) else {
         return Ok(());
     };
+    #[cfg(target_os = "linux")]
+    assert!(env::vars_os().all(|(name, _)| name == MODE));
     match mode.as_str() {
         "exit" => {
             fs::write("completed", b"yes")?;

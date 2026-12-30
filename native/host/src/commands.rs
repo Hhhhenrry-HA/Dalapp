@@ -6,18 +6,80 @@ use dalapp_kernel::{
     Error, Result,
     resources::{Control, Item, Kind, MAX_COMMAND_OUTPUT, Outcome, Request, ResourceHost},
 };
-use std::{collections::BTreeMap, process::Command, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+/// Configuration and startup have the same contract. Only startup retains
+/// the handles, for the lifetime of this exact registration.
+struct Location {
+    #[cfg(target_os = "linux")]
+    pinned: linux::Pinned,
+}
+
+impl Location {
+    fn open(task: &Command, timeout: Duration, _root: Option<&Path>) -> Result<Self> {
+        if timeout.is_zero() || !process::absolute_paths(task) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            pinned: linux::Pinned::open(task, _root)?,
+        })
+    }
+
+    fn command(&self, spec: &Command) -> Result<Command> {
+        #[cfg(target_os = "linux")]
+        let mut task = self.pinned.command(spec)?;
+        #[cfg(windows)]
+        let mut task = {
+            let mut command = Command::new(spec.get_program());
+            command.current_dir(spec.get_current_dir().ok_or(Error::Invalid)?);
+            command
+        };
+        // Rebuild only the registered literals. Neither inherited stdio nor
+        // caller-supplied pre-exec callbacks are part of the registration.
+        task.args(spec.get_args());
+        for (key, value) in spec.get_envs() {
+            if let Some(value) = value {
+                task.env(key, value);
+            }
+        }
+        Ok(task)
+    }
+}
 
 struct Registered {
     item: Item,
     project: String,
     task: Command,
+    location: Location,
     timeout: Duration,
     allow_input: bool,
 }
 #[derive(Default)]
-pub struct Commands(BTreeMap<String, Registered>);
+pub struct Commands {
+    bindings: BTreeMap<String, Registered>,
+    root: Option<PathBuf>,
+}
 impl Commands {
+    pub(crate) fn for_root(root: &Path) -> Self {
+        Self {
+            root: Some(root.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn validate_for_root(task: &Command, timeout: Duration, root: &Path) -> Result<()> {
+        Location::open(task, timeout, Some(root)).map(|_| ())
+    }
+
     /// Only register a trusted, isolated executable with an explicit working
     /// directory. Its lifetime must stay within the host's job/process group.
     pub fn register(
@@ -50,25 +112,20 @@ impl Commands {
         timeout: Duration,
         allow_input: bool,
     ) -> Result<()> {
-        if item.kind != Kind::Command
-            || project.kind != Kind::Project
-            || timeout.is_zero()
-            || !std::path::Path::new(task.get_program()).is_absolute()
-            || !task
-                .get_current_dir()
-                .is_some_and(std::path::Path::is_absolute)
-        {
+        if item.kind != Kind::Command || project.kind != Kind::Project {
             return Err(Error::Invalid);
         }
-        if self.0.contains_key(&item.id) {
+        let location = Location::open(&task, timeout, self.root.as_deref())?;
+        if self.bindings.contains_key(&item.id) {
             return Err(Error::Conflict);
         }
-        self.0.insert(
+        self.bindings.insert(
             item.id.clone(),
             Registered {
                 item,
                 project: project.id.clone(),
                 task,
+                location,
                 timeout,
                 allow_input,
             },
@@ -78,7 +135,7 @@ impl Commands {
 }
 impl ResourceHost for Commands {
     fn available(&self, service: &Item) -> bool {
-        self.0
+        self.bindings
             .get(&service.id)
             .is_some_and(|binding| &binding.item == service)
     }
@@ -89,7 +146,11 @@ impl ResourceHost for Commands {
         request: Request<'_>,
         control: &Control<'_>,
     ) -> Result<Outcome> {
-        let Some(binding) = self.0.get(&service.id).filter(|v| &v.item == service) else {
+        let Some(binding) = self
+            .bindings
+            .get(&service.id)
+            .filter(|v| &v.item == service)
+        else {
             return Ok(Outcome::NotSent);
         };
         let Request::Command {
@@ -103,20 +164,16 @@ impl ResourceHost for Commands {
         if input.is_some() && !binding.allow_input {
             return Ok(Outcome::NotSent);
         }
+        #[cfg(target_os = "linux")]
+        if input.is_some_and(|file| file.version.project != project) {
+            return Ok(Outcome::NotSent);
+        }
         if binding.project != project || control.cancelled() {
             return Ok(Outcome::NotSent);
         }
-        // Rebuild from the registered literal arguments only. A Command can
-        // contain stdio handles and pre-exec callbacks; neither is transferable.
-        let spec = &binding.task;
-        let mut task = Command::new(spec.get_program());
-        task.args(spec.get_args())
-            .current_dir(spec.get_current_dir().ok_or(Error::Invalid)?);
-        for (key, value) in spec.get_envs() {
-            if let Some(value) = value {
-                task.env(key, value);
-            }
-        }
+        let Ok(mut task) = binding.location.command(&binding.task) else {
+            return Ok(Outcome::NotSent);
+        };
         let receipt = operation.to_owned();
         match process::run_captured(
             &mut task,

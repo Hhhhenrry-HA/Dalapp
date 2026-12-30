@@ -28,9 +28,9 @@ fn uid() -> libc::uid_t {
     unsafe { libc::geteuid() }
 }
 
-struct Root(File);
+pub(crate) struct Root(File);
 impl Root {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -45,8 +45,12 @@ impl Root {
     // Linux resolves this magic link to the held directory, not its mutable
     // original name. Child opens still use O_NOFOLLOW. It also gives a bounded
     // sockaddr_un length independently of the caller's data-directory spelling.
-    fn child(&self, name: &str) -> PathBuf {
+    pub(crate) fn child(&self, name: &str) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}/{}", self.0.as_raw_fd(), name))
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.0.sync_all()
     }
 }
 
@@ -59,14 +63,14 @@ pub fn initialize(root: &Path) -> io::Result<Credential> {
         .create_new(true)
         .mode(0o600)
         .open(directory.child(KEY))?;
-    require_key(&key)?;
+    require_private_file(&key)?;
     key.write_all(credential.key_bytes())?;
     key.sync_all()?;
-    directory.0.sync_all()?;
+    directory.sync()?;
     Ok(credential)
 }
 
-fn require_key(key: &File) -> io::Result<()> {
+pub(crate) fn require_private_file(key: &File) -> io::Result<()> {
     let info = key.metadata()?;
     if !info.is_file() || info.uid() != uid() || info.mode() & 0o7777 != 0o600 || info.nlink() != 1
     {
@@ -81,7 +85,7 @@ pub fn unlock(root: &Path) -> io::Result<Credential> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(directory.child(KEY))?;
-    require_key(&key)?;
+    require_private_file(&key)?;
     let mut bytes = [0; 32];
     key.read_exact(&mut bytes)?;
     if key.read(&mut [0])? != 0 {
@@ -146,7 +150,7 @@ fn connect(path: &OsStr) -> io::Result<UnixStream> {
     Ok(fd.into())
 }
 
-fn require_peer(fd: RawFd) -> io::Result<()> {
+fn require_peer(fd: RawFd) -> io::Result<libc::pid_t> {
     // SAFETY: ucred is a plain C structure used solely as getsockopt output.
     let mut peer: libc::ucred = unsafe { zeroed() };
     let mut length = size_of::<libc::ucred>() as libc::socklen_t;
@@ -163,10 +167,10 @@ fn require_peer(fd: RawFd) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    if length as usize != size_of::<libc::ucred>() || peer.uid != uid() {
+    if length as usize != size_of::<libc::ucred>() || peer.uid != uid() || peer.pid <= 0 {
         return Err(denied());
     }
-    Ok(())
+    Ok(peer.pid)
 }
 
 struct Endpoint {
@@ -265,6 +269,7 @@ impl Session for Transfer<'_> {
 pub(super) struct Listener {
     endpoint: Endpoint,
     _root: Root,
+    owner: bool,
 }
 
 impl Listener {
@@ -274,32 +279,66 @@ impl Listener {
         Ok(Self {
             endpoint,
             _root: root,
+            owner: matches!(channel, Channel::Owner),
         })
     }
 
     pub(super) fn serve(self, stop: &AtomicBool, handler: &Handler<'_>) -> io::Result<()> {
-        while !stop.load(Ordering::Acquire) {
-            let stream = match self.endpoint.listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+        // An owner message can wait for that assistant's background summary.
+        // Other assistants, approvals and stop must still reach the writer.
+        // The model and forwarding protocols remain single-lane.
+        thread::scope(|scope| {
+            let mut active: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+            const OWNER_PEERS: usize = 8;
+            // Exiting either listener asks the resident to close admission,
+            // cancel ongoing operations and join its workers before process exit.
+            while !stop.load(Ordering::Acquire) && !crate::linux::terminating() {
+                while let Some(index) = active.iter().position(|task| task.is_finished()) {
+                    active
+                        .swap_remove(index)
+                        .join()
+                        .map_err(|_| io::ErrorKind::Other)?;
+                }
+                if active.len() == OWNER_PEERS {
                     thread::sleep(POLL);
                     continue;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            if require_peer(stream.as_raw_fd()).is_err() || stream.set_nonblocking(true).is_err() {
-                continue;
+                let stream = match self.endpoint.listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(POLL);
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                if require_peer(stream.as_raw_fd()).is_err()
+                    || stream.set_nonblocking(true).is_err()
+                {
+                    continue;
+                }
+                let transfer = Transfer {
+                    stream,
+                    deadline: Instant::now() + TRANSFER,
+                    stop: Some(Stop::Listener(stop)),
+                };
+                // A peer may disconnect at any point. Do not replay its request.
+                let exchange = move || {
+                    let mut peer = transfer;
+                    let _ = handler(&mut peer);
+                };
+                if self.owner {
+                    active.push(
+                        thread::Builder::new()
+                            .name("dalapp-owner".into())
+                            .spawn_scoped(scope, exchange)?,
+                    );
+                } else {
+                    exchange();
+                }
             }
-            let mut transfer = Transfer {
-                stream,
-                deadline: Instant::now() + TRANSFER,
-                stop: Some(Stop::Listener(stop)),
-            };
-            // A peer may disconnect at any point. Do not replay its request.
-            let _ = handler(&mut transfer);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -308,6 +347,20 @@ pub(super) fn connect_local(
     channel: Channel,
     cancel: Option<Arc<AtomicBool>>,
 ) -> io::Result<impl Session + use<>> {
+    Ok(connect_verified(root, channel, cancel)?.0)
+}
+
+pub(crate) fn request_with_peer(root: &Path, message: &[u8]) -> io::Result<(Vec<u8>, i32)> {
+    let (mut stream, pid) = connect_verified(root, Channel::Owner, None)?;
+    write_frame(&mut stream, message, REQUEST_LIMIT)?;
+    Ok((receive(&mut stream)?, pid))
+}
+
+fn connect_verified(
+    root: &Path,
+    channel: Channel,
+    cancel: Option<Arc<AtomicBool>>,
+) -> io::Result<(impl Session + use<>, libc::pid_t)> {
     let root = Root::open(root)?;
     let path = root.child(socket(channel));
     let deadline = Instant::now() + TRANSFER;
@@ -325,10 +378,13 @@ pub(super) fn connect_local(
             Err(e) => return Err(e),
         }
     };
-    require_peer(stream.as_raw_fd())?;
-    Ok(Transfer {
-        stream,
-        deadline: Instant::now() + TRANSFER,
-        stop: cancel.map(Stop::Worker),
-    })
+    let pid = require_peer(stream.as_raw_fd())?;
+    Ok((
+        Transfer {
+            stream,
+            deadline: Instant::now() + TRANSFER,
+            stop: cancel.map(Stop::Worker),
+        },
+        pid,
+    ))
 }

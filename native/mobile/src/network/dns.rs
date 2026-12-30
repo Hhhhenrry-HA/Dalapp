@@ -1,5 +1,6 @@
 //! Domain classification precedes resolution. No overseas hostname enters
 //! this resolver. The original host remains the TLS identity and Host header.
+pub(crate) use dalapp_resident::public_ip as public;
 use dalapp_resident::{
     Dispatch::{self, NotSent},
     HttpRequest,
@@ -28,33 +29,6 @@ pub(crate) fn lan(ip: IpAddr) -> bool {
 pub(crate) fn browser_address(ip: IpAddr, private: bool) -> bool {
     let ip = ip.to_canonical();
     public(ip) || private && (lan(ip) || ip.is_loopback())
-}
-
-pub(crate) fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && !matches!(
-                    ip.octets(),
-                    [0 | 224..=255, ..]
-                        | [100, 64..=127, ..]
-                        | [168, 63, 129, 16]
-                        | [192, 0, 0, _]
-                        | [192, 88, 99, _]
-                        | [198, 18..=19, ..]
-                )
-        }
-        IpAddr::V6(ip) => {
-            matches!(ip.segments()[0], 0x2000..=0x3fff)
-                && !matches!(
-                    ip.segments(),
-                    [0x2002, ..] | [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x3fff, 0..=0x0fff, ..]
-                )
-        }
-    }
 }
 
 pub(super) fn pinned(host: &str, addresses: &[IpAddr], timeout: Option<u32>) -> String {

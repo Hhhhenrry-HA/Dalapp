@@ -670,6 +670,7 @@ impl Resources<'_> {
         let state = self.home.state()?;
         let db = &state.db;
         let (revision, grant) = self.import_scope(db, target, project)?;
+        unlocked(db, project, None)?;
         if head(db, project, name)?
             .as_ref()
             .map(|file| file.id.as_str())

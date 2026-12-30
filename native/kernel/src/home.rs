@@ -177,6 +177,12 @@ impl Home {
 
     /// Opening never creates files in a foreign directory or fabricates a replacement key.
     pub fn open(root: &Path, owner: &Credential) -> Result<Self> {
+        Self::open_expected(root, owner, None)
+    }
+
+    /// A supervised host pins the home it installed. Verify it before recovery
+    /// can change any unfinished operations in a different, valid database.
+    pub fn open_expected(root: &Path, owner: &Credential, expected: Option<&str>) -> Result<Self> {
         archive::require(root, true)?;
         let root = root.canonicalize()?;
         for (name, directory) in [
@@ -185,7 +191,15 @@ impl Home {
             (archive::SOURCES, true),
             (archive::OBJECTS, true),
         ] {
-            archive::require(&root.join(name), directory)?;
+            let entry = root.join(name);
+            archive::require(&entry, directory)?;
+            #[cfg(target_os = "linux")]
+            if !directory {
+                use std::os::unix::fs::MetadataExt;
+                if entry.symlink_metadata()?.nlink() != 1 {
+                    return Err(Error::Storage);
+                }
+            }
         }
         let writer = lock(&root, false)?;
         let file = root.join(DB);
@@ -205,6 +219,9 @@ impl Home {
             r.get(0)
         })?;
         Grant::owner(&db, owner)?;
+        if expected.is_some_and(|expected| expected != id) {
+            return Err(Error::Denied);
+        }
         // Opening a decade-old journal must not walk the archive. Verify the
         // current layout here. Full integrity and FK checks run on maintenance,
         // exports and imports; FK enforcement stays on for every write.

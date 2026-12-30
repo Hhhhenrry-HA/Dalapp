@@ -18,7 +18,15 @@ pub fn create(root: &Path) -> Result<String> {
 /// Never initialize a missing or damaged home on the reopen path.
 pub fn open(root: &Path) -> Result<(Home, Credential)> {
     let key = local::unlock(root)?;
-    Ok((Home::open(&root.join(HOME), &key)?, key))
+    #[cfg(target_os = "linux")]
+    let home = Home::open_expected(
+        &root.join(HOME),
+        &key,
+        super::linux::expected_home()?.as_deref(),
+    )?;
+    #[cfg(windows)]
+    let home = Home::open(&root.join(HOME), &key)?;
+    Ok((home, key))
 }
 
 /// The platform's view of itself for every start: place and zone database.
@@ -33,9 +41,7 @@ fn platform() -> Ports {
     {
         Ports::default()
             .with_place("the owner's Linux machine")
-            .with_zones(dalapp_resident::TzifZones::new(
-                "/usr/share/zoneinfo".into(),
-            ))
+            .with_zones(super::linux::zones())
     }
 }
 
@@ -111,21 +117,39 @@ pub fn discover_models(connection: &Connection) -> Result<Vec<String>> {
 
 fn launch(root: &Path, home: Home, key: Credential, ports: Ports) -> Result<()> {
     let listeners = local::Listeners::bind(root)?;
+    #[cfg(target_os = "linux")]
+    if super::linux::terminating() {
+        return Ok(());
+    }
     let resident = Resident::start(home, key, ports)?;
     let served = listeners.serve(&resident);
     resident.close()?;
     served
 }
 
-fn control(root: &Path, home: Option<&str>, action: &str) -> Result<Value> {
-    let bytes = json!({"protocol":PROTOCOL,"home":home,"intent":{"action":action}});
-    let reply = local::request(root, bytes.to_string().as_bytes())?;
-    let value: Value = serde_json::from_slice(&reply).map_err(|_| Error::Invalid)?;
+fn control(home: Option<&str>, action: &str) -> Vec<u8> {
+    json!({"protocol":PROTOCOL,"home":home,"intent":{"action":action}})
+        .to_string()
+        .into_bytes()
+}
+
+fn accepted(reply: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(reply).map_err(|_| Error::Invalid)?;
     value.get("ok").cloned().ok_or(Error::Denied)
 }
 
 pub fn identify(root: &Path) -> Result<String> {
-    let reply = control(root, None, "identify")?;
+    identity(&local::request(root, &control(None, "identify"))?)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn identify_with_peer(root: &Path) -> Result<(String, i32)> {
+    let (reply, pid) = local::request_with_peer(root, &control(None, "identify"))?;
+    Ok((identity(&reply)?, pid))
+}
+
+fn identity(bytes: &[u8]) -> Result<String> {
+    let reply = accepted(bytes)?;
     if reply["protocol"] != PROTOCOL {
         return Err(Error::Invalid);
     }
@@ -138,7 +162,12 @@ pub fn identify(root: &Path) -> Result<String> {
 /// Acknowledgement means stop was accepted, not that the process has exited.
 pub fn shutdown(root: &Path) -> Result<()> {
     let identity = identify(root)?;
-    if !control(root, Some(&identity), "shutdown")?.is_null() {
+    if !accepted(&local::request(
+        root,
+        &control(Some(&identity), "shutdown"),
+    )?)?
+    .is_null()
+    {
         return Err(Error::Invalid);
     }
     Ok(())

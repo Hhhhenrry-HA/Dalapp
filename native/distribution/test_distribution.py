@@ -14,6 +14,8 @@ from unittest.mock import patch
 import release as r
 import rehearsal as h
 import build_linux as b
+import user_service as system
+from linux_runtime import Failure
 
 
 ID = {"ok": {"home": "fixture-home", "protocol": 1}}
@@ -27,6 +29,15 @@ def fixture(arch, version=b"A", *, kind=2, flags=5, entry=0x400078, size=121):
     header = struct.pack("<HHIQQQIHHHHHH", kind, r.MACHINE[arch], 1, entry, 64, 0, 0, 64, 56, 1, 0, 0, 0)
     segment = struct.pack("<IIQQQQQQ", 1, flags, 0, 0x400000, 0, size, size, 4096)
     return ident + header + segment + version
+
+
+def gnu_image(arch, loader):
+    offset = 64 + 2 * 56
+    path = loader.encode("ascii") + b"\0"
+    data = bytearray(fixture(arch, b"", entry=0x400000 + offset, size=offset + len(path)))
+    struct.pack_into("<H", data, 56, 2)
+    data.extend(struct.pack("<IIQQQQQQ", 3, 4, offset, 0, 0, len(path), len(path), 1))
+    return data + path
 
 
 class Offline(unittest.TestCase):
@@ -134,6 +145,79 @@ class Offline(unittest.TestCase):
             with self.subTest(sample=sample[:20]), self.assertRaises(r.Invalid):
                 r.elf_arch(sample)
         self.assertEqual(r.elf_arch(fixture("arm64", kind=3)), "arm64")
+
+    # A matching CPU is not a runnable GNU host. Never invoke a loader
+    # supplied by the downloaded ELF (wrong ABI or unexpected executable).
+    def test_runtime_requires_the_exact_target_interpreter(self):
+        for arch, target in r.TARGETS.items():
+            self.assertEqual(r.elf_arch(gnu_image(arch, target.loader), runtime=True), arch)
+            for bad in (fixture(arch), gnu_image(arch, "/tmp/wrong-loader")):
+                with self.assertRaises(r.Invalid):
+                    r.elf_arch(bad, runtime=True)
+
+    # Mixing checkouts, dependencies or rebuilds would distribute bytes from
+    # a different release despite each file being individually well formed.
+    def test_pair_rejects_drift_between_builds_and_between_architectures(self):
+        expected = dict(source_tree_sha256="a" * 64, cargo_lock_sha256="b" * 64)
+        inputs = dict(expected, vendor_tree_sha256="c" * 64)
+        for arch, target in r.TARGETS.items():
+            folder = self.input / arch
+            folder.mkdir()
+            data = gnu_image(arch, target.loader)
+            (folder / r.filename(arch)).write_bytes(data)
+            product = {arch: r.metadata(arch, data)}
+            report = dict(schema=1, native=arch, inputs=inputs, first=product, second=product,
+                          commands={arch: dict(target=target.triple)})
+            (folder / "build.json").write_bytes(r.canonical(report))
+        b.verified_pair(self.input, expected)
+        for bad in (dict(report, second={}), *(dict(report, inputs={**inputs, key: "0" * 64}) for key in inputs)):
+            (folder / "build.json").write_bytes(r.canonical(bad))
+            with self.assertRaises(r.Invalid):
+                b.verified_pair(self.input, expected)
+
+    # A skipped CPU, a failed recovery, or receipts from a different pair
+    # must not ship an untested server.
+    def test_release_requires_two_live_receipts_bound_to_the_manifest(self):
+        folder = self.input / "evidence"
+        folder.mkdir()
+        receipt = dict(manifest=self.pin, runtime=True, ready_peer=True, enabled_with_linger=True,
+                       refused_live_replacement=True, graceful_exit=True, restarted_after_crash=True,
+                       retained_assistant_after_reinstall=True)
+        (folder / "one").write_bytes(r.canonical(dict(receipt, arch="amd64")))
+        with self.assertRaises(r.Invalid):
+            r.verify_evidence(folder, self.pin)
+        other = dict(receipt, arch="arm64")
+        for invalid in (dict(other, arch="amd64"), dict(other, manifest="f" * 64),
+                        dict(other, restarted_after_crash=False)):
+            (folder / "two").write_bytes(r.canonical(invalid))
+            with self.assertRaises(r.Invalid):
+                r.verify_evidence(folder, self.pin)
+        (folder / "two").write_bytes(r.canonical(other))
+        r.verify_evidence(folder, self.pin)
+
+    # An old writer may answer during a switch. Accept only the same live
+    # process and the same home before and after the identity handshake.
+    def test_ready_rejects_a_different_home_peer_or_invocation(self):
+        info = dict(ActiveState="active", SubState="running", MainPID="41", InvocationID="first")
+        for response, current in ((("other", 41), info), (("home", 42), info),
+                                  (("home", 41), dict(info, InvocationID="next"))):
+            with patch.object(system, "managed_state", side_effect=[info, current]), \
+                    patch.object(system, "receipt", return_value=response), self.assertRaises(r.Invalid):
+                system.confirm_running("unit", "program", "root", "home")
+
+    # Force-kill and timeout do not prove the last write was committed.
+    def test_stop_rejects_unclean_exit_even_when_systemctl_returns_success(self):
+        after = dict(ActiveState="inactive", MainPID="0", Result="success", ExecMainCode="1", ExecMainStatus="0")
+        failed = dict(after, ActiveState="failed", Result="signal")
+        with patch.object(system, "control") as control, patch.object(system, "managed_state", return_value=failed):
+            with self.assertRaises(Failure):
+                system.stop("unit")
+            control.assert_not_called()
+        for invalid in (dict(after, ExecMainCode="2"), dict(after, Result="timeout"),
+                        dict(after, MainPID="41"), dict(after, ExecMainStatus="1")):
+            with patch.object(system, "control"), patch.object(system, "managed_state",
+                    side_effect=[{"ActiveState": "active"}, invalid]), self.assertRaises(Failure):
+                system.stop("unit")
 
     def test_rejects_modified_file_and_independently_unpinned_manifest(self):
         with self.assertRaises(r.Invalid):
@@ -431,7 +515,7 @@ class Offline(unittest.TestCase):
         self.assertIsNone(reopened.state()["active"])
         self.assertEqual(sample.read_bytes(), b"keep this fixture")
 
-    def test_unit_only_previews_fixed_commands_and_paths(self):
+    def test_unit_reopens_the_same_home_and_never_initializes_or_acknowledges_an_early_stop(self):
         work = self.create_rehearsal()
         token = self.stage(work)
         with self.assertRaises(r.Invalid):
@@ -444,10 +528,14 @@ class Offline(unittest.TestCase):
         executable = f'"{base}/slots/{token}/dalapp-host"'
         root = f'"{base}/home"'
         self.assertEqual(service["ExecStart"], f"{executable} serve {root}")
-        self.assertEqual(service["ExecStop"], f"{executable} shutdown {root}")
+        self.assertEqual(service["ExecStartPost"], f"{executable} wait-ready {root}")
+        self.assertNotIn("ExecStop", service)
+        self.assertEqual(service["KillMode"], "mixed")
+        self.assertEqual(service["KillSignal"], "SIGTERM")
+        self.assertEqual(service["Restart"], "on-failure")
         self.assertEqual(service["WorkingDirectory"], f"{base}/home")
         self.assertEqual(service["UMask"], "0077")
-        self.assertNotIn("Install", ini)
+        self.assertEqual(ini["Install"]["WantedBy"], "default.target")
 
 
 if __name__ == "__main__":

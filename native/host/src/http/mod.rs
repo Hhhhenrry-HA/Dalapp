@@ -1,12 +1,11 @@
-//! The host's outermost model transport: one POST per operation, no redirects,
-//! no retries. Windows uses the system WinHTTP stack (system TLS, proxy
-//! settings); Linux has plain HTTP only until a TLS stack is provisioned.
+//! Host transport for models and tools: one exchange, no redirects or retries.
+//! Windows uses WinHTTP; Linux uses the system libcurl and its trusted roots.
 use dalapp_kernel::{Error, Result};
 use dalapp_resident::Http;
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", test))]
-mod plain;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
 
@@ -19,7 +18,14 @@ pub fn platform() -> Arc<dyn Http> {
     #[cfg(windows)]
     return Arc::new(windows::WinHttp);
     #[cfg(target_os = "linux")]
-    return Arc::new(plain::Plain);
+    return Arc::new(linux::Transport::new());
+}
+
+/// Offline installation check. A missing HTTP runtime disables that port,
+/// not the resident, its local engines or its non-network tools.
+#[cfg(target_os = "linux")]
+pub fn check_runtime() -> Result<()> {
+    linux::check_runtime()
 }
 
 #[derive(Debug, PartialEq, Eq)]

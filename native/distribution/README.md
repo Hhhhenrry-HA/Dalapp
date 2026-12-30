@@ -1,77 +1,83 @@
-# P3 Linux 隔离供包与交接演练
+# Linux 候选宿主：供包与本机用户服务
 
-本目录只处理候选发布字节和本地演练状态。不访问 SSH、系统设置、旧服务、真实数据或凭据；没有实际安装、注册、启动、停止或卸载入口。本轮没有生成或交付可发布的 `dalapp-host` ELF。
+范围是同一台 Linux 上、同一个普通账号的 `dalapp-host`。宿主只开私有 Unix 套接字。手机 SSH 管理、受限使用端、旧服务迁入、Android 内嵌和正式发布在本目录之外。
 
-## 旧链核对
+## 获取和核对候选包
 
-- [APK 构建](../../app/build.gradle.kts#L13-L30)将旧 `distZip` 原样内嵌；[旧发行构建](../../server/build.gradle.kts#L27-L56)包含 JVM 宿主和 Linux 两架构 Go relay。不能把旧 relay 当成新宿主，也不以新清单替换旧 APK 资源。
-- [管理 SSH 安装](../../core/environment/src/main/kotlin/com/henry/dalapp/env/DalappSshHost.kt#L156-L223)固定目标和暂存路径，上传、按事务激活、用业务 `ping` 核对后确认；回执不明不重放。旧 [系统脚本](../../core/environment/src/main/kotlin/com/henry/dalapp/env/DalappHostScripts.kt#L136-L241)另管用户 unit、原数据边界与回退；保留旧链，不把本演练的状态嫁接给它。
-- [原受限桥](../../server/bridge/main.go#L45-L126)固定 forced command、身份头、套接字、部署锁和当前二进制，不加载业务库；[原受限凭据投影](../../server/src/main/kotlin/com/henry/dalapp/server/LinuxClientLogins.kt#L22-L95)需要独立策略确认，只发布受限命令。本目录从不读取或改写凭据，也不会把受限请求接到本机权限的 `dalapp-host request ROOT`。没有等价的候选受限来源契约之前保持未接通。
-
-## 供包和验收
-
-Python 工具只依赖 Python 3.10+ 标准库。[供包工具](release.py)输入是可信、私有、操作期间不被别人修改的目录中的两个真实产物：`dalapp-host-linux-amd64`、`dalapp-host-linux-arm64`。供包格式是这两个普通文件及 `manifest.json`，不使用压缩、解压或文件路径映射。校验按实际字节检查 ELF64 小端、目标机器、类型、程序头、可执行入口和段范围，拒绝已知 Android 解释器路径，但不据此证明完整 Linux ABI、动态运行依赖、构建来源或业务健康。每份文件摘要和长度由同一清单给出，验收要求显式受信的**清单 SHA-256**，需由可信签名或等价独立通道交付；不能拿未受信清单自己算出的摘要当真实性证明。路径遍历、文件/父目录链接及 Windows 重解析点、硬链接、超限、非规范 JSON、额外/错名目标、错误哈希、架构互换均不被接受。目录路径检查不声称能隔离同账户主动竞态修改；不要用公共可写目录。
-
-未来拿到候选产物后的离线用法（POSIX shell 的 `>` 保留生成的原始字节，清单不可重编码）：
+在候选分支手动触发 [Verify Dalapp](../../.github/workflows/verify.yml) 的 `linux-host` 目标，调用同一提交的 [Linux host candidate](../../.github/workflows/linux-host.yml)。只使用**同次可信运行**末尾的 `dalapp-host-linux-<提交 SHA>`，从该次运行的摘要单独取得清单 SHA-256，设为下文的 `TRUSTED_MANIFEST_SHA256`。不要把下载后自行计算的摘要当作信任依据。清单绑定两个宿主文件；管理工具、模板和收据必须来自可信的同一包，不能只凭该清单信任它们。解包到当前账号独占、无链接的目录，以下命令从包根执行。
 
 ```sh
-python3 -B release.py generate "$CANDIDATES" > "$OUTPUT/manifest.json"
-python3 -B release.py verify "$CANDIDATES" "$OUTPUT/manifest.json" "$TRUSTED_MANIFEST_SHA256"
+python3 -E -s -B manager/release.py verify-assets apk "$TRUSTED_MANIFEST_SHA256" --evidence evidence
 ```
 
-`verify` 验收两个文件；`verify_selected` 是给目标暂存使用的同一逻辑，严格核对两架构清单结构，但只打开目标文件，返回同一份已验字节。`kernel_arch` 仅映射已确认目标的系统/机器名，不执行远程识别。没有凭据要求、未知 URL 或网络兜底。
+这一步检查 `apk/assets/dalapp-host-linux/` 内两架构的文件布局、ELF、长度与摘要，以及同一清单对应的两张完整服务验收收据。它不运行服务。
 
-### 从现有离线工具链构建 APK 输入
+## 安装和使用
 
-[构建脚本](build_linux.py)由普通 Linux 用户（含 WSL）运行，需要**已准备好**的 Cargo vendor 目录、已安装的 Cargo/Rust（不是 rustup shim）、两套 Linux GNU `std` 目标库与 C 编译器/归档工具。脚本把所需源码和 vendor 快照到私有 `/tmp` 工作树，用 `cargo build --release --offline --locked` 分别构建 amd64/arm64；不继承用户 Cargo 配置，不获取依赖。运行名必须新建，不能覆盖或复用输出目录。
+- 目标为 amd64 或 arm64 的 GNU/Linux，按 Ubuntu 24.04、systemd 254+ 用户服务设计。使用运行助手的普通账号登录，需可连接本账号的用户服务管理器。账号主目录、安装目录及服务目录的各层上级只允许该账号或系统管理员控制，不接受链接或共享写权限。管理工具仅需 Python 3.10+ 标准库。
+- 运行需匹配架构的 GNU 加载器、glibc 及宿主动态库、`/proc/self/fd`、`tzdata`、启用 HTTPS 和异步 DNS 的 `libcurl.so.4`（7.80.0+，Debian/Ubuntu 的 `libcurl4` 或 `libcurl4t64`）和 `ca-certificates`（`/etc/ssl/certs/ca-certificates.crt`）。安装时执行加载器检查和宿主 `check-runtime`，不向模型供应商发请求。
+- 登记命令执行另需 Linux 5.11+ 的 `close_range(CLOSE_RANGE_CLOEXEC)`、`prctl(PR_SET_PDEATHSIG)`。原件直改另需内核与目标文件系统支持 `openat2`、`O_TMPFILE`、`linkat`、`renameat2(RENAME_EXCHANGE)` 同目录原子交换和目录同步。
+- 有 `~/.local/share/dalapp-server` 或旧用户服务 `dalapp-server.service` 时，安装和启用会拒绝操作。请换独立账号验证，保留原服务与数据。
+
+**仅首次创建**：确认要建立新家时才加 `--init`。安装只落盘，随后明确启动。
 
 ```sh
-python3 -B build_linux.py "$RUN" --vendor "$EXISTING_VENDOR" --tool-bin "$INSTALLED_TOOL_BIN"
-python3 -B release.py verify-assets ".candidate-$RUN/ready/apk" "$TRUSTED_MANIFEST_SHA256"
+python3 -E -s -B manager/hostctl.py install apk/assets/dalapp-host-linux "$TRUSTED_MANIFEST_SHA256" --init
+python3 -E -s -B manager/hostctl.py check
+python3 -E -s -B manager/hostctl.py start
+python3 -E -s -B manager/hostctl.py status
 ```
 
-两个架构均成功且通过内容校验后才出现 `.candidate-$RUN/ready/`。其中 `apk/assets/dalapp-host-linux/` 是唯一供 APK 打包的输入树；`build.json` 记录输入指纹、工具链和命令，运行根另存每架构日志，失败则留失败说明而不发布 `ready/`。[`verify-assets`](release.py#L172-L181) 对照独立受信的清单摘要核对这个独立 `apk` 输入树的精确布局、架构和内容；不遍历已构建 APK、不验签、不执行二进制、不替换旧 Android 资源。本轮只为该流程运行了合成产物的 Python 测试，没有执行构建脚本的 Cargo 步骤。
+返回 `ok` 表示该操作成功。启动必须真正向宿主握手，核对原家、协议、内核返回的进程号及 systemd 启动实例。状态中 `active` 表示此次是否运行，`enabled` 表示是否随用户服务启动，`linger` 表示该账号退出登录后是否允许常驻。服务异常退出后限次重启；正常停止向主进程发 SIGTERM，等待退出结果，超时或强杀不算正常停止。
 
-## 升级、投影与卸载演练
+**退出登录后常驻**：管理员明确同意该账号的权限后，由管理员单独运行 `loginctl enable-linger <账号>`；本工具不修改账号策略。确认已启动且健康再执行 `python3 -E -s -B manager/hostctl.py enable`。用 `status` 核对三项；`restart` 重启现有服务。
 
-[文件级演练](rehearsal.py)只在模块所在目录下自建带工具标记的私有临时根；可复制本目录脚本至原生文件系统上的独立临时目录运行。不接收实际 `ROOT`、外部安装路径、真实授权或执行器。每个候选分配新槽，先持久化并复验不带执行位的二进制与清单，再原子公布待处理引用。`active` 是最后确认的槽，不表示进程正在运行；遗留的未引用文件不被自动采纳或递归清理。
+**升级或重装**：先使用原包停用并确认停止，再用新包按前文校验后执行下列安装命令，**去掉** `--init`。接着依次 `start`、`status`，按需再 `enable`。
 
-`Rehearsal.create()` 初始化样本根；调用者可在 `fixture-data/` 放入**合成内容**。用 `stage`、`begin` 和 `confirm` 走完首次确认后，显式 `publish_projection()` 发布初始空投影。`grant`、`revoke` 只修改 `synthetic-…` ID 台账；`publish_projection()` 将台账重建为按家、活动槽和修订绑定的惰性 JSON，写后复核，再记录确认。`projected_grants()` 只报告当前样本中可见的 ID，不是登录或授权服务。重开 `Rehearsal(root)` 只读现存事实，不自动重试或重建；历史投影和旧 ID 都不能成为新的授权来源。
+```sh
+python3 -E -s -B manager/hostctl.py disable
+python3 -E -s -B manager/hostctl.py stop
+python3 -E -s -B manager/hostctl.py install apk/assets/dalapp-host-linux "$TRUSTED_MANIFEST_SHA256"
+```
 
-| 模拟输入 | 行为 |
-|---|---|
-| 旧写者还在运行、来源未知或遇到旧产品冲突 | 暂存可留；拒绝切换。只有确认不存在，或本演练上个版本已确认停机，才能进入 `switching`。 |
-| 同一架构、同一个家，`identify` 匹配 | 再验暂存字节，原子确认新引用，保留旧槽；新槽投影需另行确认。 |
-| 先撤权，投影陈旧、缺失、内容变动、不可读，或写入结果未确认 | 持久化撤权先于投影，旧 ID 不再生效；拒绝暂存升级或推进已有暂存。没有切换在途时可显式从台账重建投影。 |
-| 已切换在途，发生撤权、投影不一致、身份不符，或未确认停机/无副作用 | 保全两份引用，冻结；不自动回退、重发或恢复授权。仅确认候选停机、无新写入及外部效果且原投影仍可信，才允许放弃待处理引用回到旧槽。 |
-| 无待处理事务，明确确认停机，且所有合成授权均已撤销、空投影已确认 | 移除惰性投影和活动引用；保留 `fixture-data/` 原样、已确认的家身份、旧槽和撤权记录。若移除投影后中断，旧槽引用也不能发起升级；已撤销的 ID 即使重开或同家重新装入也不可复用。 |
+**卸载**：`disable`、`stop` 后执行 `python3 -E -s -B manager/hostctl.py uninstall`。只移除核对过的 `~/.config/systemd/user/dalapp-host-candidate.service` 和当前槽内宿主与清单。保留 `~/.local/share/dalapp-host-candidate/` 下的 `home/`（家及凭据）、`identity.env`（预期家身份）和旧槽。重装从上面的无 `--init` 安装命令开始。卸载不更改账号常驻权限。
 
-[用户 unit 模板](dalapp-host.service.in)是惰性文本；预览只接受语法受限的槽标识，不会写入 systemd 目录，没有自动启用段。`%h` 展开后使用独立候选位置和绝对数据根；`serve ROOT` 重开，`shutdown ROOT` 停机；不调用 `init ROOT`。首次建家只能另经明确授权使用 `init ROOT`；`identify ROOT` 应以 `{"ok":{"home":"…","protocol":1}}` 核对已知本机身份。预览可接受合成槽标识，不能证明槽已部署；演练路径与 unit 目标路径刻意不相通，亦不把 `Type=exec` 当作探活或对旧服务的互斥证明。
+**管理操作失败时**：命令返回非零及 `error`、`step`、`detail`、`next`。先按 `next` 提示核对，用 `status` 查当前结果，用 `journalctl --user -u dalapp-host-candidate.service` 查看服务日志。运行依赖修好后可用 `check`，失败的服务用 `restart` 重新启动。初始化中断、身份不符、外来服务文件或停机未确认时保留现场，核对原家和执行记录；禁止重新初始化、自动回退或重发执行结果未知的任务。
 
-在已有 systemd 工具的 Linux 上，普通用户可用 `python3 -B verify_user_unit.py` 运行[静态解析检查](verify_user_unit.py)。它在 `/tmp` 创建临时 HOME 和 runtime，从固定模板渲染合成槽，调用 `systemd-analyze --user --man=no --generators=no verify`；用指向 `/usr/bin/false` 的占位链接只满足解析器的路径检查，不启动宿主、不运行用户 manager、不写任何实际 unit 位置。本轮在 WSL Ubuntu 22.04 以普通用户独立执行该检查，退出码 0；只证明系统解析器接受渲染的模板。
+## 在 VPS 本机使用助手
 
-## 实测与缺口
+登录运行助手的账号，从同一个包目录执行 `python3 -E -s -B manager/hostctl.py owner <操作>`。管理器核对已安装程序、原家和服务状态，然后交给宿主。输入从标准输入读取，密钥不放在命令行或日志里。宿主返回 JSON，只有拿到 `ok` 才表示该操作成功；即便进程正常退出也要检查 `error`。命令提交成功与任务执行完成分开看。
 
-### 离线输入（2026-12-28）
+1. **登记模型**：新装后、启动前，或用 `stop` 确认正常停机后，通过 `owner configure-service` 输入[模型配置](../resident/src/connect.rs)。`home` 使用安装回执中的标识，每次修改递增修订。需要从供应商拉模型清单才使用 `owner discover-models`，这一步会访问所配置的地址。移除用 `owner remove-service`。
+2. **启动并创建助手**：执行 `start` 后，用 `owner request` 输入一份[本机请求](../resident/src/api.rs)并结束输入。例如将下方占位标识替换为 `status` 的 `home`。保存返回的完整目标，后续操作用这个目标区分同名助手。
 
-- 在 Windows 按 [Cargo.lock](../Cargo.lock) 的校验值逐一核对本地 92 份 `.crate` 归档，无缺失或不符。仅复制现有 sparse 索引和归档到隔离 `CARGO_HOME`，用 `cargo vendor --locked --offline --versioned-dirs` 生成[本机临时依赖树](../target/linux-vendor-c16d54c736d446089aa6e557324080ae/vendor/)，再用目录源替换 crates.io 跑 `cargo metadata --locked --offline`，解析 99 个包（含 7 个工作区成员）。缓存和 vendor 不纳入源码交付。
-- 在 WSL 普通用户下用[构建脚本的快照逻辑](build_linux.py#L47-L96)从 `/mnt/d` 复制到独立 ext4 临时根，核对 92 包中 `.cargo-checksum.json` 列出的 5,983 份文件，全部相符。锁文件 SHA-256 `14d52b4b9500cc423c7cd39dbf503f62c9f95c02db4bb2b8044a1f616f6603d5`，此次 vendor 树指纹 `6270a0fe091ef6c97929f6a1c3cdf1bb11002f8823d7529d4c954d3bdd4a03cb`（包含来源文件的可执行位，换文件系统可能改变）。
-- WSL Ubuntu 22.04 x86-64（UID 1000）预检缺 Cargo、rustc、本机 C 编译器、`aarch64-linux-gnu-gcc` 和 `aarch64-linux-gnu-ar`；未取得两套 Linux GNU 标准库。上述输入检查没有编译、运行或签发任何 Linux 宿主，未产生可供 Android 接收的发行清单。
+   ```json
+   {"protocol":1,"home":"原家标识","intent":{"action":"create","name":"小林"}}
+   ```
 
-### 分发演练
+3. **安排工作**：用同一请求入口查看模型与修订（`models`），选择模型（`choose`），登记私有记忆（`remember`）、技能（`save_skill`），查看项目授权（`project_permissions`）。按授权选择执行方式（`set_channel_mode`）并安排计划（`schedule`）。VPS 常驻后，关闭手机或断开管理连接不影响 VPS 领取已授权的到期工作。所用模型、工具及资料须能由 VPS 自行访问；需要审批时等主人决定。重连后通过 `plan_runs` 核对原计划结果。已发出又断线的付费请求先检查原记录，勿新建或重发。
+4. **配置工具或命令**：停机后使用 `owner configure-resource` 输入[工具或命令配置](../host/src/resources.rs)，移除用 `owner remove-resource`，完成后重新 `start`。匿名网页读取只允许直连公网；模型和其他支持代理的服务使用明确配置的代理。命令仅登记该账号信任的程序、固定参数、环境、工作目录和项目。模型不能追加命令行参数；仅显式允许输入时可传已批准的文件内容。程序按该系统账号权限执行，不同主人应使用独立账号。
+5. **导入外部副本或写回原件**：停机后使用 `owner import-copy` 或 `owner write-original`。先发一行[文件选择](../host/src/workspace/owner.rs)；只能选本人家目录下可见项目中的普通文件，不能选链接、可执行文件或私有配置。核对 `preview` 中的助手、方向、路径、旧版与新版，确认时在同一进程 120 秒内再发一行 `{"approve":true,"preview":"本次 confirmation 的值"}`。更换文件、过期或拒绝均需重新预览。未确认写回结果时先核对文件和摘要。处理完毕再 `start`。
 
-仅复制本目录 Python 脚本和 unit 模板到临时目录，再在各自原生文件系统上执行（WSL 不在 `/mnt/d` 上运行）：
+需要独占数据的操作不会替主人停机。若收到 `STOP_REQUIRED`，先核对尚在运行的工作和待审批项。停机期间计划不会执行。独占的 `owner export`、`owner sample`、`owner rebuild-indexes` 也遵循同一规则。
 
-| 环境 | 复现命令（从临时副本所在目录运行） | 结果 |
-|---|---|---:|
-| Windows x64，NTFS，Python 3.13.5 | `python -E -s -B -m unittest -v` | **24 通过，0 失败** |
-| WSL Ubuntu-22.04，普通用户，ext4 `/tmp`，Python 3.10.12 | `python3 -E -s -B -m unittest -v` | **24 通过，0 失败** |
+## 供包与验收契约
 
-除原有供包、APK 资源布局、旧写者冲突、版本和身份校验外，本轮以真实样本文件测试修订和槽绑定、硬链接导致投影发布失败、过期投影重放、投影写成但未确认、在切换中撤权与冻结、卸载中断、原样保留字节、重开后旧 ID 不复活。测试二进制是不可执行的合成字节。下表是此前只读解析过的旧构建缓存（未执行、未视为新宿主）：
+手动工作流在两种架构上各自准备固定 Rust 版本和锁定依赖，再离线运行宿主、共享库与分发契约和模板解析。每一架构从两个独立临时目录重建，汇合到同一清单，再分别在一次性云主机上用包内管理工具和实际 ELF 验收。只有一次性主机可为验收临时启用账号常驻，收尾恢复先前设置。
 
-| 旧桥样本 | 读出的 ELF 架构 | 字节数 | SHA-256 |
-|---|---|---:|---|
-| `dalapp-rpc-amd64` | amd64 | 2,138,296 | `f2440bb344987122aff469931fd9de694753cf1c8d1ca661d312cfde882d1514` |
-| `dalapp-rpc-arm64` | arm64 | 2,162,872 | `a679f64427049dc7fd6470eddef75c08198b27cb41466c42c1b8f547591bf63f` |
+- 源码、锁文件、依赖树、重复构建字节、架构或清单绑定不一致，禁止交付，避免把错误程序交给用户。
+- 旧写者、身份或进程不符时，拒绝替换或报告就绪，避免串家或同时写入。
+- 正常停止必须确认退出；[包内管理入口](verify_live.py)在重启、崩溃自动恢复与卸载重装后必须读回原助手、私有记忆、技能和工作区文件原版本，避免串家或丢数据。
+- [离线计划](../host/tests/service/connect.rs)在无客户端时仍须按计划执行，重新启动不得重复请求；凭据写入失败须保留原登记，坏凭据不得牵连其他模型，避免重复计费或泄露。
+- [固定命令](../host/tests/process/approval.rs)不得被同名程序或目录替换；[外部文件](../host/tests/workspace/owner.rs)未经本次确认或写入失败时不得截断原件，避免越权或破坏用户资料。
+- 一种架构缺收据、恢复未成功或清单不同，禁止生成最终候选包，避免把未验的服务当成通过。
 
-这是单写者、受信临时根的状态机。停机和外部效果由用例显式提供，测试只在真实文件上验证状态发布与中断，不模拟任意进程竞态或断电持久性；在台账提交之前失败不等于已经撤权。`held` 无自动恢复入口。Windows 不据此证明 ACL 隔离，Linux 不据此证明用户服务启动、停机或私有套接字。未验证真实候选构建与运行、systemd manager、旧服务迁入、OpenSSH/sshd 策略、真实凭据撤销或卸载、APK 内嵌或手机 SSH 旅程；未改 Rust、Android、旧栈或共享文档。
+仓库内已有可信离线工具链时，从 `native/distribution` 运行下列命令。普通 Linux 账号、全新运行名、已准备的 Cargo vendor 目录、实际安装的 Rust/Cargo 工具目录（非 rustup 代理）和两套 GNU 目标标准库、C 编译器及归档工具是前提：
+
+```sh
+python3 -E -s -B build_linux.py "$RUN" --vendor "$EXISTING_VENDOR" --tool-bin "$INSTALLED_TOOL_BIN"
+```
+
+成功后 `.candidate-$RUN/ready/` 含 `apk/`、`manager/` 和 `build.json`，尚无运行收据。工作流使用 `--native-only` 分架构原生构建，再用 `--assemble <包含 amd64 和 arm64 的目录>` 汇合。[文件演练](rehearsal.py) 的升级中断、撤权与投影仅使用合成数据，独立于实际服务。
+
+本轮仅静态核对；双架构构建与运行、系统依赖、真实用户服务、退出登录和整机重启均待实测。云端的进程重启和常驻配置核对不能替代整机重启。

@@ -8,6 +8,7 @@ import stat
 import tempfile
 import uuid
 
+from layout import SLOT, atomic_file, exclusive, identity, private_dir, render_unit, slot_name, sync_dir
 from release import (MANIFEST, MAX_BINARY, MAX_MANIFEST, PROGRAM, canonical, metadata, read_file,
                      read_manifest, require, unsymlinked_dir, verify_selected)
 
@@ -18,64 +19,13 @@ DATA = "fixture-data"
 PROJECTION = "restricted-projection.json"
 GRANT = re.compile(r"synthetic-[a-z0-9-]{1,32}")
 MAX_GRANTS = 32  # Includes retired IDs; never recycle IDs in a rehearsal.
-SLOT = re.compile(r"([a-f0-9]{64})-(amd64|arm64)-[a-f0-9]{32}")
 PHASES = {"idle", "staged", "switching", "held"}
-PROTOCOL = 1
-
-
-def private_dir(path):
-    path = unsymlinked_dir(path)
-    info = path.lstat()
-    if os.name == "posix":
-        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700, "PRIVATE_DIR")
-    return path
-
-
-def exclusive(path, data):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags, 0o600), "wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-
-
-def sync_dir(path):
-    if os.name == "posix":
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def atomic_file(root, name, data):
-    part = root / (f".{name}-" + uuid.uuid4().hex)
-    exclusive(part, data)
-    os.replace(part, root / name)
-    sync_dir(root)
 
 
 def atomic_state(root, state):
     raw = canonical(state)
     require(len(raw) <= MAX_MANIFEST, "STATE_SIZE")
     atomic_file(root, STATE, raw)
-
-
-def slot_name(value):
-    require(isinstance(value, str) and SLOT.fullmatch(value), "SLOT")
-    return value
-
-
-def render_unit(token):
-    template = read_file(BASE / "dalapp-host.service.in", MAX_MANIFEST).decode("utf-8")
-    return template.replace("@SLOT@", slot_name(token))
-
-
-def identity(value):
-    return (isinstance(value, dict) and set(value) == {"ok"} and isinstance(value["ok"], dict)
-            and set(value["ok"]) == {"home", "protocol"}
-            and isinstance(value["ok"]["home"], str) and 0 < len(value["ok"]["home"]) <= 128
-            and type(value["ok"]["protocol"]) is int and value["ok"]["protocol"] == PROTOCOL)
 
 
 def grant_id(value):

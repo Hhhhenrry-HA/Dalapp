@@ -46,6 +46,11 @@ impl<'a> Capture<'a> {
         self.drain(64 * 1024);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn incomplete_input(&mut self) {
+        self.incomplete = true;
+    }
+
     pub fn finish(mut self) -> Option<Output> {
         // No wait for EOF: even an open writer outside the managed lifetime
         // must not delay the result. Claim complete output only after both EOFs.
@@ -101,10 +106,9 @@ impl<'a> Capture<'a> {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare(pipe: &PipeReader) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+pub(super) fn prepare(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     let fd = pipe.as_raw_fd();
-    // Only the parent's read end is nonblocking; child writes retain normal semantics.
+    // Only the parent's end is nonblocking; the child's end retains normal semantics.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());

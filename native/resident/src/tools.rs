@@ -603,6 +603,32 @@ impl ToolHost {
         Self::transfer(&self.http, url, headers, None, proxy, cancelled, limit)
     }
 
+    /// Anonymous reads never inherit a provider's headers. Keep the same
+    /// cancellation and byte limits for the registered and built-in entries.
+    pub fn fetch_public(
+        http: &dyn Http,
+        url: &str,
+        proxy: Option<&str>,
+        control: &Control<'_>,
+        media: bool,
+    ) -> std::result::Result<(u16, Vec<u8>), Dispatch> {
+        let (accept, limit) = if media {
+            ("image/*", MAX_FILE_BYTES)
+        } else {
+            ("text/html, text/plain, application/json", 512 << 10)
+        };
+        Self::cancellable(&|| control.cancelled(), |cancel| {
+            let (status, stream) = http.get_public(&HttpRequest {
+                url,
+                headers: &[("Accept", accept.to_owned())],
+                body: &[],
+                proxy,
+                cancel,
+            })?;
+            Ok((status, read_bounded(stream, limit, cancel)?))
+        })
+    }
+
     // The kernel callback borrows the running turn. Poll it on its own thread
     // while a scoped transport worker may be blocked inside open/status/read.
     pub fn transfer(
@@ -895,7 +921,10 @@ impl ResourceHost for ToolHost {
         }
     }
     fn public_reader(&self) -> Option<&dyn dalapp_kernel::resources::PublicReader> {
-        self.extra.as_ref()?.public_reader()
+        self.extra
+            .as_ref()
+            .and_then(|host| host.public_reader())
+            .or_else(|| self.http.public_reader())
     }
     fn voice_generator(&self) -> Option<&dyn dalapp_kernel::resources::VoiceGenerator> {
         self.speech.as_deref()
@@ -1075,11 +1104,7 @@ impl ResourceHost for ToolHost {
                 },
             ) => {
                 let fetch = WebFetch::new(|url| {
-                    let headers = [(
-                        "Accept",
-                        "text/html, text/plain, application/json".to_owned(),
-                    )];
-                    match self.get_bytes(url, &headers, proxy.as_deref(), &cancelled, 512 << 10) {
+                    match Self::fetch_public(&*self.http, url, proxy.as_deref(), control, false) {
                         Ok((status, body)) => Ok(WireReply {
                             status,
                             receipt: operation.to_owned(),

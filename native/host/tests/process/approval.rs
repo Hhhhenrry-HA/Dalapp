@@ -20,6 +20,72 @@ fn until(mut poll: impl FnMut() -> Value, ready: impl Fn(&Value) -> bool) -> Val
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_same_name_never_authorizes_a_new_program_or_project_directory() -> Result<()> {
+    use dalapp_kernel::resources::{Control, Outcome, Request};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let owner = Credential::issue()?;
+    let home = Home::create(&dir.path().join("home"), &owner)?;
+    let target = home.create_assistant(&owner, "ops")?;
+    let mut commands = Commands::default();
+    let resources = Resources::new(&home, &owner, &commands);
+    let project = resources.create(Kind::Project, Some(&target), "work", "")?;
+    let service = resources.create(Kind::Command, Some(&target), "run", "fixed")?;
+    let work = dir.path().join("project");
+    let tools = dir.path().join("tools");
+    fs::create_dir(&work)?;
+    fs::create_dir(&tools)?;
+    let program = tools.join("task");
+    fs::copy(env::current_exe()?, &program)?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let configured = dir.path().join("configured");
+    symlink(&program, &configured)?;
+    let register = |commands: &mut Commands| {
+        let spec = worker(&work, "exit")?;
+        let mut cmd = Command::new(&configured);
+        cmd.args(spec.get_args())
+            .env(MODE, "exit")
+            .current_dir(&work);
+        commands.register(service.clone(), &project, cmd, CONFIRM)
+    };
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o777))?;
+    assert!(matches!(
+        register(&mut commands),
+        Err(dalapp_kernel::Error::Denied)
+    ));
+    fs::set_permissions(&tools, fs::Permissions::from_mode(0o700))?;
+    register(&mut commands)?;
+
+    let invoke = || {
+        commands.invoke(
+            "approved",
+            &service,
+            Request::Command {
+                project: &project.id,
+                input: None,
+                arguments: &[],
+            },
+            &Control::preview(&|| false),
+        )
+    };
+    let old = dir.path().join("old");
+    fs::rename(&work, &old)?;
+    fs::create_dir(&work)?;
+    assert!(matches!(invoke()?, Outcome::NotSent));
+    assert!(!work.join("completed").exists());
+    assert!(!old.join("completed").exists());
+    fs::remove_dir(&work)?;
+    fs::rename(old, &work)?;
+    fs::rename(&program, tools.join("previous"))?;
+    fs::copy(env::current_exe()?, &program)?;
+    assert!(matches!(invoke()?, Outcome::NotSent));
+    assert!(!work.join("completed").exists());
+    Ok(())
+}
+
 #[test]
 fn only_the_registered_project_and_empty_arguments_can_run_after_approval() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;

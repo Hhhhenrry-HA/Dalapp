@@ -9,7 +9,7 @@
 | [Resident](resident/src/lib.rs) / [本机意图](resident/src/api.rs) | 一个家一名写者；[唤醒与领取](resident/src/pump.rs)、模型绑定、审批竞争、重复提交、通知发布与快捷回复、关停及重开见[生命周期测试](resident/tests/lifecycle.rs)。 | 所有者意图**不是**跨设备接口。默认无模型，需宿主明确绑定实际服务和修订。外部模型、设备间运输和系统助手未接。 |
 | [Android](mobile/README.md) | [逐项构建与运行环境](mobile/EVIDENCE.md)。Application 持有 JNI 会话；系统作业只唤醒；文档和拍照只把确认的副本交给内核，不传 URI。Compose 从原私聊提交意图，窗口持有临时语音操作。 | 缺 Android 系统实跑，不能以桌面 JVM 或 APK 代替。 |
 | [Windows x64](host/package/README.md) | 普通用户、离线 Release 独立镜像、真实管道、重开和停机导出。另在工作区测 [受限进程](host/tests/process.rs)、[文件边界](host/tests/workspace.rs)、[本机服务与模型流](host/tests/service/model.rs)。 | 未在干净系统安装；无跨账户实跑、登录自启、托盘、窗口、扫码或升级证据。W02 只有宿主片段。 |
-| [Linux](distribution/README.md) | Windows NTFS 和 WSL ext4 上的供包与恢复演练、普通用户静态解析 unit。 | 当前没有离线 Linux Rust 工具链和双架构候选；[私有套接字](host/src/local/linux.rs)、[进程组](host/src/process/linux.rs)、[文件边界](host/src/workspace/linux.rs)仅源码，未编译或运行。未接 sshd、systemd manager、真实部署或受限桥。 |
+| [Linux](distribution/README.md) | [第二批源码](../docs/dev/ARCHITECTURE.md#linuxvps-隔离候选)接通双架构供包、本机管理与常驻服务；本批仅静态检查。此前的 NTFS、WSL 文件演练及 unit 解析单列。 | [双架构工作流](../.github/workflows/linux-host.yml)待运行；真实 VPS 重启、退出登录、手机关机、账号隔离待验。手机管理与跨设备另批。 |
 
 ### Windows 离线工作区检查
 

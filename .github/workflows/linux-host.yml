@@ -1,0 +1,139 @@
+name: Linux host candidate
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  DALAPP_RUST_TOOLCHAIN: '1.89.0'
+
+jobs:
+  build:
+    name: Rebuild and test on ${{ matrix.runner }}
+    strategy: &platforms
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare pinned compiler and locked sources
+        working-directory: native
+        run: |
+          rustup toolchain install "$DALAPP_RUST_TOOLCHAIN" --profile minimal --no-self-update
+          cargo +"$DALAPP_RUST_TOOLCHAIN" vendor --locked --versioned-dirs "$RUNNER_TEMP/dalapp-vendor"
+      - name: Run Linux host and shared contracts offline
+        working-directory: native
+        run: |
+          umask 077
+          CARGO_TARGET_DIR="$(mktemp -d /tmp/dalapp-contracts-XXXXXXXX)"
+          export CARGO_TARGET_DIR
+          cargo +"$DALAPP_RUST_TOOLCHAIN" test --release --locked --offline --no-fail-fast \
+            -p dalapp-host -p dalapp-resident -p dalapp-kernel -p dalapp-adapters
+      - name: Check distribution contracts and parse the user service
+        working-directory: native/distribution
+        run: |
+          python3 -E -s -B -m unittest -v
+          python3 -E -s -B verify_user_unit.py
+      - name: Independently rebuild from two clean offline trees
+        id: product
+        working-directory: native/distribution
+        run: |
+          compiler="$(rustup which --toolchain "$DALAPP_RUST_TOOLCHAIN" rustc)"
+          python3 -E -s -B build_linux.py native --native-only --vendor "$RUNNER_TEMP/dalapp-vendor" --tool-bin "$(dirname "$compiler")"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.product.outputs.arch }}
+          path: native/distribution/.candidate-native/ready/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      manifest: ${{ steps.combine.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/dalapp-native
+      - id: combine
+        name: Verify source, lock, vendor, architecture and both build receipts
+        run: python3 -E -s -B native/distribution/build_linux.py pair --assemble "$RUNNER_TEMP/dalapp-native"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-staging
+          path: native/distribution/.candidate-pair/ready/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  service:
+    needs: assemble
+    name: Exercise the shipped user service on ${{ matrix.runner }}
+    strategy: *platforms
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      DALAPP_MANIFEST: ${{ needs.assemble.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-staging
+          path: ${{ runner.temp }}/dalapp-stage
+      - name: Prepare the disposable runner's user manager
+        id: user_manager
+        run: python3 -E -s -B native/distribution/verify_live.py prepare
+      - name: Exercise the actual release ELF and verify retention across a crash and reinstall
+        run: >-
+          python3 -E -s -B native/distribution/verify_live.py accept
+          "$RUNNER_TEMP/dalapp-stage/apk" "$DALAPP_MANIFEST" "$RUNNER_TEMP/service-$RUNNER_ARCH.json"
+      - name: Restore the runner account's previous linger setting
+        if: always() && steps.user_manager.outputs.restore_linger == 'true'
+        run: sudo -n loginctl disable-linger "$(id -u)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-acceptance-${{ runner.arch }}
+          path: ${{ runner.temp }}/service-${{ runner.arch }}.json
+          if-no-files-found: error
+          retention-days: 1
+
+  deliver:
+    needs: [assemble, service]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      DALAPP_MANIFEST: ${{ needs.assemble.outputs.manifest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-staging
+          path: candidate
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-acceptance-*
+          path: candidate/evidence
+          merge-multiple: true
+      - name: Verify the exact accepted pair and report the independent manifest pin
+        run: |
+          python3 -E -s -B candidate/manager/release.py verify-assets candidate/apk "$DALAPP_MANIFEST" --evidence candidate/evidence
+          echo "Linux manifest SHA-256: $DALAPP_MANIFEST" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dalapp-host-linux-${{ github.sha }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7

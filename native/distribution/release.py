@@ -9,9 +9,25 @@ import re
 import stat
 import struct
 import sys
+from typing import NamedTuple
 
-MACHINE = {"amd64": 62, "arm64": 183}
-KERNEL_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
+class LinuxTarget(NamedTuple):
+    cpu: str
+    machine: int
+    loader: str
+
+    @property
+    def triple(self):
+        return self.cpu + "-unknown-linux-gnu"
+
+
+TARGETS = {
+    "amd64": LinuxTarget("x86_64", 62, "/lib64/ld-linux-x86-64.so.2"),
+    "arm64": LinuxTarget("aarch64", 183, "/lib/ld-linux-aarch64.so.1"),
+}
+MACHINE = {arch: target.machine for arch, target in TARGETS.items()}
+KERNEL_ARCH = {alias: arch for arch, target in TARGETS.items() for alias in (arch, target.cpu)}
 PROGRAM = "dalapp-host"
 MANIFEST = "manifest.json"
 APK_ROOT = "apk"
@@ -87,13 +103,14 @@ def read_file(path, limit, *, allow_hardlinks=False, allow_empty=False):
     return data
 
 
-def elf_arch(data):
+def elf_arch(data, *, runtime=False):
     """Inspect executable ELF64-LE bytes, not filename, uname, or section labels."""
     require(len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01" and data[7] in (0, 3), "ELF_HEADER")
     kind, machine, version, entry, phoff, _, _, ehsize, phsize, phnum, *_ = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
     require(kind in (2, 3) and version == 1 and entry > 0 and ehsize == 64 and phsize == 56
             and 0 < phnum < 65535 and 64 <= phoff <= len(data) - phsize * phnum, "ELF_PROGRAM_HEADERS")
     require(machine in MACHINE.values(), "ELF_MACHINE")
+    arch = next(arch for arch, value in MACHINE.items() if value == machine)
     has_entry = has_interpreter = False
     for i in range(phnum):
         typ, flags, offset, vaddr, _, size, memsz, align = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phsize)
@@ -107,9 +124,12 @@ def elf_arch(data):
             interpreter = data[offset:offset + size]
             require(interpreter.startswith(b"/") and interpreter.endswith(b"\0") and b"\0" not in interpreter[:-1]
                     and not interpreter.startswith((b"/system/", b"/apex/")), "ELF_INTERPRETER")
+            if runtime:
+                require(interpreter == TARGETS[arch].loader.encode("ascii") + b"\0", "ELF_GNU_LOADER")
             has_interpreter = True
     require(has_entry, "ELF_ENTRY")
-    return next(arch for arch, value in MACHINE.items() if value == machine)
+    require(not runtime or has_interpreter, "ELF_GNU_LOADER")
+    return arch
 
 
 def metadata(arch, data):
@@ -181,6 +201,24 @@ def verify_assets(apk_root, pin):
     verify(payload, read_file(payload / MANIFEST, MAX_MANIFEST), pin)
 
 
+def verify_evidence(evidence, pin):
+    checks = {"runtime", "ready_peer", "enabled_with_linger", "refused_live_replacement",
+              "graceful_exit", "restarted_after_crash", "retained_assistant_after_reinstall"}
+    seen = set()
+    for report in unsymlinked_dir(evidence).iterdir():
+        raw = read_file(report, MAX_MANIFEST)
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            raise Invalid("EVIDENCE_FORMAT") from None
+        require(isinstance(value, dict) and set(value) == {"arch", "manifest", *checks}
+                and canonical(value) == raw and value["manifest"] == pin
+                and isinstance(value["arch"], str) and value["arch"] in TARGETS
+                and value["arch"] not in seen and all(value[key] is True for key in checks), "EVIDENCE")
+        seen.add(value["arch"])
+    require(seen == set(TARGETS), "EVIDENCE_TARGETS")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -192,12 +230,15 @@ def main():
     assets = commands.add_parser("verify-assets", help="verify APK input files, not execution or a signed APK")
     assets.add_argument("apk_root", type=Path)
     assets.add_argument("pin")
+    assets.add_argument("--evidence", type=Path, help="also require native service receipts for this exact pair")
     args = parser.parse_args()
     try:
         if args.command == "generate":
             sys.stdout.buffer.write(generate(args.source))
         elif args.command == "verify-assets":
             verify_assets(args.apk_root, args.pin)
+            if args.evidence:
+                verify_evidence(args.evidence, args.pin)
             print("APK asset contents verified; binaries not executed.")
         else:
             verify(args.source, read_file(args.manifest, MAX_MANIFEST), args.pin)

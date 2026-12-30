@@ -1,4 +1,9 @@
+#[path = "linux/edit.rs"]
+mod edit;
+pub(super) use edit::{Unconfirmed, replace};
+
 use std::{
+    env,
     ffi::{CStr, CString, OsStr},
     fs::File,
     io,
@@ -7,8 +12,25 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
+
+/// Both local file selection and registered commands must stay outside
+/// host storage, installed programs, and any service credential mount.
+pub(crate) fn outside_private(directory: &Path, root: Option<&Path>) -> dalapp_kernel::Result<()> {
+    let credentials = env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    let program = env::current_exe()?;
+    for private in [root, credentials.as_deref(), program.parent()]
+        .into_iter()
+        .flatten()
+    {
+        let private = private.canonicalize()?;
+        if directory.starts_with(&private) || private.starts_with(directory) {
+            return Err(dalapp_kernel::Error::Denied);
+        }
+    }
+    Ok(())
+}
 
 #[repr(C)]
 struct OpenHow {
@@ -62,7 +84,12 @@ fn open(parent: i32, name: &CStr, directory: bool, rooted: bool) -> io::Result<F
     Ok(file)
 }
 
-fn child(parent: &File, name: &OsStr, directory: bool, rooted: bool) -> io::Result<File> {
+pub(super) fn child(
+    parent: &File,
+    name: &OsStr,
+    directory: bool,
+    rooted: bool,
+) -> io::Result<File> {
     let name = CString::new(name.as_bytes()).map_err(|_| super::changed())?;
     open(parent.as_raw_fd(), &name, directory, rooted)
 }
@@ -125,52 +152,15 @@ pub(super) fn stamp(file: &File) -> io::Result<(Stamp, u64)> {
     ))
 }
 
+fn descriptor(file: &File) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
+}
+
 pub(super) fn reader(file: &File) -> io::Result<File> {
     // /proc/self/fd opens the pinned regular inode, not the supplied project path.
-    let result = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let result = File::open(descriptor(file))?;
     if id(&result)? != id(file)? {
         return Err(super::changed());
     }
     Ok(result)
-}
-
-/// Open a direct write handle relative to the verified parent directory descriptor using
-/// `openat2(RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` and verify exact
-/// `(dev, ino)` + `Stamp` + `nlink == 1` before truncating or writing a single byte.
-pub(super) fn writer(
-    parent: &File,
-    leaf: &str,
-    expected: &File,
-    expected_stamp: &Stamp,
-) -> io::Result<File> {
-    let name = CString::new(OsStr::new(leaf).as_bytes()).map_err(|_| super::changed())?;
-    const NO_XDEV: u64 = 0x01;
-    const NO_SYMLINKS: u64 = 0x04;
-    const BENEATH: u64 = 0x08;
-    let how = OpenHow {
-        flags: (libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
-        mode: 0,
-        resolve: NO_XDEV | NO_SYMLINKS | BENEATH,
-    };
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            &how as *const OpenHow,
-            size_of::<OpenHow>(),
-        ) as i32
-    };
-    if fd == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
-    if id(&file)? != id(expected)? {
-        return Err(super::changed());
-    }
-    let (current, _) = stamp(&file)?;
-    if &current != expected_stamp {
-        return Err(super::changed());
-    }
-    Ok(file)
 }

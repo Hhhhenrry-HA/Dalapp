@@ -7,7 +7,7 @@ mod approvals;
 mod connect;
 pub use connect::{
     Auth, Connection, Dispatch, Http, HttpBody, HttpRequest, Saved, Setting, configure,
-    discover_models,
+    discover_models, public_ip,
 };
 mod forward;
 pub use forward::FORWARD_LIMIT;

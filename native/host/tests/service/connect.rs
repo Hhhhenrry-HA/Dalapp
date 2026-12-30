@@ -157,6 +157,119 @@ fn stop(root: &Path, mut server: Running) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_staging_preserves_the_registration_and_a_linked_key_only_disables_its_service()
+-> Result<()> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let root = &dir.path().join("slots");
+    let home = host::create(root)?;
+    let configure = |id, revision, key: &str| {
+        run_once(
+            "configure-service",
+            root,
+            &setting(&home, id, revision, 1, key),
+        )
+    };
+    assert_eq!(configure("first", 1, "original")["ok"]["revision"], 1);
+    let folder = root.join("connections");
+    let file = fs::read_dir(&folder)?.next().unwrap()?.path();
+    assert_eq!(fs::metadata(&file)?.mode() & 0o777, 0o600);
+    let original = fs::read(&file)?;
+    assert_eq!(
+        configure("first", 2, &"x".repeat(65_536))["error"],
+        "budget"
+    );
+    assert_eq!(fs::read(&file)?, original);
+    assert_eq!(configure("first", 1, "original")["ok"]["revision"], 1);
+    assert_eq!(configure("second", 1, "other")["ok"]["revision"], 1);
+    fs::hard_link(&file, dir.path().join("alias"))?;
+    let server = Running::launch(root, &home)?;
+    let target = exchange(root, &home, json!({"action":"create","name":"office"}))["ok"].clone();
+    let state = exchange(root, &home, json!({"action":"models","target":target}));
+    assert_eq!(state["ok"]["faults"][0]["fault"], "unreadable");
+    assert_eq!(state["ok"]["available"].as_array().unwrap().len(), 1);
+    assert_eq!(state["ok"]["available"][0]["id"], "second");
+    stop(root, server);
+    Ok(())
+}
+
+/// A one-shot job must reach the configured provider with no owner connected.
+/// Reopening the service must retain its receipt without buying a second call.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_clock_works_without_a_client_and_does_not_replay_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let root = &dir.path().join("standalone");
+    let home = host::create(root)?;
+    let provider = Provider::start("receipt-standalone");
+    let cfg = setting(&home, "clock", 1, provider.port, "sample");
+    assert_eq!(
+        run_once("configure-service", root, &cfg)["ok"]["revision"],
+        1
+    );
+    let mut server = Running::launch(root, &home)?;
+    let ready = one("wait-ready", root);
+    assert_eq!(ready["pid"], server.0.id());
+    assert_eq!(ready["home"], home);
+    let owner = |intent| {
+        let result = exchange(root, &home, intent);
+        result
+            .get("ok")
+            .unwrap_or_else(|| panic!("{result}"))
+            .clone()
+    };
+    let target = owner(json!({"action":"create","name":"值班"}));
+    owner(json!({"action":"choose","target":target,"expected":0,"service":"clock","model":"m"}));
+    let state = owner(json!({"action":"models","target":target}));
+    owner(
+        json!({"action":"set_channel_mode","target":target,"policy":state["policy"],"mode":"Automatic"}),
+    );
+    let due = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3;
+    let (y, m, d) = dalapp_kernel::channels::civil_from_days(due / 86_400);
+    let start = format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        due / 3600 % 24,
+        due / 60 % 60,
+        due % 60
+    );
+    let plan = owner(json!({"action":"schedule","target":target,
+        "spec":{"instruction":"check the report","kind":"Work","mode":"Automatic","notice":"All",
+            "timing":{"start":start,"zone":"Etc/UTC","repeat":"once"}}}));
+
+    // No identify, wake, poll, foreground service or open owner connection.
+    wait(
+        || json!(provider.count()),
+        |n| n.as_u64().is_some_and(|v| v > 0),
+    );
+    let runs = || owner(json!({"action":"plan_runs","id":plan["id"],"limit":5}));
+    let completed = wait(runs, |r| r[0]["outcome"] == "Completed");
+    assert_eq!(completed[0]["answer"], "receipt-standalone");
+    assert_eq!(completed.as_array().unwrap().len(), 1);
+    // SAFETY: the live child handle owns this test process until wait.
+    assert_eq!(
+        unsafe { libc::kill(server.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.0.try_wait()?.is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(server.0.wait()?.success());
+    let server = Running::launch(root, &home)?;
+    assert_eq!(runs(), completed);
+    assert!(owner(json!({"action":"plan","id":plan["id"]}))["due"].is_null());
+    assert_eq!(provider.count(), 1);
+    stop(root, server);
+    Ok(())
+}
+
 #[test]
 fn saved_configuration_reaches_requests_after_ordinary_reopen_and_revocation_stops_it() -> Result<()>
 {

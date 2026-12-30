@@ -16,6 +16,8 @@ use std::{
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{Root, request_with_peer, require_private_file};
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
@@ -49,16 +51,22 @@ pub fn serve(
     stop: &AtomicBool,
     handler: &(dyn Fn(&[u8]) -> Vec<u8> + Sync),
 ) -> io::Result<()> {
-    serve_owner(Listener::bind(root, Channel::Owner)?, stop, handler)
+    serve_owner(
+        Listener::bind(root, Channel::Owner)?,
+        stop,
+        REQUEST_LIMIT,
+        handler,
+    )
 }
 
 fn serve_owner(
     listener: Listener,
     stop: &AtomicBool,
+    limit: usize,
     handler: &(dyn Fn(&[u8]) -> Vec<u8> + Sync),
 ) -> io::Result<()> {
     listener.serve(stop, &|mut stream| {
-        let message = read_frame(&mut stream, REQUEST_LIMIT)?;
+        let message = read_frame(&mut stream, limit)?;
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -92,7 +100,7 @@ impl Listeners {
                     stop_on_exit(resident, || serve_forward(forward, resident))
                 })?;
             let owner = stop_on_exit(resident, || {
-                serve_owner(owner, stop, &|input| resident.exchange(input))
+                serve_owner(owner, stop, OWNER_LIMIT, &|input| resident.exchange(input))
             });
             owner.and(forward.join().map_err(|_| Error::Poisoned)?)
         })
@@ -132,6 +140,31 @@ pub fn request(root: &Path, message: &[u8]) -> io::Result<Vec<u8>> {
     let mut stream = connect_local(root, Channel::Owner, None)?;
     write_frame(&mut stream, message, REQUEST_LIMIT)?;
     receive(&mut stream)
+}
+
+/// Same-user CLI only. The resident's envelope enforces the ordinary 1 MiB
+/// budget and its narrow exception for escaped skill Markdown. After the
+/// entire frame is delivered, a lost reply must never look like a safe retry.
+#[cfg(target_os = "linux")]
+pub fn owner_request(root: &Path, message: &[u8]) -> Result<Vec<u8>> {
+    let request = match dalapp_resident::Envelope::decode(message) {
+        Ok(request) => request,
+        Err(code) => return Ok(dalapp_resident::Response::Error(code).encode()),
+    };
+    if let Some(expected) = crate::linux::expected_home()?
+        && !matches!(request.intent, dalapp_resident::Intent::Identify {})
+        && request.home.as_deref() != Some(expected.as_str())
+    {
+        return Err(Error::Denied);
+    }
+    let waiting = request.intent.admission_target().is_some();
+    let mut stream = connect_local(root, Channel::Owner, None)?;
+    write_frame(&mut stream, message, OWNER_LIMIT)?;
+    if waiting {
+        // Admission may wait for an in-flight idle summary on this assistant.
+        stream.reply_deadline(Duration::from_secs(300), false);
+    }
+    receive(&mut stream).map_err(|_| Error::Unconfirmed)
 }
 
 /// Trusted local clients supply a separate forwarding grant. The only wire
@@ -202,6 +235,10 @@ type Handler<'a> = dyn Fn(&mut dyn Session) -> io::Result<()> + Sync + 'a;
 
 const KEY: &str = "owner.key";
 const REQUEST_LIMIT: usize = 1 << 20;
+#[cfg(target_os = "linux")]
+const OWNER_LIMIT: usize = dalapp_resident::Envelope::MAX_WIRE;
+#[cfg(windows)]
+const OWNER_LIMIT: usize = REQUEST_LIMIT;
 const RESPONSE_LIMIT: usize = 16 << 20;
 const FORWARD_PREFIX: usize = 32;
 const FORWARD_FRAME_LIMIT: usize = FORWARD_PREFIX + FORWARD_LIMIT;

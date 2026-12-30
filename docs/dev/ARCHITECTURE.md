@@ -181,6 +181,12 @@ Windows 桌面工程（Tauri）→ 薄壳 + 独立宿主 → 按用户安装的 
 
 以下按专题描述开发工作区，历史实现细节不是终态约束，也不是已发布版本的功能清单。
 
+### Linux/VPS 隔离候选
+
+- [供包与账号服务](../../native/distribution/README.md)选择本机架构，由该账号的 systemd 启动 [Rust 宿主](../../native/host/src/service.rs)。管理器核对本次服务实例、[私有套接字](../../native/host/src/local/linux.rs)的对端和原家身份。本机所有者入口与受限转达分开，不开公网监听。
+- [常驻调度](../../native/resident/src/pump.rs)使用 VPS 时钟和系统时区库。[同一套意图](../../native/resident/src/api.rs)处理助手、聊天、技能、记忆、项目、审批和计划；[模型](../../native/host/src/connections.rs)与[工具](../../native/host/src/resources.rs)只装入当前版本，网络走 [Linux 传输](../../native/host/src/http/linux.rs)。
+- [命令](../../native/host/src/commands/linux.rs)将主人登记的程序和目录绑定到当前文件对象，[进程管理](../../native/host/src/process/linux.rs)监督执行与停止。内核项目文件与外部原件通过[本人预览确认](../../native/host/src/workspace/owner.rs)交换。恢复及数据归属见[决定 #306](DECISIONS.md#306-linux-用户服务独立运行2026-12-30)。
+
 ### Android 原页隔离候选：发件、工作和插话
 
 - [长聊读取](DECISIONS.md#256-历史索引分段摘要与精简依据2026-12-29)：[私聊](../../native/kernel/src/chat/history.rs)的主人和助手共用按原文复核的检索；[时间线](../../native/kernel/src/chat/timeline.rs)按原家、助手和修订定位。[工作页](../../native/kernel/src/channels/background.rs)首次读取末页，上翻再请求前页。

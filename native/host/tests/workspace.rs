@@ -5,6 +5,10 @@ use dalapp_kernel::resources::MAX_FILE_BYTES;
 use std::{fs, io, path::Path};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[path = "workspace/owner.rs"]
+mod owner;
+
 fn project() -> io::Result<TempDir> {
     // Canonicalize only the test harness parent (e.g. a redirected Windows
     // temp directory); production must reject nonliteral selected roots.

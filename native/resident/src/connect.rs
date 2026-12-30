@@ -12,6 +12,7 @@ use dalapp_kernel::{
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, Read},
+    net::IpAddr,
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -94,8 +95,47 @@ pub trait Http: Send + Sync {
     fn get(&self, _request: &HttpRequest<'_>) -> std::result::Result<(u16, HttpBody), Dispatch> {
         Err(Dispatch::NotSent)
     }
+    /// An agent-selected anonymous page, distinct from an owner's configured
+    /// service (which can be a LAN model). Platforms can enforce at dial time.
+    fn get_public(
+        &self,
+        request: &HttpRequest<'_>,
+    ) -> std::result::Result<(u16, HttpBody), Dispatch> {
+        self.get(request)
+    }
+    fn public_reader(&self) -> Option<&dyn dalapp_kernel::resources::PublicReader> {
+        None
+    }
     /// Whether this platform build can reach such an address at all.
     fn supports(&self, url: &str) -> bool;
+}
+
+/// Public destinations permitted for anonymous page and media reads.
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    ip.octets(),
+                    [0 | 224..=255, ..]
+                        | [100, 64..=127, ..]
+                        | [168, 63, 129, 16]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                        | [198, 18..=19, ..]
+                )
+        }
+        IpAddr::V6(ip) => {
+            matches!(ip.segments()[0], 0x2000..=0x3fff)
+                && !matches!(
+                    ip.segments(),
+                    [0x2002, ..] | [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x3fff, 0..=0x0fff, ..]
+                )
+        }
+    }
 }
 
 fn clean(value: &str) -> bool {
@@ -466,16 +506,15 @@ impl super::Resident {
     }
 }
 
-/// Add or change a service from the owner's settings, home stopped. `load`
-/// reads what the platform currently stores. Returns the connection the
-/// platform must save (registration already succeeded), or None for an exact
-/// replay of the edit already in place.
+/// Stopped owner edit. Stage only an inactive slot under the registration
+/// transaction. Replaying an identical committed edit does not rewrite it.
 pub fn configure(
     home: &Home,
     owner: &Credential,
     setting: Setting,
-    load: impl FnOnce(&str) -> Result<Saved>,
-) -> Result<Option<Connection>> {
+    load: impl FnOnce(&str, i64) -> Result<Saved>,
+    stage: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
     if home.identity(owner)? != setting.home {
         return Err(Error::Denied);
     }
@@ -483,13 +522,12 @@ pub fn configure(
     if let Some(current) = home.services(owner)?.iter().find(|s| s.id == service.id)
         && current.revision == service.revision
     {
-        return match load(&service.id)? {
-            Saved::Found(s) if *current == service && s == connection => Ok(None),
+        return match load(&service.id, service.revision)? {
+            Saved::Found(s) if *current == service && s == connection => Ok(()),
             _ => Err(Error::Stale),
         };
     }
-    home.register_service(owner, &service)?;
-    Ok(Some(connection))
+    home.register_service_with(owner, &service, || stage(&connection))
 }
 
 impl Ports {

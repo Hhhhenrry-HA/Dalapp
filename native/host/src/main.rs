@@ -6,7 +6,7 @@ use dalapp_host::{
     remove_resource, serve, shutdown,
 };
 use dalapp_kernel::{Error, Result};
-use dalapp_resident::{Code, PROTOCOL, Response};
+use dalapp_resident::{PROTOCOL, Response};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -41,12 +41,16 @@ struct ResourceRemoval {
 }
 
 fn input() -> Result<Vec<u8>> {
+    bounded_input(1 << 20)
+}
+
+fn bounded_input(limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
-        .take((1 << 20) + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > 1 << 20 {
+    if bytes.len() > limit {
         return Err(Error::Budget);
     }
     Ok(bytes)
@@ -71,7 +75,21 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
     if !root.is_absolute() || root.file_name().is_none() {
         return Err(Error::Invalid);
     }
+    #[cfg(target_os = "linux")]
+    dalapp_host::linux::prepare(matches!(action, "serve" | "serve-local-model"))?;
     let result = match action {
+        #[cfg(target_os = "linux")]
+        "check-runtime" => {
+            dalapp_host::linux::check_runtime()?;
+            Value::Null
+        }
+        #[cfg(target_os = "linux")]
+        "import-copy" | "write-original" => dalapp_host::workspace::owner_file(action, root)?,
+        #[cfg(target_os = "linux")]
+        "wait-ready" => {
+            let (id, pid) = dalapp_host::linux::wait_ready(root)?;
+            json!({"home":id,"protocol":PROTOCOL,"pid":pid})
+        }
         "init" => json!({"home": create(root)?, "protocol":PROTOCOL}),
         "serve" => {
             serve(root)?;
@@ -94,7 +112,7 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
                 revision: installed.revision,
                 models: installed.models,
             };
-            home.register_service(&key, &service)?;
+            dalapp_host::connections::register(root, &home, &key, &service)?;
             json!({"home":installed.home,"service":service.id,"revision":service.revision})
         }
         // Owner's settings: models plus the connection (address, protocol,
@@ -114,7 +132,8 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
         }
         "configure-resource" => {
             let setting: dalapp_host::resources::ResourceSetting =
-                serde_json::from_slice(&input()?).map_err(|_| Error::Invalid)?;
+                serde_json::from_slice(&bounded_input(dalapp_host::resources::SETTING_LIMIT)?)
+                    .map_err(|_| Error::Invalid)?;
             let item = configure_resource(root, setting)?;
             serde_json::to_value(item).map_err(|_| Error::Invalid)?
         }
@@ -135,6 +154,14 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
             dalapp_host::serve_local_model(root, binding)?;
             Value::Null
         }
+        #[cfg(target_os = "linux")]
+        "request" => {
+            return local::owner_request(
+                root,
+                &bounded_input(dalapp_resident::Envelope::MAX_WIRE)?,
+            );
+        }
+        #[cfg(windows)]
         "request" => return Ok(local::request(root, &input()?)?),
         "forward-stdio" => return local::forward_stdio(root, forward_input()?),
         // No user-supplied destination or server-side arbitrary path. Snapshot
@@ -174,7 +201,7 @@ fn main() -> ExitCode {
     let (mut bytes, status) = match response {
         Ok(reply) => (reply, ExitCode::SUCCESS),
         Err(error) => (
-            Response::Error(Code::from(error)).encode(),
+            Response::Error(dalapp_host::error_code(error)).encode(),
             ExitCode::FAILURE,
         ),
     };

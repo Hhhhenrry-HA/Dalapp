@@ -1,4 +1,4 @@
-"""Build both isolated Linux host candidates offline. Run under Linux/WSL, not Windows Python."""
+"""Build the Linux host offline or combine two independently rebuilt native products."""
 
 import argparse
 from pathlib import Path
@@ -12,13 +12,15 @@ import sys
 import tempfile
 
 import release as r
-from rehearsal import exclusive
+from layout import exclusive
 
 BASE = Path(__file__).absolute().parent
 NATIVE = BASE.parent
-TARGETS = {"amd64": "x86_64-unknown-linux-gnu", "arm64": "aarch64-unknown-linux-gnu"}
+TARGETS = {arch: target.triple for arch, target in r.TARGETS.items()}
 MAX_INPUT = 64 * 1024 * 1024
 READY = "ready"
+INSTALLER = ("hostctl.py", "layout.py", "release.py", "linux_runtime.py", "user_service.py",
+             "dalapp-host.service.in", "README.md")
 RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
@@ -101,9 +103,9 @@ def capture(command, env, cwd):
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.strip()
 
 
-def compiler_tools(path, native):
+def compiler_tools(path, native, targets):
     names = {"cargo": ("cargo",), "rustc": ("rustc",)}
-    for arch, triple in TARGETS.items():
+    for arch, triple in targets.items():
         prefix = triple.replace("-unknown", "")
         names[f"{arch}-cc"] = (f"{prefix}-gcc",) + (("cc", "gcc") if arch == native else ())
         names[f"{arch}-ar"] = (f"{prefix}-ar",) + (("ar",) if arch == native else ())
@@ -114,11 +116,11 @@ def compiler_tools(path, native):
     return tools
 
 
-def preflight(env, work):
+def preflight(env, work, targets):
     native = r.kernel_arch(platform.system(), platform.machine())
-    tools = compiler_tools(env["PATH"], native)
+    tools = compiler_tools(env["PATH"], native, targets)
     probes = {"cargo": ["-Vv"], "rustc": ["-Vv"]}
-    for arch in TARGETS:
+    for arch in targets:
         probes[f"{arch}-cc"] = ["--version"]
         probes[f"{arch}-ar"] = ["--version"]
     for key in ("cargo", "rustc"):
@@ -126,7 +128,7 @@ def preflight(env, work):
     versions = {}
     for key, args in probes.items():
         versions[key] = {"path": tools[key], "version": capture([tools[key], *args], env, work)}
-    for arch, target in TARGETS.items():
+    for arch, target in targets.items():
         std = Path(capture([tools["rustc"], "--print", "target-libdir", "--target", target], env, work))
         r.require(std.is_absolute() and any(std.glob("libstd-*.rlib")), f"MISSING_RUST_TARGET: {target}")
         cc_target = capture([tools[f"{arch}-cc"], "-dumpmachine"], env, work)
@@ -135,7 +137,7 @@ def preflight(env, work):
     return tools, versions
 
 
-def compile_both(work, run, vendor, tool_bin):
+def compile_targets(work, run, vendor, tool_bin, targets):
     # Cargo searches parent .cargo directories before CARGO_HOME; refuse external
     # configuration instead of inheriting wrappers, registries, or compiler flags.
     for ancestor in work.parents:
@@ -150,7 +152,7 @@ def compile_both(work, run, vendor, tool_bin):
         directory = work / key.lower()
         directory.mkdir(mode=0o700)
         env[key] = str(directory)
-    tools, versions = preflight(env, work)
+    tools, versions = preflight(env, work, targets)
     exclusive(run / "toolchain.json", r.canonical(versions))
     source = work / "source"
     vendored = work / "vendor"
@@ -161,13 +163,14 @@ def compile_both(work, run, vendor, tool_bin):
               '[source.dalapp-vendored]\ndirectory = ' + json.dumps(str(vendored), ensure_ascii=False) + '\n')
     (Path(env["CARGO_HOME"]) / "config.toml").write_text(config, encoding="utf-8")
     products, commands = {}, {}
-    for arch, target in TARGETS.items():
+    for arch, target in targets.items():
         target_dir = work / ("target-" + arch)
         target_dir.mkdir(mode=0o700)
         cc, ar = tools[f"{arch}-cc"], tools[f"{arch}-ar"]
         key = target.replace("-", "_")
         target_env = dict(env, RUSTC=tools["rustc"], CARGO_TARGET_DIR=str(target_dir),
-                          **{f"CARGO_TARGET_{key.upper()}_LINKER": cc, f"CC_{key}": cc, f"AR_{key}": ar})
+                          **{f"CARGO_TARGET_{key.upper()}_LINKER": cc, f"CC_{key}": cc, f"AR_{key}": ar,
+                             f"CFLAGS_{key}": f"-ffile-prefix-map={work}=/dalapp-candidate"})
         args = [tools["cargo"], "build", "--release", "--offline", "--locked", "--manifest-path", "Cargo.toml",
                 "--package", r.PROGRAM, "--bin", r.PROGRAM, "--target", target]
         commands[arch] = {"argv": args, "target": target, "cc": cc, "ar": ar, "log": f"{arch}.log"}
@@ -178,12 +181,65 @@ def compile_both(work, run, vendor, tool_bin):
         # Cargo can hardlink this binary to deps/. Read it from the *fresh private* target dir;
         # delivered files are new writes, and the release verifier rejects external hardlinks.
         data = r.read_file(target_dir / target / "release" / r.PROGRAM, r.MAX_BINARY, allow_hardlinks=True)
-        r.metadata(arch, data)
+        r.require(r.elf_arch(data, runtime=True) == arch, "BUILD_TARGET")
         products[arch] = data
-    return products, {"schema": 1, "inputs": inputs, "commands": commands, "toolchain": versions}
+    return products, {"inputs": inputs, "commands": commands, "toolchain": versions}
 
 
-def build(name, vendor, tool_bin):
+def rebuild(run, vendor, tool_bin, native_only):
+    arch = r.kernel_arch(platform.system(), platform.machine())
+    targets = {arch: TARGETS[arch]} if native_only else TARGETS
+
+    # Do not share Cargo output, a mutable vendor snapshot or a build cache.
+    def once(logs):
+        logs.mkdir(mode=0o700)
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="dalapp-linux-build-") as folder:
+            return compile_targets(Path(folder), logs, vendor, tool_bin, targets)
+
+    products, audit = once(run / "first")
+    repeated, second = once(run / "second")
+    r.require(audit == second, "BUILD_INPUT_CHANGED")
+    r.require(products == repeated, "NON_REPRODUCIBLE")
+
+    def outputs(files):
+        return {name: r.metadata(name, data) for name, data in files.items()}
+
+    return products, {"schema": 1, "native": arch, "first": outputs(products), "second": outputs(repeated), **audit}
+
+
+def combine(source):
+    """Join only this checkout's byte-identical, native GNU builds."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="dalapp-linux-inputs-") as folder:
+        expected = snapshot_source(Path(folder))
+    return verified_pair(source, expected)
+
+
+def verified_pair(source, expected):
+    source = r.unsymlinked_dir(source)
+    products, reports = {}, {}
+    vendor = None
+    for arch, triple in TARGETS.items():
+        folder = source / arch
+        raw = r.read_file(folder / "build.json", 64 * 1024)
+        report = json.loads(raw)
+        data = r.read_file(folder / r.filename(arch), r.MAX_BINARY)
+        r.require(r.elf_arch(data, runtime=True) == arch, "BUILD_TARGET")
+        product = {arch: r.metadata(arch, data)}
+        r.require(r.canonical(report) == raw and type(report["schema"]) is int
+                  and report["schema"] == 1 and report["native"] == arch
+                  and report["commands"][arch]["target"] == triple
+                  and report["first"] == report["second"] == product, "BUILD_MISMATCH")
+        inputs = report["inputs"]
+        if vendor is None:
+            vendor = inputs["vendor_tree_sha256"]
+        r.require(isinstance(vendor, str) and r.SHA256.fullmatch(vendor)
+                  and inputs == dict(expected, vendor_tree_sha256=vendor), "BUILD_INPUT_CHANGED")
+        products[arch] = data
+        reports[arch] = report
+    return products, {"schema": 1, "builds": reports}
+
+
+def build(name, vendor, tool_bin, *, native_only=False, assemble=None):
     r.require(sys.platform == "linux" and os.geteuid() != 0, "USE_ORDINARY_LINUX_USER")
     r.require(set(TARGETS) == set(r.MACHINE), "TARGET_SET")
     run = planned_run(name)
@@ -192,16 +248,26 @@ def build(name, vendor, tool_bin):
     print(f"run: {run}", file=sys.stderr, flush=True)
     pending = run / ".staging"
     try:
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="dalapp-linux-build-") as folder:
-            products, audit = compile_both(Path(folder), run, vendor, tool_bin)
+        products, audit = (combine(assemble) if assemble is not None else
+                           rebuild(run, vendor, tool_bin, native_only))
         pending.mkdir(mode=0o700)
-        pin = staged_apk(pending, products)
-        exclusive(pending / "build.json", r.canonical(dict(audit, manifest_sha256=pin)))
+        if native_only:
+            arch = audit["native"]
+            exclusive(pending / r.filename(arch), products[arch])
+            pin = None
+        else:
+            pin = staged_apk(pending, products)
+            audit["manifest_sha256"] = pin
+            manager = pending / "manager"
+            manager.mkdir(mode=0o700)
+            for entry in INSTALLER:
+                exclusive(manager / entry, r.read_file(BASE / entry, MAX_INPUT))
+        exclusive(pending / "build.json", r.canonical(audit))
         # The run was exclusively reserved above. No consumer path exists before this
         # same-filesystem rename, and no cleanup runs after this publication point.
         r.require(not os.path.lexists(run / READY), "OUTPUT_EXISTS")
         pending.rename(run / READY)
-    except (r.Invalid, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
         detail = exc.stdout if isinstance(exc, subprocess.CalledProcessError) and exc.stdout else str(exc)
         if pending.is_dir():
             try:
@@ -216,16 +282,31 @@ def build(name, vendor, tool_bin):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name", help="fresh run name (lowercase letters, digits and hyphens)")
-    parser.add_argument("--vendor", type=Path, required=True, help="existing offline Cargo vendor directory; never fetched")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--vendor", type=Path, help="existing offline Cargo vendor directory; never fetched")
+    mode.add_argument("--assemble", type=Path, help="directory containing one native-only ready directory per architecture")
+    parser.add_argument("--native-only", action="store_true", help="build only the current native architecture for assembly")
     parser.add_argument("--tool-bin", type=Path, default=Path("/usr/bin"),
                         help="installed Linux toolchain bin directory; /usr/bin also searched (no rustup shims)")
     args = parser.parse_args()
+    if args.native_only and args.assemble is not None:
+        parser.error("--native-only requires --vendor")
     try:
-        ready, pin = build(args.name, args.vendor, args.tool_bin)
+        ready, pin = build(args.name, args.vendor, args.tool_bin,
+                           native_only=args.native_only, assemble=args.assemble)
     except (r.Invalid, OSError) as exc:
         parser.exit(1, f"{exc}\n")
-    print(f"APK input (contents verified; binaries not executed): {ready / r.APK_ROOT}")
-    print(f"manifest SHA-256: {pin}")
+    if pin is None:
+        print(f"Native build for assembly: {ready}")
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write(f"arch={r.kernel_arch(platform.system(), platform.machine())}\n")
+    else:
+        print(f"APK input (contents verified; binaries not executed): {ready / r.APK_ROOT}")
+        print(f"manifest SHA-256: {pin}")
+        if args.assemble is not None and os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write(f"manifest={pin}\n")
 
 
 if __name__ == "__main__":

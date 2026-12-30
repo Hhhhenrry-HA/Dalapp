@@ -4,11 +4,16 @@
 
 ## 当前交接
 
+- **第二批：Linux/VPS 内核接管，候选云端构建。** 从第一批 `23ddd07` 单独切出 `verify/linux-host-20261230`，接入[双架构供包与本机管理](../../native/distribution/README.md)、[常驻执行和恢复](ARCHITECTURE.md#linuxvps-隔离候选)、[账号与凭据边界](DECISIONS.md#306-linux-用户服务独立运行2026-12-30)。未改 Kotlin、正式版本或接管现有 VPS。
+- **本批验证边界**：本机只做静态核对。主人授权通过 [Verify Dalapp 的 linux-host 目标](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)单独运行 AMD64、ARM64 构建和[离线验收](../../native/distribution/README.md#供包与验收契约)，结果以该提交的云端记录为准。真实 VPS 开机、退出登录、手机关机和跨账号隔离另验。手机管理 VPS 留在第三批。
+
+### 第一批云端交接
+
 - **第一批：安卓本机收尾，候选分支交付。** 在 `verify/android-candidate-20261230` 继续 [双 64 位目标](DECISIONS.md#303-安卓仅支持-64-位2026-12-30)、[手动 SSH 终端](DECISIONS.md#304-手动终端按本次打开的账号连接2026-12-30)、[本机中断恢复](DECISIONS.md#305-安卓本机中断后只继续原操作2026-12-30)及[写代码长聊](../../native/mobile/EVIDENCE.md#写代码长聊待验)。移除重复的打包架构表、32 位内核和代理路径、SSH 只开固定命令通道的限制、通知失效仍发送及预览等待重绘才禁用的分支。正式包只改架构，未切换执行器。Windows、DSH 和托管后端搁置。
 
 - **证据边界**：`main` 的 `9d44bef` 已发布 [v0.0.37](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.37)。隔离候选 [`7d5a881` 云端通过](../../native/mobile/EVIDENCE.md#云端合批离线验证)，含超限读件、群摘要和连续开新话题。以下历史记录以对应提交证据为准。本次只做静态检查，未产生新包，不增加原入口落盘重开通过项。
 
-- **本次交接**：主人要求提交候选分支，触发 [Verify Dalapp](../../.github/workflows/verify.yml) 的 `android-candidate` 和 `app` 后由主人查看[云端结果](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Fandroid-candidate-20261230)。以同一提交核对[本轮契约](../../native/mobile/EVIDENCE.md#安卓本机收尾待验)，模拟器和真机另计。旧版手机好友本地终端以实体目录启动，候选[好友文件](DECISIONS.md#267-好友工作区和工具使用同一份文件2026-12-29)由内核管理；本次接入的是已核验的 SSH 账号，手机本地终端与工作文件共用原件的方案待定。
+- **云端已接单**：候选提交 `23ddd07` 的[安卓候选与离线验证](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52723266734)及[原应用未签名验证](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52723265886)由主人查看结果，按要求接单即停。以同一提交核对[本轮契约](../../native/mobile/EVIDENCE.md#安卓本机收尾待验)，模拟器和真机另计。旧版手机好友本地终端以实体目录启动，候选[好友文件](DECISIONS.md#267-好友工作区和工具使用同一份文件2026-12-29)由内核管理；本次接入的是已核验的 SSH 账号，手机本地终端与工作文件共用原件的方案待定。
 
 ### 此前各批交接（保留施工时状态）
 

@@ -137,12 +137,12 @@ fn ordinary_startup_assembles_persisted_resources_and_prunes_removed_bindings() 
             name: "Handbook".into(),
             owner: Some(target.clone()),
             grant: vec![target.clone()],
-            spec: host::resources::ResourceSpec::Retrieval {
+            spec: host::resources::ResourceSpec::Tool(dalapp_resident::ToolConfig::Retrieval {
                 documents: vec![dalapp_resident::RetrievalDoc {
                     source: "ops.md".into(),
                     text: "Restart cleanly after backup.".into(),
                 }],
-            },
+            }),
         },
     )?;
     assert_eq!(item.revision, 1);
@@ -150,7 +150,7 @@ fn ordinary_startup_assembles_persisted_resources_and_prunes_removed_bindings() 
 
     // Ordinary reopen loads the persisted retrieval corpus and makes it available.
     let (home, key) = host::open(&root)?;
-    let saved = host::resources::load_saved_tool(&root, &item.id)?;
+    let saved = host::resources::load_saved_tool(&root, &item)?;
     assert!(matches!(saved, dalapp_resident::SavedTool::Found(_)));
     let _ports = host::resources::assemble(
         &root,
@@ -182,7 +182,7 @@ fn ordinary_startup_assembles_persisted_resources_and_prunes_removed_bindings() 
     // Removing the resource removes both the home item and its encrypted host binding file.
     host::remove_resource(&root, &id, &item.id, item.revision)?;
     assert!(matches!(
-        host::resources::load_saved_tool(&root, &item.id)?,
+        host::resources::load_saved_tool(&root, &item)?,
         dalapp_resident::SavedTool::Absent
     ));
     assert!(one("rebuild-indexes", &root).is_null());

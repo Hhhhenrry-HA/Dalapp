@@ -94,13 +94,13 @@
 
 ## 可选 Linux 供包
 
-默认候选 APK 不带 Linux 包；[AndroidLinuxPackages](android/src/com/henry/dalapp/mobile/AndroidLinuxPackages.java) 返回 `UNAVAILABLE`，不从其他位置查找。已有真正候选时，把 [发行工具](../distribution/release.py) 生成的精确 `apk/assets/dalapp-host-linux` 输入树与**独立可信**的清单 SHA-256 一起交给打包脚本；不能用从待核对 APK 自己算出的摘要当信任依据：
+默认候选 APK 不带 Linux 包；[AndroidLinuxPackages](android/src/com/henry/dalapp/mobile/AndroidLinuxPackages.java) 返回 `UNAVAILABLE`，不从其他位置查找。原页候选的联合供包目标见[手机管理 VPS](../distribution/README.md#手机管理-vps)。已有真正候选时，把 [发行工具](../distribution/release.py) 生成的精确 `apk/assets/dalapp-host-linux` 输入树与**独立可信**的清单 SHA-256 一起交给打包脚本；不能用从待核对 APK 自己算出的摘要当信任依据：
 
 ```powershell
 .\native\mobile\android.ps1 -LinuxApkRoot $verifiedApkInput -LinuxManifestSha256 $independentManifestSha256
 ```
 
-脚本用共享 `verify-assets` 验证精确树、固定格式清单和两个 Linux ELF，核验并暂存将入包的字节，从同一份固定清单生成 Java 索引。对齐后重新打开 APK，流式核对实际三个 ZIP 条目（路径、未压缩长度、SHA-256）；无供包时只允许 AndroidX 基线配置文件，不允许 Linux 资源或其他资产。Java 不重复实现 ELF 或清单解析：索引记录经过验证的两份摘要和长度，运行时仍须对照调用方独立的清单摘要，流式复核包内清单以及目标架构的固定资源。目标按可信调用方给出的 Linux `uname` 语义选择（`x86_64` / `amd64` 或 `aarch64` / `arm64`），不是手机自己的 ABI。只返回通过核对的架构、长度与摘要；不提取、执行、联网、读设备或作 SSH 部署。
+脚本用共享 `verify-assets` 验证精确树、固定格式清单和两个 Linux ELF，核验并暂存将入包的字节，从同一份固定清单生成 Java 索引。对齐后重新打开 APK，流式核对实际三个 ZIP 条目（路径、未压缩长度、SHA-256）；无供包时 Linux 资源不得入包。Java 不重复实现 ELF 或清单解析：按服务器报告的 Linux 架构流式复核清单及目标程序，校验通过后才把对应的只读流交给[手机管理入口](src/devices/vps.rs)。手机不提取或运行 Linux 程序。
 
 供包探针不需要 Cargo 或 Android 设备。JVM 样本不是 ELF、不进 APK；负向脚本验证独立 pin 即便与非 ELF 文件的清单相符也拒绝入包：
 

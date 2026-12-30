@@ -1,6 +1,7 @@
 package com.henry.dalapp.mobile
 
 import android.app.Application
+import android.content.res.AssetManager
 import com.henry.dalapp.storage.CompressionPreference
 import com.henry.dalapp.storage.PrivateChat
 import com.henry.dalapp.storage.ResidentJson
@@ -49,6 +50,10 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
 
     internal suspend fun dsh(op: String, fields: JsonObjectBuilder.() -> Unit = {}) = withContext(Dispatchers.IO) {
         home.tools("dsh") { put("op", op); fields() }.jsonObject
+    }
+
+    internal suspend fun vps(assets: AssetManager, request: JsonObject) = withContext(Dispatchers.IO) {
+        runInterruptible { home.vps(assets, request) }
     }
 
     // SSH waits outside the phone UI mutex. Rust reacquires the owner gate for each commit.
@@ -187,6 +192,14 @@ internal fun Exception.bindingCode() = when (this) {
     else -> null
 }
 
+// JNI only borrows the current call's APK reader; credentials stay in the normal vault.
+private class VpsVault(
+    vault: ServiceConnections.Editable, private val assets: AssetManager,
+) : ServiceConnections.Editable by vault {
+    fun open(arch: String): java.io.InputStream = AndroidLinuxPackages.upload(assets, arch)
+    fun cancelled(): Boolean = Thread.currentThread().isInterrupted
+}
+
 internal class PhoneHome(
     private val directory: File,
     owner: ByteArray,
@@ -269,6 +282,18 @@ internal class PhoneHome(
         // The sealed owner travels with this copy only, outside portable contents.
         val vault = if (copy == null) resources else ConnectionVault(directory, "restored-$copy", "dalapp.mobile.restore.v1")
         return try { session.toolSettings(request, vault) } finally { request.fill(0) }
+    }
+
+    fun vps(assets: AssetManager, input: JsonObject): JsonObject {
+        val bytes = buildJsonObject {
+            input.forEach { (key, value) -> put(key, value) }
+            put("home", id)
+            put("action", "device_mcp")
+            put("op", "vps")
+            put("manifest", AndroidLinuxPackages.manifestPin())
+        }.toString().encodeToByteArray()
+        return try { session.toolSettings(bytes, VpsVault(resources, assets)).json().jsonObject }
+        finally { bytes.fill(0) }
     }
 
     fun tools(action: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonElement {

@@ -1,0 +1,286 @@
+package com.henry.dalapp.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import com.henry.dalapp.R
+import com.henry.dalapp.mobile.*
+import com.henry.dalapp.ui.components.*
+import kotlinx.serialization.json.*
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Refresh
+import kotlinx.coroutines.*
+
+internal fun JsonObject.on(key: String) = get(key) == JsonPrimitive(true)
+internal fun JsonObject.obj(key: String) = getValue(key).jsonObject
+internal fun JsonObject.rows(key: String) = getValue(key).jsonArray.map { it.jsonObject }
+internal fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+internal class VpsPage(
+    val title: Int,
+    val load: suspend Vps.() -> JsonElement,
+    val content: @Composable Vps.(JsonElement) -> Unit,
+)
+internal class VpsConfirmation(val label: Int, val reason: Int, val subject: String, val action: () -> Unit)
+
+internal class Vps(
+    private val devices: DeviceList,
+    private val account: JsonObject,
+    private val scope: CoroutineScope,
+) {
+    val id = account.string("id")
+    private val pages = mutableStateListOf(
+        VpsPage(R.string.vps_manage, { call("inspect").also { seen = it.jsonObject } }) { Overview(it.jsonObject) }
+    )
+    private var seen: JsonObject? = null
+    val page get() = pages.last()
+    val root get() = pages.size == 1
+    var result by mutableStateOf<JsonElement?>(null)
+        private set
+    var prompt by mutableStateOf<VpsConfirmation?>(null)
+    var issue by mutableIntStateOf(0)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    private var uncertain by mutableStateOf(false)
+    val ready get() = !busy && !uncertain
+    private var job: Job? = null
+
+    suspend fun call(method: String, data: JsonObject = buildJsonObject {}): JsonElement {
+        val reply = devices.connect("vps", buildJsonObject {
+            put("account", id)
+            put("pin", account.string("pin"))
+            put("method", method)
+            seen?.let { put("seen", it) }
+            put("data", data)
+        }) ?: throw HomeFailure("permission")
+        when (val status = reply.string("status")) {
+            "ok" -> return reply.getValue("value")
+            "error" -> throw HomeFailure(reply.string("code"))
+            else -> throw HomeFailure(status)
+        }
+    }
+
+    suspend fun intent(action: String, fields: JsonObjectBuilder.() -> Unit = {}) =
+        call("request", buildJsonObject { put("action", action); fields() })
+
+    private fun launch(action: suspend Vps.() -> Unit) {
+        if (busy) return
+        busy = true
+        issue = 0
+        job = scope.launch {
+            try {
+                action()
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                val code = failure.bindingCode()
+                issue = vpsIssue(code)
+                if (issue == R.string.vps_unknown || issue == R.string.vps_changed ||
+                    issue == R.string.vps_check_edit || issue == R.string.vps_auth) uncertain = true
+            } finally { if (isActive) busy = false }
+        }
+    }
+
+    private suspend fun read() {
+        result = page.load(this)
+        uncertain = false
+    }
+
+    fun refresh() = launch {
+        if (uncertain && !root) {
+            // Redisplaying a draft cannot confirm a lost write.
+            while (!root) pages.removeAt(pages.lastIndex)
+            result = null
+        }
+        read()
+    }
+
+    fun open(title: Int, load: suspend Vps.() -> JsonElement, render: @Composable Vps.(JsonElement) -> Unit) {
+        if (!ready) return
+        pages.add(VpsPage(title, load, render))
+        result = null
+        refresh()
+    }
+
+    fun back(exit: () -> Unit) {
+        job?.cancel()
+        busy = false
+        if (root) return exit()
+        pages.removeAt(pages.lastIndex)
+        result = null
+        refresh()
+    }
+
+    fun confirm(label: Int, why: Int, subject: String = id, action: () -> Unit) {
+        if (ready) prompt = VpsConfirmation(label, why, subject, action)
+    }
+
+    fun change(up: Boolean = false, action: suspend Vps.() -> Unit) {
+        if (!ready) return
+        launch {
+            action()
+            if (up && !root) pages.removeAt(pages.lastIndex)
+            result = null
+            read()
+        }
+    }
+}
+
+private fun vpsIssue(code: String?) = when (code) {
+    "CHANGED", "stale", "missing", "PENDING_SWITCH" -> R.string.vps_changed
+    "AUTH", "denied" -> R.string.vps_auth
+    "INACTIVE", "UNCLEAN_EXIT", "ACTIVE", "BOOT" -> R.string.vps_inactive
+    "IDENTITY", "OLD_WRITER", "FOREIGN_UNIT", "EXISTING_HOME" -> R.string.vps_identity
+    "PACKAGE", "ARTIFACT_MISMATCH", "MANIFEST_PIN" -> R.string.vps_package
+    "USER", "ACCOUNT_PATH", "PRIVATE_DIR", "PLATFORM" -> R.string.vps_platform
+    "LINGER", "LINGER_UNKNOWN" -> R.string.vps_linger
+    "BUSY", "busy" -> R.string.vps_busy
+    "UPLOAD" -> R.string.vps_upload
+    "CHECK_EDIT" -> R.string.vps_check_edit
+    "permission" -> R.string.vps_permission
+    "content" -> R.string.remote_files_text
+    "conflict" -> R.string.vps_conflict
+    "budget" -> R.string.vps_large
+    "invalid", "format" -> R.string.ext_invalid
+    "unsupported", "unavailable", "EXEC", "MANAGER_REPLY" -> R.string.vps_runtime
+    "connection", "login", "changed", "key" -> deviceMessage(code)
+    else -> R.string.vps_unknown
+}
+
+@Composable
+internal fun VpsScreen(devices: DeviceList, account: JsonObject, exit: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val ui = remember(account) { Vps(devices, account, scope) }
+    val back = { ui.back(exit) }
+    BackHandler(onBack = back)
+    LaunchedEffect(ui) { ui.refresh() }
+    SubPageScaffold(stringResource(ui.page.title), back, actions = {
+        IconButton(enabled = !ui.busy, onClick = ui::refresh) {
+            Icon(Icons.Rounded.Refresh, stringResource(R.string.remote_files_refresh))
+        }
+    }) { padding ->
+        Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding()) {
+            Text(ui.id, Modifier.padding(horizontal = DalappSpacing.Page),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            if (ui.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+            if (ui.issue != 0) {
+                Column(Modifier.padding(horizontal = DalappSpacing.Page)) {
+                    Text(stringResource(ui.issue), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = ui::refresh) {
+                        Text(stringResource(if (!ui.ready && !ui.root) R.string.vps_recheck_home else R.string.vps_recheck))
+                    }
+                }
+            }
+            key(ui.page) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(DalappSpacing.Page),
+                    verticalArrangement = Arrangement.spacedBy(DalappSpacing.Page)) {
+                    ui.result?.let { ui.page.content(ui, it) }
+                }
+            }
+        }
+    }
+    ui.prompt?.let { ask ->
+        AlertDialog(onDismissRequest = { ui.prompt = null },
+            title = { Text(stringResource(ask.label)) },
+            text = { DalappDialogBody { Text(ask.subject); Text(stringResource(ask.reason)) } },
+            confirmButton = { TextButton(onClick = { ui.prompt = null; ask.action() }) {
+                Text(stringResource(ask.label))
+            } },
+            dismissButton = { TextButton(onClick = { ui.prompt = null }) { Text(stringResource(android.R.string.cancel)) } })
+    }
+}
+
+@Composable
+internal fun Vps.Action(label: Int, enabled: Boolean = true, click: () -> Unit) {
+    FilledTonalButton(onClick = click, enabled = ready && enabled) { Text(stringResource(label)) }
+}
+
+@Composable
+internal fun Vps.Menu(label: Int, click: () -> Unit) {
+    OutlinedButton(onClick = click, enabled = ready, modifier = Modifier.fillMaxWidth()) {
+        Text(stringResource(label))
+    }
+}
+
+@Composable
+private fun Vps.Control(label: Int, method: String, reason: Int = 0) {
+    Action(label) {
+        val apply = { change { call(method) } }
+        if (reason == 0) apply() else confirm(label, reason, action = apply)
+    }
+}
+
+@Composable
+private fun Vps.Overview(state: JsonObject) {
+    val installed = state.text("slot").isNotEmpty()
+    val known = state.text("home").isNotEmpty()
+    val allowed = state.on("authorized")
+    val pending = state.on("pending")
+    val active = state.on("active")
+    val status = when {
+        known && !allowed -> R.string.vps_locked
+        pending -> R.string.vps_pending
+        !installed -> if (known) R.string.vps_retained else R.string.vps_new
+        state.on("failed") -> R.string.vps_failed
+        active -> R.string.vps_running
+        else -> R.string.vps_stopped
+    }
+    SectionCard(stringResource(status), state.string("arch").uppercase()) {
+        when {
+            known && !allowed -> {
+                val replace = state.on("linked")
+                Text(stringResource(if (replace) R.string.vps_transfer_info else R.string.vps_authorize_info))
+                Control(if (replace) R.string.vps_transfer else R.string.vps_authorize, "authorize",
+                    if (replace) R.string.vps_transfer_info else R.string.vps_authorize_info)
+            }
+            pending -> {
+                Text(stringResource(R.string.vps_pending_info))
+                Control(R.string.vps_continue, "resume", R.string.vps_switch_info)
+                if (state.on("rollback")) Control(R.string.vps_rollback, "rollback", R.string.vps_rollback_info)
+            }
+            !installed -> {
+                Text(stringResource(R.string.vps_install_info))
+                if (state.on("bundled")) Control(R.string.vps_install, "install", R.string.vps_install_info)
+                else Text(stringResource(R.string.vps_package))
+            }
+            else -> {
+                Text(stringResource(if (state.on("enabled")) R.string.vps_auto_on else R.string.vps_auto_off))
+                if (!state.on("linger")) Text(stringResource(R.string.vps_linger))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (active) Control(R.string.vps_stop, "stop", R.string.vps_stop_info)
+                    else if (!state.on("failed")) Control(R.string.vps_start, "start")
+                    Control(R.string.vps_restart, "restart", R.string.vps_restart_info)
+                    if (state.on("enabled")) Control(R.string.vps_disable, "disable")
+                    else if (active && state.on("linger")) Control(R.string.vps_enable, "enable")
+                }
+            }
+        }
+    }
+    if (!allowed) return
+    if (active) {
+        PreferenceBlock {
+            Menu(R.string.vps_assistants) { assistants() }
+            Menu(R.string.vps_providers) { providers() }
+            Menu(R.string.vps_skills) { skills() }
+            Menu(R.string.vps_tasks) { tasks() }
+        }
+    }
+    if (installed) Menu(R.string.vps_logs) { logs() }
+    SectionCard(stringResource(R.string.vps_management)) {
+        if (installed && !pending) {
+            when {
+                !state.on("bundled") -> Text(stringResource(R.string.vps_package))
+                state.on("update") -> Control(R.string.vps_upgrade, "upgrade", R.string.vps_switch_info)
+                else -> Text(stringResource(R.string.vps_current))
+            }
+        }
+        Control(R.string.vps_revoke, "revoke", R.string.vps_revoke_info)
+        if (installed && !pending) Control(R.string.vps_uninstall, "uninstall", R.string.vps_uninstall_info)
+    }
+}

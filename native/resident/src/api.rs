@@ -966,6 +966,10 @@ pub enum Intent {
         choice: dalapp_kernel::resources::ImportTarget,
         bytes: Vec<u8>,
     },
+    UploadText {
+        choice: dalapp_kernel::resources::ImportTarget,
+        text: String,
+    },
     DocumentChunk {
         target: Target,
         version: Version,
@@ -973,6 +977,28 @@ pub enum Intent {
     },
 }
 impl Intent {
+    /// Same allow-list on the phone and in the Linux owner client.
+    /// None = not a management operation. Only reads can be retried on disconnect.
+    pub fn phone_read(&self) -> Option<bool> {
+        use dalapp_kernel::resources::WorkspaceAction as W;
+        use Intent::*;
+        match self {
+            Contacts { .. } | Profile { .. } | Models { .. } | ProviderCatalog {}
+            | ServiceDefinition { .. } | Skills { .. } | Skill { .. }
+            | ProjectPermissions { .. } | Plans { .. } | PlanRuns { .. }
+            | Resources { kind: Kind::Web | Kind::Retrieval | Kind::Mcp | Kind::Command, .. } => Some(true),
+            Workspace { operation, .. } => match operation {
+                W::List { .. } | W::Preview { .. } | W::Edit { .. } | W::New { .. } => Some(true),
+                W::Folder { .. } | W::Remove { .. } | W::Relocate { .. } => Some(false),
+                W::Quote { .. } => None,
+            },
+            Create { .. } | SetProfile { .. } | DeleteContact { .. } | ChoosePreset { .. }
+            | EnableSkill { .. } | DeleteSkill { .. } | SaveSkill { .. } | Project { .. }
+            | UploadText { .. } | Pause { .. } | ResumePlan { .. } => Some(false),
+            _ => None,
+        }
+    }
+
     /// Calls that may wait for an idle summary must not hold a host-wide lock.
     pub fn admission_target(&self) -> Option<&Target> {
         match self {
@@ -2458,6 +2484,12 @@ impl Core {
             }
             NewUpload { choice, bytes } => {
                 return output(self.resources().import(&choice, &bytes)?);
+            }
+            UploadText { choice, text } => {
+                if text.len() > dalapp_kernel::resources::PREVIEW_BYTES {
+                    return Err(Error::Budget);
+                }
+                return output(self.resources().import(&choice, text.as_bytes())?);
             }
             DocumentChunk {
                 target,

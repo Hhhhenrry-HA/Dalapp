@@ -61,7 +61,7 @@ val checkProductGraph = tasks.register("checkProductGraph") {
 val bridge = tasks.register<Sync>("residentBridge") {
     from("../android/src") {
         for (part in listOf("NativeBinding", "ResidentSession", "ServiceConnections", "ModelBinding",
-                "HttpChannel", "ConnectionVault", "OwnerVault")) include("**/$part.java")
+                "HttpChannel", "ConnectionVault", "OwnerVault", "LinuxPackageAssets", "AndroidLinuxPackages")) include("**/$part.java")
     }
     into(candidateRoot.dir("bridge"))
 }
@@ -115,8 +115,12 @@ android {
         res.directories.add(original.dir("res").asFile.absolutePath)
         assets.directories.add(original.dir("assets").asFile.absolutePath)
         assets.directories.add(file("../../../feature/chat/src/main/assets").absolutePath)
-        providers.gradleProperty("mobileInput").orNull?.let { input ->
+        if (!mobileInput.isPresent) java.directories.add(file("src/noBundle/java").absolutePath)
+        mobileInput.orNull?.let { input ->
             jniLibs.directories.add(file(input).resolve("lib").absolutePath)
+            java.directories.add(file(input).resolve("generated").absolutePath)
+            val linux = file(input).resolve("candidate-input/apk/assets")
+            if (linux.isDirectory) assets.directories.add(linux.absolutePath)
         }
     }
     sourceSets.getByName("release").res.directories.add(file("src/chat/res").absolutePath)

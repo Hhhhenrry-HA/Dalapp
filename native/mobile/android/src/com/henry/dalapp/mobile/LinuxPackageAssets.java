@@ -9,7 +9,7 @@ import java.util.regex.Pattern;
 /** Verifies immutable APK asset bytes; never writes, launches, or contacts a host. */
 public final class LinuxPackageAssets {
     private static final String PREFIX = "dalapp-host-linux/";
-    private static final String MANIFEST = PREFIX + "manifest.json";
+    static final String MANIFEST = PREFIX + "manifest.json";
     private static final long MAX_MANIFEST = 4096;
     private static final long MAX_BINARY = 128L << 20;
     private static final int BUFFER_SIZE = 32 << 10;
@@ -59,9 +59,10 @@ public final class LinuxPackageAssets {
             this.amd64 = amd64;
             this.arm64 = arm64;
         }
+        String pin() { return manifest.sha256; }
     }
 
-    private enum Target {
+    enum Target {
         AMD64("amd64"), ARM64("arm64");
         final String name;
         Target(String name) { this.name = name; }

@@ -2,6 +2,9 @@ name: Linux host candidate
 
 on:
   workflow_call:
+    outputs:
+      manifest:
+        value: ${{ jobs.assemble.outputs.manifest }}
 
 permissions:
   contents: read
@@ -46,6 +49,18 @@ jobs:
         run: |
           compiler="$(rustup which --toolchain "$DALAPP_RUST_TOOLCHAIN" rustc)"
           python3 -E -s -B build_linux.py native --native-only --vendor "$RUNNER_TEMP/dalapp-vendor" --tool-bin "$(dirname "$compiler")"
+      - name: Keep failed rebuild diagnostics
+        if: failure() && steps.product.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-rebuild-log-${{ runner.arch }}
+          path: |
+            native/distribution/.candidate-native/failed.txt
+            native/distribution/.candidate-native/*/*.log
+            native/distribution/.candidate-native/*/toolchain.json
+            native/distribution/.candidate-native/*/inputs.json
+          include-hidden-files: true
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.product.outputs.arch }}

@@ -28,7 +28,6 @@ if (!$Ndk) { $Ndk = Join-Path $Sdk "ndk/$($platform.Ndk)" }
 if (!$Tools) { $Tools = $platform.BuildTools }
 if ($ProxyArchive -and !$Product) { throw 'Proxy input belongs to the product candidate only' }
 if ($WithNetwork -and (!$Product -or !$ProxyArchive)) { throw 'Network builds require the product and the pinned proxy package' }
-if ($Product -and $bundle) { throw 'Product verification uses only the original Android assets.' }
 if ($bundle -xor $PSBoundParameters.ContainsKey('LinuxManifestSha256')) {
     Write-Error -Message 'LinuxApkRoot and LinuxManifestSha256 must be provided together' `
         -ErrorId 'LINUX_ASSET_PARAMETER_PAIR' -Category InvalidArgument
@@ -162,12 +161,11 @@ if ($bundle) {
     }
     # Validate again on the local snapshot actually used for ZIP assembly and code generation.
     & $Python -I -B $release verify-assets $stageApk $LinuxManifestSha256
-    $stamps = foreach ($item in $payloadEntries) {
+    $stamps = foreach ($item in ($payloadEntries | Where-Object { $_.Name.StartsWith("$namespace/") })) {
         "new LinuxPackageAssets.Stamp($($item.Size)L, `"$($item.Sha256)`")"
     }
     $javaIndex = "new LinuxPackageAssets.Index($($stamps -join ', '))"
 }
-if (!$Product) {
 $catalogDir = Join-Path $generated 'com/henry/dalapp/mobile'
 New-Item -ItemType Directory -Path $catalogDir | Out-Null
 @"
@@ -177,7 +175,6 @@ final class LinuxAssetCatalog {
     static final LinuxPackageAssets.Index INDEX = $javaIndex;
 }
 "@ | Set-Content -LiteralPath (Join-Path $catalogDir 'LinuxAssetCatalog.java') -Encoding utf8NoBOM
-}
 
 $aapt2 = Join-Path $toolsDir 'aapt2.exe'
 foreach ($triple in $abis.Keys) {
@@ -219,6 +216,7 @@ if ($Product) {
     foreach ($asset in Get-ChildItem -LiteralPath $merged -Recurse -File) {
         $path = [IO.Path]::GetRelativePath($merged, $asset.FullName).Replace('\','/')
         if ($ProxyArchive -and $path -in 'mihomo/LICENSE.txt','mihomo/SOURCE.txt') { continue }
+        if ($bundle -and $path.StartsWith('dalapp-host-linux/') -and "assets/$path" -cin $payloadEntries.Name) { continue }
         if ($path -notmatch '^(?:PublicSuffixDatabase\.list$|china-rules/|dalapp-browser/)') { throw "Unexpected Android asset: $path" }
         $payloadEntries += [pscustomobject]@{
             Name = "assets/$path"; Size = $asset.Length
@@ -295,6 +293,7 @@ try {
             throw 'Retired Kotlin execution or storage in Android shell'
         }
         'MainActivity','ui/screens/SshTerminalKt','mobile/JschChannel',
+        'ui/screens/VpsScreenKt','mobile/AndroidLinuxPackages',
         'feature/chat/LocalChat','feature/chat/ChatScreenKt','feature/chat/ContextControlsKt',
         'feature/chat/GroupChatScreenKt','feature/chat/GroupBinding','feature/chat/GroupDetailsScreenKt',
         'feature/chat/TaskEditorScreenKt','feature/chat/TaskBinding','TaskWakeJob','TaskSystem',

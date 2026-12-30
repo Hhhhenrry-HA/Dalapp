@@ -201,6 +201,10 @@ pub fn remove(
         return Err(Error::Denied);
     }
     let res = Resources::new(home, owner, &Inert);
+    #[cfg(target_os = "linux")]
+    if !res.service_items()?.iter().any(|item| item.id == id) {
+        return Err(Error::Missing);
+    }
     res.delete(id, revision)?;
     retain(root, &res.service_items()?)
 }

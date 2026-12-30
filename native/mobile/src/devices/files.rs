@@ -188,6 +188,7 @@ mod tests {
             pin: "first".into(),
             key: String::new(),
             password: String::new(),
+            management: None,
         };
         let path = "一/二";
         let editor = Editor {

@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 pub(super) use tree::{check_file, ensure_parents, parent_id};
 pub(crate) use tree::{install, validate_tree};
 
+pub const PREVIEW_BYTES: usize = 160 * 1024;
+
 pub(crate) fn create(db: &Connection, assistant: &str) -> Result<()> {
     access::insert(db, Kind::Project, Some(assistant), "工作区", "")?;
     Ok(())
@@ -56,6 +58,9 @@ pub enum WorkspaceAction {
         offset: usize,
     },
     Quote {
+        entry: EntryKey,
+    },
+    Preview {
         entry: EntryKey,
     },
     New {
@@ -124,7 +129,7 @@ impl Resources<'_> {
         let tx = state.db.transaction()?;
         let project = &space.project;
         let grant = self.workspace_grant(&tx, space)?;
-        if !grant.write && !matches!(op, List { .. } | Quote { .. }) {
+        if !grant.write && !matches!(op, List { .. } | Quote { .. } | Preview { .. }) {
             return Err(Error::Denied);
         }
         let prepare = |name: String, base: Option<String>| -> Result<Value> {
@@ -154,6 +159,18 @@ impl Resources<'_> {
                 query,
                 offset,
             } => json!(tree::list(&tx, project, path, &query, offset)?),
+            Preview { entry } => {
+                let current = tree::file(&tx, project, &entry)?;
+                let file = files::load(&tx, project, &current.id, None)?;
+                if file.bytes.len() > PREVIEW_BYTES {
+                    return Err(Error::Budget);
+                }
+                let text = std::str::from_utf8(&file.bytes).map_err(|_| Error::Content)?;
+                if text.contains('\0') {
+                    return Err(Error::Content);
+                }
+                json!({"text": text})
+            }
             Quote { entry } => {
                 tree::file(&tx, project, &entry)?;
                 json!(format!("请查看{}文件 `{}` ", grant.item.name, entry.path))

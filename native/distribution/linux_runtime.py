@@ -25,9 +25,11 @@ def native_arch():
     return r.kernel_arch(platform.system(), platform.machine())
 
 
-def invoke(step, *args, timeout=15, allowed=(0,), payload=None):
+def invoke(step, *args, timeout=15, allowed=(0,), payload=None, expected=None):
     # No inherited loader overrides, provider settings, remote systemd bus or shell.
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}"}
+    if expected is not None:
+        env[layout.EXPECTED_HOME] = expected
     try:
         completed = subprocess.run(args, stdin=subprocess.DEVNULL if payload is None else None,
                                    input=payload, capture_output=True, env=env,
@@ -41,9 +43,9 @@ def invoke(step, *args, timeout=15, allowed=(0,), payload=None):
     return completed
 
 
-def receipt(program, action, root):
+def receipt(program, action, root, expected=None):
     timeout = 70 if action in ("init", "wait-ready") else 10
-    result = invoke(action, program, action, root, timeout=timeout, allowed=(0, 1))
+    result = invoke(action, program, action, root, timeout=timeout, allowed=(0, 1), expected=expected)
     try:
         value = json.loads(result.stdout)
     except ValueError:

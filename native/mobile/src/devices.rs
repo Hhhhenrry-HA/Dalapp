@@ -4,6 +4,7 @@ pub(super) mod dsh;
 mod files;
 mod ssh;
 mod terminal;
+mod vps;
 use crate::{
     Bridge,
     assembly::{load_bytes, stage},
@@ -73,6 +74,8 @@ struct Account {
     pin: String,
     password: String,
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    management: Option<vps::Grant>,
 }
 
 impl Account {
@@ -527,6 +530,9 @@ impl Settings<'_, '_, '_> {
         if op == "list" {
             return self.list(editor);
         }
+        if op == "vps" {
+            return vps::request(self, req);
+        }
         if op == "ssh_grant" {
             return self.grant_shell(editor, req);
         }
@@ -624,6 +630,7 @@ impl Settings<'_, '_, '_> {
                 pin: String::new(),
                 key: String::new(),
                 password: String::new(),
+                management: None,
             };
             editor.probe = None;
             editor.plan = None;
@@ -918,6 +925,7 @@ mod tests {
             pin: pin(1),
             key: String::new(),
             password: "secret".into(),
+            management: None,
         };
         let mut item = Item {
             id: "command".into(),

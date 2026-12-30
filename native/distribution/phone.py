@@ -1,0 +1,208 @@
+"""One SSH owner operation, never a listener. No arbitrary command or path on the wire."""
+import hmac
+import json
+import os
+import signal
+import sys
+import uuid
+
+import hostctl
+import layout
+import phone_switch as switch
+import release as r
+import user_service as system
+from linux_runtime import Failure, invoke, native_arch, private_file, verified_slot
+
+SETTINGS = ("configure-service", "remove-service", "configure-resource", "remove-resource")
+
+
+def verifier(secret):
+    r.require(isinstance(secret, str) and r.SHA256.fullmatch(secret), "AUTH")
+    return r.digest(secret.encode("ascii"))
+
+
+def authorize(user, home, secret):
+    data = {"home": home, "verifier": verifier(secret), "generation": uuid.uuid4().hex}
+    layout.atomic_file(user / layout.INSTALL, layout.PHONE.name, r.canonical(data))
+
+
+def inspect(user, secret, probe=True):
+    unit = user / layout.UNIT_DIR / layout.UNIT
+    plan = switch.pending(user)
+    home = ""
+    if os.path.lexists(user / layout.IDENTITY):
+        home = hostctl.expected_home(user)
+    elif plan and plan["initial"]:
+        home = plan["home"]
+    else:
+        r.require(not os.path.lexists(user / layout.ROOT) and not os.path.lexists(unit), "IDENTITY")
+    if plan:
+        r.require(plan["home"] == home, "IDENTITY")
+    token = system.managed_unit(unit) if os.path.lexists(unit) else None
+    record = user / layout.PHONE
+    linked = os.path.lexists(record)
+    authorized = False
+    generation = None
+    if linked:
+        saved = json.loads(private_file(record, r.MAX_MANIFEST, 0o600))
+        generation = saved["generation"]
+        authorized = bool(secret and saved["home"] == home and hmac.compare_digest(saved["verifier"], verifier(secret)))
+    result = {"home": home, "arch": native_arch(), "authorized": authorized, "linked": linked,
+              "generation": generation, "slot": token, "pending": plan is not None,
+              "switch": plan["next"] if plan else None, "rollback": bool(plan and plan["old"])}
+    if token and authorized and not plan and probe:
+        state = system.managed_state(unit)
+        result.update(manifest=layout.SLOT.fullmatch(token)[1], active=False,
+                      failed=state["ActiveState"] == "failed", enabled=state["UnitFileState"] == "enabled",
+                      linger=system.linger())
+        if not result["failed"]:
+            try:
+                result.update(hostctl.manage_locked(user, "status"))
+            except (Failure, r.Invalid, OSError) as failure:
+                if isinstance(failure, r.Invalid) and str(failure) in ("IDENTITY", "OLD_WRITER"):
+                    raise
+                result["failed"] = True
+    return result
+
+
+def upload(pin):
+    arch = native_arch()
+    sys.stdout.buffer.write(r.canonical({"upload": arch}))
+    sys.stdout.buffer.flush()
+    manifest = sys.stdin.buffer.readline(r.MAX_MANIFEST + 1)
+    selected = r.read_manifest(manifest, pin)[arch]
+    data = sys.stdin.buffer.read(selected["size"])
+    r.require(len(data) == selected["size"] and sys.stdin.buffer.readline(8) == b"commit\n", "UPLOAD")
+    return manifest, data
+
+
+def run_host(user, view, action, data):
+    r.require(not view["failed"], "INACTIVE")
+    program = verified_slot(user, view["slot"])
+    home = view["home"]
+    if action == "request":
+        r.require(view["active"], "INACTIVE")
+        payload = {"home": home, "protocol": layout.PROTOCOL, "intent": data}
+        command = "phone-request"
+    else:
+        r.require(action in SETTINGS and isinstance(data, dict), "INPUT")
+        payload = dict(data, home=home)
+        command = action
+    restart = action != "request" and view["active"]
+    if restart:
+        system.stop(user / layout.UNIT_DIR / layout.UNIT)
+    try:
+        frame = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        result = invoke(command, program, command, user / layout.ROOT, payload=frame,
+                        timeout=90, expected=home, allowed=(0, 1))
+        try:
+            reply = json.loads(result.stdout)
+        except ValueError:
+            raise Failure(action, "UNCONFIRMED") from None
+        if isinstance(reply, dict) and "error" in reply:
+            raise Failure(action, reply["error"])
+        r.require(result.returncode == 0 and isinstance(reply, dict) and "ok" in reply, "UNCONFIRMED")
+        return reply["ok"]
+    finally:
+        if restart:
+            try:
+                hostctl.manage_locked(user, "start")
+            except (Failure, ValueError, OSError):
+                raise Failure(action, "CHECK_EDIT") from None
+
+
+def logs():
+    # Never send free-form journal messages or environment/command fields.
+    result = invoke("logs", "/usr/bin/journalctl", "--user", "--no-pager", "--quiet",
+                    "-u", layout.UNIT, "-n", "60", "-o", "json",
+                    "--output-fields=PRIORITY,JOB_TYPE,JOB_RESULT,UNIT_RESULT,EXIT_STATUS")
+    events = []
+    for line in result.stdout.splitlines():
+        entry = json.loads(line)
+        kind = entry.get("JOB_TYPE")
+        if kind not in ("start", "stop", "restart"):
+            kind = "exit" if "EXIT_STATUS" in entry else "event"
+        events.append({"time": int(entry["__REALTIME_TIMESTAMP"]) // 1000, "kind": kind,
+                       "error": int(entry.get("PRIORITY", "6")) <= 3
+                       or entry.get("JOB_RESULT", "done") != "done"
+                       or entry.get("UNIT_RESULT", "success") != "success"
+                       or entry.get("EXIT_STATUS", "0") != "0"})
+    return events[::-1]
+
+
+def execute(user, req, view, payload):
+    action, secret = req["method"], req.get("secret")
+    home = view["home"]
+    if action == "inspect":
+        return view
+    r.require(req["home"] == home and req["slot"] == view["slot"], "CHANGED")
+    r.require(req["generation"] == view["generation"] and req["switch"] == view["switch"], "CHANGED")
+    if action == "authorize":
+        r.require(home and req["replace"] == view["linked"], "AUTH")
+        authorize(user, home, secret)
+    elif action == "revoke":
+        r.require(view["authorized"], "AUTH")
+        return hostctl.revoke_phone(user)
+    elif action == "logs":
+        r.require(view["authorized"] and view["slot"], "AUTH")
+        return logs()
+    elif action in ("resume", "rollback"):
+        r.require(view["authorized"] and view["pending"], "AUTH")
+        switch.finish(user, switch.pending(user), action == "rollback")
+    else:
+        r.require(not view["pending"], "PENDING_SWITCH")
+        if action in ("install", "upgrade"):
+            r.require((action == "upgrade") == bool(view["slot"]), "CHANGED")
+            r.require(not home or view["authorized"], "AUTH")
+            verifier(secret)
+            plan = switch.stage(user, view["slot"], home, req["manifest"], *payload)
+            if not home:
+                authorize(user, plan["home"], secret)
+            switch.finish(user, plan)
+        else:
+            r.require(view["authorized"] and view["slot"], "AUTH")
+            if action in SETTINGS or action == "request":
+                return run_host(user, view, action, req["data"])
+            if action == "uninstall":
+                state = system.managed_state(user / layout.UNIT_DIR / layout.UNIT)
+                if state["ActiveState"] == "failed" and state["MainPID"] == "0":
+                    system.control("reset-failed")
+                hostctl.manage_locked(user, "disable")
+                hostctl.manage_locked(user, "stop")
+                return hostctl.manage_locked(user, action)
+            r.require(action in ("start", "stop", "restart", "enable", "disable"), "INPUT")
+            hostctl.manage_locked(user, action)
+    return inspect(user, secret)
+
+
+def main():
+    os.umask(0o077)
+    try:
+        user = hostctl.user_directory()
+        raw = sys.stdin.buffer.readline((6 << 20) + 1)
+        r.require(raw.endswith(b"\n"), "INPUT")
+        req = json.loads(raw)
+        action, secret = req["method"], req.get("secret")
+        payload = None
+        if action in ("install", "upgrade"):
+            hostctl.old_host_absent(user)
+            payload = upload(req["manifest"])
+            hostctl.ensure(user, layout.INSTALL)
+        # A closed SSH session must not interrupt a committed switch or
+        # leave a temporarily stopped host down after editing its settings.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        if not os.path.lexists(user / layout.INSTALL):
+            r.require(action == "inspect", "CHANGED")
+            hostctl.old_host_absent(user)
+            result = inspect(user, None)
+        else:
+            with hostctl.management_lock(user):
+                probe = action == "inspect" or action == "request" or action in SETTINGS
+                result = execute(user, req, inspect(user, secret, probe), payload)
+        reply = {"status": "ok", "value": result}
+    except Failure as exc:
+        reply = {"status": "error", "code": exc.code, "step": exc.step}
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        reply = {"status": "error", "code": str(exc) if isinstance(exc, r.Invalid) else "UNCONFIRMED"}
+    sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
+    sys.stdout.buffer.flush()

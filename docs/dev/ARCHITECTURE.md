@@ -187,6 +187,10 @@ Windows 桌面工程（Tauri）→ 薄壳 + 独立宿主 → 按用户安装的 
 - [常驻调度](../../native/resident/src/pump.rs)使用 VPS 时钟和系统时区库。[同一套意图](../../native/resident/src/api.rs)处理助手、聊天、技能、记忆、项目、审批和计划；[模型](../../native/host/src/connections.rs)与[工具](../../native/host/src/resources.rs)只装入当前版本，网络走 [Linux 传输](../../native/host/src/http/linux.rs)。
 - [命令](../../native/host/src/commands/linux.rs)将主人登记的程序和目录绑定到当前文件对象，[进程管理](../../native/host/src/process/linux.rs)监督执行与停止。内核项目文件与外部原件通过[本人预览确认](../../native/host/src/workspace/owner.rs)交换。恢复及数据归属见[决定 #306](DECISIONS.md#306-linux-用户服务独立运行2026-12-30)。
 
+### 手机管理 VPS
+
+[设备原页](../../native/mobile/product/src/main/kotlin/com/henry/dalapp/ui/screens/VpsScreen.kt)只持有本次浏览和编辑内容，Android 提供包内字节流、权限交互和加密凭据库。[手机 Rust](../../native/mobile/src/devices/vps.rs)通过已固定主机指纹的 SSH 执行内嵌管理器；连接目标和命令均不向助手开放。管理动作由[宿主与手机共用的操作清单](../../native/resident/src/api.rs)限制；服务及工具登记仍走独占停机入口。授权、切换和撤销见[决定 #307](DECISIONS.md#307-手机通过-ssh-管理-vps2026-12-30)。
+
 ### Android 原页隔离候选：发件、工作和插话
 
 - [长聊读取](DECISIONS.md#256-历史索引分段摘要与精简依据2026-12-29)：[私聊](../../native/kernel/src/chat/history.rs)的主人和助手共用按原文复核的检索；[时间线](../../native/kernel/src/chat/timeline.rs)按原家、助手和修订定位。[工作页](../../native/kernel/src/channels/background.rs)首次读取末页，上翻再请求前页。

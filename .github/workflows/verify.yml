@@ -13,6 +13,7 @@ on:
           - android-candidate
           - native-offline
           - linux-host
+          - vps-candidate
 
 permissions:
   contents: read
@@ -23,11 +24,11 @@ concurrency:
 
 jobs:
   linux-host:
-    if: inputs.target == 'linux-host'
+    if: inputs.target == 'linux-host' || inputs.target == 'vps-candidate'
     uses: ./.github/workflows/linux-host.yml
 
   native-offline:
-    if: inputs.target == 'android-candidate' || inputs.target == 'native-offline'
+    if: inputs.target == 'android-candidate' || inputs.target == 'native-offline' || inputs.target == 'vps-candidate'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -71,7 +72,8 @@ jobs:
         run: ./native/mobile/jvm.ps1 -Cargo (Get-Command cargo.exe).Source
 
   android-candidate:
-    if: inputs.target == 'android-candidate'
+    needs: linux-host
+    if: "!cancelled() && (inputs.target == 'android-candidate' || (inputs.target == 'vps-candidate' && needs.linux-host.result == 'success'))"
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -83,7 +85,15 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/download-artifact@v4
+        if: inputs.target == 'vps-candidate'
+        with:
+          name: dalapp-host-linux-${{ github.sha }}
+          path: ${{ runner.temp }}/dalapp-linux
       - name: Build Rust resident and verify the isolated network APK
+        env:
+          DALAPP_VERIFY_TARGET: ${{ inputs.target }}
+          DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest }}
         shell: pwsh
         run: ./native/mobile/verify-product.ps1
       - name: Preserve dependency graphs and host reports

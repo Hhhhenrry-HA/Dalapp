@@ -24,13 +24,13 @@ pub(super) struct Pipe {
     pending: Vec<u8>,
 }
 
-const BACKOFF: [Duration; 3] = [
+pub(super) const BACKOFF: [Duration; 3] = [
     Duration::from_millis(400),
     Duration::from_millis(1500),
     Duration::from_secs(4),
 ];
 
-fn pause(delay: Duration, cancel: &dyn Fn() -> bool) -> Result<()> {
+pub(super) fn pause(delay: Duration, cancel: &dyn Fn() -> bool) -> Result<()> {
     let until = Instant::now() + delay;
     loop {
         if cancel() {
@@ -260,10 +260,33 @@ impl Pipe {
         Self::connect(network, account, None, &|| false)
     }
 
+    pub(super) fn manager(
+        network: &Arc<Network>,
+        account: &Account,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Self, Value)> {
+        let sources = super::vps::sources();
+        let digest = crate::fingerprint(&sources);
+        let script = include_str!("vps_entry.py").replace("@SOURCES@", &digest);
+        let (mut pipe, status) = Self::connect(network, account, Some(&script), cancel)?;
+        if status["status"] == "connected" {
+            // Do not send sources or the owner's grant to an unavailable runtime.
+            pipe.timeout = Instant::now() + Duration::from_secs(15);
+            match pipe.line(cancel) {
+                Ok(line) if line.strip_suffix(b"\n") == Some(digest.as_bytes()) => {}
+                _ if cancel() => return Err(Error::Stale),
+                _ => return Ok((pipe, json!({"status":"error","code":"EXEC"}))),
+            }
+            pipe.timeout = Instant::now() + Duration::from_secs(600);
+            pipe.send(sources.as_bytes())?;
+        }
+        Ok((pipe, status))
+    }
+
     fn connect(
         network: &Arc<Network>,
         account: &Account,
-        program: Option<&'static str>,
+        program: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
         let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
@@ -302,7 +325,10 @@ impl Pipe {
         if !ready {
             return Ok((pipe, json!({"status":"connection"})));
         }
-        let options = serde_json::to_vec(account).map_err(|_| Error::Invalid)?;
+        let mut login = account.public();
+        login["key"] = json!(account.key);
+        login["password"] = json!(account.password);
+        let options = serde_json::to_vec(&login).map_err(|_| Error::Invalid)?;
         // Only a constant program can open an exec channel. A PTY starts with no input.
         let reply = pipe.io(|env| {
             let settings = env.byte_array_from_slice(&options)?;
@@ -330,7 +356,7 @@ impl Pipe {
         Ok((pipe, status))
     }
 
-    fn request(&mut self, request: &Value, cancel: &dyn Fn() -> bool) -> Result<Value> {
+    pub(super) fn request(&mut self, request: &Value, cancel: &dyn Fn() -> bool) -> Result<Value> {
         if cancel() {
             return Err(Error::Stale);
         }
@@ -377,7 +403,7 @@ impl Pipe {
         })
     }
 
-    fn line(&mut self, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    pub(super) fn line(&mut self, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
         let mut scanned = 0;
         loop {
             if Instant::now() >= self.timeout {

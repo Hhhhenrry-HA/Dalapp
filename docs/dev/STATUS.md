@@ -4,8 +4,13 @@
 
 ## 当前交接
 
+- **第三批：手机管理 VPS，与第二批修复合批交接。** 在第二批 `2015614` 上接通[设备 → SSH 账号 → 管理 VPS](MOBILE_UX.md#原页候选手机管理-vps)，含双架构选包、服务管理及中断恢复、助手与资源、工作区、任务和日志、授权与撤销。[边界](ARCHITECTURE.md#手机管理-vps)与[决定 #307](DECISIONS.md#307-手机通过-ssh-管理-vps2026-12-30)。仅修改切换后保留的 Android 界面和系统绑定；移除原页候选拒绝 Linux 供包的限制，不维护待退役 Kotlin 业务。
+- **证据**：本机仅静态核对，无新依赖，不增加七项原入口落盘重开证据或编译、运行图与成品残留结论。按主人要求交给 [vps-candidate 云端联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)，接单即交接；[第三批契约](../../native/mobile/EVIDENCE.md#手机管理-vps-待验)中的真机、实际 VPS 与中断恢复另验。Windows、DSH 和跨设备协作未动。
+
+### 第二批云端交接
+
 - **第二批：Linux/VPS 内核接管，候选云端构建。** 从第一批 `23ddd07` 单独切出 `verify/linux-host-20261230`，接入[双架构供包与本机管理](../../native/distribution/README.md)、[常驻执行和恢复](ARCHITECTURE.md#linuxvps-隔离候选)、[账号与凭据边界](DECISIONS.md#306-linux-用户服务独立运行2026-12-30)。未改 Kotlin、正式版本或接管现有 VPS。
-- **本批验证边界**：本机只做静态核对。主人授权通过 [Verify Dalapp 的 linux-host 目标](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)单独运行 AMD64、ARM64 构建和[离线验收](../../native/distribution/README.md#供包与验收契约)，结果以该提交的云端记录为准。真实 VPS 开机、退出登录、手机关机和跨账号隔离另验。手机管理 VPS 留在第三批。
+- [2015614 云端记录](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52741495480)：两种架构的离线测试通过，独立重建均退出 101，未到服务验收。旧记录没有保存 Cargo 原始错误。本次补齐[隔离输入](../../native/distribution/build_linux.py)并保留失败日志。Cargo 1.89 离线清单核对显示，原快照缺少 `seed` 和 `gemini`，修复后两项均已识别。重建结果以新提交的云端记录为准。
 
 ### 第一批云端交接
 

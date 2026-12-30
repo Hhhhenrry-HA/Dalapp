@@ -51,6 +51,11 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
     val context = LocalContext.current
     var files by remember { mutableStateOf<JsonObject?>(null) }
     var terminal by remember { mutableStateOf<JsonObject?>(null) }
+    var vps by remember { mutableStateOf<JsonObject?>(null) }
+    vps?.let { account ->
+        VpsScreen(devices, account) { vps = null }
+        return
+    }
     terminal?.let { server ->
         SshTerminal(devices, server) { terminal = null }
         return
@@ -90,6 +95,10 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
                         Text(stringResource(R.string.ext_ssh_shell_summary, summary))
                     }
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(enabled = !devices.busy, onClick = { vps = row }) {
+                            Icon(Icons.Rounded.Dns, null, Modifier.padding(end = 6.dp).size(20.dp))
+                            Text(stringResource(R.string.vps_manage))
+                        }
                         FilledTonalButton(enabled = !devices.busy, onClick = { files = row }) {
                             Text(stringResource(R.string.devices_files))
                         }

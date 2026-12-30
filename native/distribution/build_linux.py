@@ -73,7 +73,8 @@ def tree_files(root):
 
 
 def snapshot_source(destination):
-    # The isolated workspace uses direct-member manifests and their src/ inputs.
+    # Preserve the Cargo target layout for every member. Cargo resolves the
+    # workspace even when only dalapp-host is selected for compilation.
     # Never copy target/, test output, dotfiles, Cargo configuration or app data.
     inputs = [NATIVE / "Cargo.toml", NATIVE / "Cargo.lock"]
     for child in sorted(NATIVE.iterdir()):
@@ -83,7 +84,13 @@ def snapshot_source(destination):
         if (child / "build.rs").exists():
             inputs.append(child / "build.rs")
         inputs.extend(tree_files(child / "src"))
-    # Probe's compile-time synthetic input is outside src/ in the current workspace.
+        for directory in ("examples", "tests", "benches"):
+            if (child / directory).is_dir():
+                inputs.extend(file for file in tree_files(child / directory) if file.suffix == ".rs")
+    # Compile-time inputs outside member src/: the SSH manager embedded in
+    # the phone and Probe's synthetic example.
+    inputs.extend(NATIVE / "distribution" / name for name in (*INSTALLER, "phone.py", "phone_switch.py")
+                  if name != "README.md")
     inputs.append(NATIVE / "probe/fixtures/week.json")
     fingerprint = copy_inputs(NATIVE, destination, inputs)
     return {"source_tree_sha256": fingerprint, "cargo_lock_sha256": r.digest((destination / "Cargo.lock").read_bytes())}
@@ -174,10 +181,17 @@ def compile_targets(work, run, vendor, tool_bin, targets):
         args = [tools["cargo"], "build", "--release", "--offline", "--locked", "--manifest-path", "Cargo.toml",
                 "--package", r.PROGRAM, "--bin", r.PROGRAM, "--target", target]
         commands[arch] = {"argv": args, "target": target, "cc": cc, "ar": ar, "log": f"{arch}.log"}
-        with (run / commands[arch]["log"]).open("xb") as log:
+        with (run / commands[arch]["log"]).open("x+b") as log:
             log.write(r.canonical(commands[arch]))
             log.flush()
-            subprocess.run(args, cwd=source, env=target_env, check=True, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                subprocess.run(args, cwd=source, env=target_env, check=True, stdout=log, stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as error:
+                # The isolated source disappears with the worker. Preserve the full
+                # log in this run and include the actual Cargo error in failed.txt.
+                log.seek(max(0, log.tell() - 32768))
+                tail = log.read().decode("utf-8", errors="replace").strip()
+                raise r.Invalid(f"{run.name}/{arch}: {error}\n{tail}") from None
         # Cargo can hardlink this binary to deps/. Read it from the *fresh private* target dir;
         # delivered files are new writes, and the release verifier rejects external hardlinks.
         data = r.read_file(target_dir / target / "release" / r.PROGRAM, r.MAX_BINARY, allow_hardlinks=True)

@@ -50,7 +50,14 @@ try {
     $http.Dispose()
 }
 
-& (Join-Path $PSScriptRoot 'android.ps1') -Product -Cloud -Tests -WithNetwork -ProxyArchive $archivePath -Cargo (Get-Command cargo.exe).Source
+$linuxInputs = @{}
+if ($env:DALAPP_VERIFY_TARGET -eq 'vps-candidate') {
+    $pair = Join-Path $env:RUNNER_TEMP 'dalapp-linux'
+    $linuxInputs.LinuxApkRoot = Join-Path $pair 'apk'
+    $linuxInputs.LinuxManifestSha256 = $env:DALAPP_LINUX_MANIFEST
+    & python -I -B (Join-Path $PSScriptRoot '../distribution/release.py') verify-assets $linuxInputs.LinuxApkRoot $linuxInputs.LinuxManifestSha256 --evidence (Join-Path $pair 'evidence')
+}
+& (Join-Path $PSScriptRoot 'android.ps1') -Product -Cloud -Tests -WithNetwork -ProxyArchive $archivePath -Cargo (Get-Command cargo.exe).Source @linuxInputs
 
 # A packaged APK by itself cannot stand in for the two dependency graphs
 # or for the original-screen journeys using this checkout's JNI.

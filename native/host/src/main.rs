@@ -155,6 +155,20 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
             Value::Null
         }
         #[cfg(target_os = "linux")]
+        "check-home" => {
+            let (home, key) = open(root)?;
+            json!({"home":home.identity(&key)?, "protocol":PROTOCOL})
+        }
+        #[cfg(target_os = "linux")]
+        "phone-request" => {
+            let message = bounded_input(dalapp_resident::Envelope::MAX_WIRE)?;
+            let request = dalapp_resident::Envelope::decode(&message).map_err(|_| Error::Invalid)?;
+            if request.home.is_none() || request.intent.phone_read().is_none() {
+                return Err(Error::Denied);
+            }
+            return local::owner_request(root, &message);
+        }
+        #[cfg(target_os = "linux")]
         "request" => {
             return local::owner_request(
                 root,

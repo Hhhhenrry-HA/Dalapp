@@ -27,6 +27,7 @@ def owner(user, action):
     program = verified_slot(user, system.managed_unit(unit))
     state = system.managed_state(unit)
     if action in OFFLINE:
+        r.require(not os.path.lexists(user / layout.SWITCH), "PENDING_SWITCH")
         r.require(system.stopped(state), "STOP_REQUIRED")
     elif action == "request":
         system.confirm_running(unit, program, root, expected)
@@ -102,6 +103,28 @@ def old_host_absent(user):
               and system.properties("dalapp-server.service")["LoadState"] == "not-found", "OLD_WRITER")
 
 
+def stage_slot(user, arch, pin, raw, binary):
+    root = user / layout.ROOT
+    slots = layout.private_dir(ensure(user, layout.SLOTS))
+    token = f"{pin}-{arch}-{uuid.uuid4().hex}"
+    folder = slots / token
+    folder.mkdir(mode=0o700)
+    layout.exclusive(folder / r.MANIFEST, raw)
+    layout.exclusive(folder / r.PROGRAM, binary)
+    (folder / r.PROGRAM).chmod(0o500)
+    layout.sync_dir(folder)
+    layout.sync_dir(slots)
+    program = verified_slot(user, token)
+    check_runtime(program, root)
+    return token, program
+
+
+def publish_unit(unit, token):
+    layout.atomic_file(unit.parent, unit.name, layout.render_unit(token).encode("utf-8"))
+    system.control("daemon-reload")
+    system.managed_state(unit)
+
+
 def install(user, source, pin, initialize):
     arch = native_arch()
     raw = r.read_file(source / r.MANIFEST, r.MAX_MANIFEST)
@@ -110,6 +133,7 @@ def install(user, source, pin, initialize):
     old_host_absent(user)
     ensure(user, layout.INSTALL)
     with management_lock(user):
+        r.require(not os.path.lexists(user / layout.SWITCH), "PENDING_SWITCH")
         unit = ensure(user, layout.UNIT_DIR) / layout.UNIT
         root = user / layout.ROOT
         if os.path.lexists(unit):
@@ -122,84 +146,91 @@ def install(user, source, pin, initialize):
             r.require(not any(os.path.lexists(path) for path in (root, user / layout.IDENTITY, unit)), "EXISTING_HOME")
         else:
             expected_home(user)
-        slots = layout.private_dir(ensure(user, layout.SLOTS))
-        token = f"{pin}-{arch}-{uuid.uuid4().hex}"
-        folder = slots / token
-        folder.mkdir(mode=0o700)
-        layout.exclusive(folder / r.MANIFEST, raw)
-        layout.exclusive(folder / r.PROGRAM, binary)
-        (folder / r.PROGRAM).chmod(0o500)
-        layout.sync_dir(folder)
-        layout.sync_dir(slots)
-        program = verified_slot(user, token)
-        check_runtime(program, root)
+        token, program = stage_slot(user, arch, pin, raw, binary)
         if initialize:
             home = receipt(program, "init", root)
             layout.exclusive(user / layout.IDENTITY, layout.identity_file(home))
             layout.sync_dir(user / layout.INSTALL)
         expected = expected_home(user)
-        layout.atomic_file(unit.parent, unit.name, layout.render_unit(token).encode("utf-8"))
-        system.control("daemon-reload")
-        system.managed_state(unit)
+        publish_unit(unit, token)
         return {"installed": True, "home": expected, "arch": arch, "manifest": pin, "active": False}
 
 
 def manage(user, action):
     with management_lock(user):
-        unit = user / layout.UNIT_DIR / layout.UNIT
-        token = system.managed_unit(unit)
-        state = system.managed_state(unit)
-        # Stopping and disabling are still available if a runtime dependency,
-        # a data file or the staged executable has been damaged.
-        if action == "stop":
-            return system.stop(unit)
-        if action == "disable":
-            system.control("disable")
-            r.require(system.managed_state(unit)["UnitFileState"] == "disabled", "BOOT")
-            return {"enabled": False}
-        program = verified_slot(user, token)
-        if action == "uninstall":
-            r.require(system.stopped(state) and state["UnitFileState"] == "disabled", "ACTIVE")
-            r.require(set(program.parent.iterdir()) == {program, program.parent / r.MANIFEST}, "SLOT")
-            unit.unlink()
-            layout.sync_dir(unit.parent)
-            system.control("daemon-reload")
-            r.require(system.properties()["LoadState"] == "not-found", "FOREIGN_UNIT")
-            program.unlink()
-            (program.parent / r.MANIFEST).unlink()
-            program.parent.rmdir()
-            layout.sync_dir(program.parent.parent)
-            return {"installed": False, "data_retained": True}
-        root = user / layout.ROOT
-        expected = expected_home(user)
-        if action == "check":
-            check_runtime(program, root)
-            return {"runtime": True, "arch": native_arch()}
-        if action in ("start", "restart", "enable"):
-            old_host_absent(user)
-        if action == "restart":
-            if state["ActiveState"] == "failed":
-                system.control("reset-failed")
-            else:
-                system.stop(unit)
-        if action in ("start", "restart"):
-            system.control("start")
-        if action == "status" and system.stopped(state):
-            status = {"active": False}
+        if action not in ("stop", "disable", "status", "check", "revoke-phone"):
+            r.require(not os.path.lexists(user / layout.SWITCH), "PENDING_SWITCH")
+        if action == "revoke-phone":
+            return revoke_phone(user)
+        return manage_locked(user, action)
+
+
+def revoke_phone(user):
+    record = user / layout.PHONE
+    if os.path.lexists(record):
+        private_file(record, r.MAX_MANIFEST, 0o600)
+        record.unlink()
+        layout.sync_dir(record.parent)
+    return {"revoked": True}
+
+
+def manage_locked(user, action):
+    unit = user / layout.UNIT_DIR / layout.UNIT
+    token = system.managed_unit(unit)
+    state = system.managed_state(unit)
+    # Stopping and disabling are still available if a runtime dependency,
+    # a data file or the staged executable has been damaged.
+    if action == "stop":
+        return system.stop(unit)
+    if action == "disable":
+        system.control("disable")
+        r.require(system.managed_state(unit)["UnitFileState"] == "disabled", "BOOT")
+        return {"enabled": False}
+    program = verified_slot(user, token)
+    if action == "uninstall":
+        r.require(system.stopped(state) and state["UnitFileState"] == "disabled", "ACTIVE")
+        r.require(set(program.parent.iterdir()) == {program, program.parent / r.MANIFEST}, "SLOT")
+        revoke_phone(user)
+        unit.unlink()
+        layout.sync_dir(unit.parent)
+        system.control("daemon-reload")
+        r.require(system.properties()["LoadState"] == "not-found", "FOREIGN_UNIT")
+        program.unlink()
+        (program.parent / r.MANIFEST).unlink()
+        program.parent.rmdir()
+        layout.sync_dir(program.parent.parent)
+        return {"installed": False, "data_retained": True}
+    root = user / layout.ROOT
+    expected = expected_home(user)
+    if action == "check":
+        check_runtime(program, root)
+        return {"runtime": True, "arch": native_arch()}
+    if action in ("start", "restart", "enable"):
+        old_host_absent(user)
+    if action == "restart":
+        if state["ActiveState"] == "failed":
+            system.control("reset-failed")
         else:
-            status = system.confirm_running(unit, program, root, expected)
-        if action == "enable":
-            r.require(system.linger(), "LINGER")
-            system.control("enable")
-            r.require(system.managed_state(unit)["UnitFileState"] == "enabled", "BOOT")
-            status["enabled"] = True
-        if action == "status":
-            status.update(enabled=state["UnitFileState"] == "enabled", linger=system.linger())
-        return status
+            system.stop(unit)
+    if action in ("start", "restart"):
+        system.control("start")
+    if action == "status" and system.stopped(state):
+        status = {"active": False}
+    else:
+        status = system.confirm_running(unit, program, root, expected)
+    if action == "enable":
+        r.require(system.linger(), "LINGER")
+        system.control("enable")
+        r.require(system.managed_state(unit)["UnitFileState"] == "enabled", "BOOT")
+        status["enabled"] = True
+    if action == "status":
+        status.update(enabled=state["UnitFileState"] == "enabled", linger=system.linger())
+    return status
 
 
 # The caller consumes codes and receipts, never these user-facing explanations.
 GUIDANCE = {
+    "PENDING_SWITCH": "手机安装或升级中断，请从管理 VPS 核对并完成切换。",
     "USER": "请在 Linux 上使用要运行服务的普通账号。",
     "ACCOUNT_PATH": "账号目录或服务上级目录可被其他账号替换。请核对目录所有者、共享写权限和链接。",
     "EXISTING_HOME": "已有数据或服务，已停止首次初始化。重新安装时请去掉 --init。",
@@ -234,7 +265,7 @@ def main():
     setup.add_argument("--init", action="store_true", help="explicitly create the first home; never for upgrades")
     local = commands.add_parser("owner", help="local account only; payload on stdin")
     local.add_argument("operation", choices=("request", "discover-models", *OFFLINE))
-    for action in ("check", "status", "start", "stop", "restart", "enable", "disable", "uninstall"):
+    for action in ("check", "status", "start", "stop", "restart", "enable", "disable", "uninstall", "revoke-phone"):
         commands.add_parser(action)
     args = parser.parse_args()
     os.umask(0o077)

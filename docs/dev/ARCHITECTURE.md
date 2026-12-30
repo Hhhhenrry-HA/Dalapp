@@ -445,3 +445,9 @@ Windows 桌面工程（Tauri）→ 薄壳 + 独立宿主 → 按用户安装的 
 - [成员入口](../../native/distribution/family.py)使用 OpenSSH 标准受限公钥和固定命令，要求当前普通用户的私有 .ssh 目录及标准 authorized_keys。仅重组当前助手的原私聊文字、受限发送和回执查询，不接受外部管理指令。管理时只增删自身生成的完整行，保留其他记录。
 - [原工作通道](../../native/kernel/src/channels/background.rs)和[群聊](../../native/kernel/src/channels/groups.rs)是唯一历史。管理手机在线打开已关联群时双向补齐；新成员或资料版本需要重新确认，不转发工作笔记、私聊或附件。[文件接收](../../native/resident/src/transfer.rs)复用原目录、权限代次及文件版本校验。
 - [同步](../../native/mobile/src/devices/peers/sync.rs)按配对和路径比较内容，逐项保留冲突；资料、压缩设置、已启用技能与[明确选定的服务](../../native/mobile/src/devices/peers/bindings.rs)从手机发布，具体助手选模仍在执行端。管理手机不在线时，已接手任务在原宿主继续执行，不进行跨端搬运。
+
+## VPS Web 与共享前端
+
+- [唯一页面资源](../../native/host/src/webui/mod.rs)在宿主源码中，沿用[已评审桌面样稿](WINDOWS_DESIGN.md#界面基线)。HTML/CSS 与原生模块用 TypeScript 声明及 `checkJs` 检查，直接嵌入宿主。入口页按内容版本定位模块，操作也核对该版本。界面从[端口](../../native/host/src/webui/contracts.d.ts)取得授权和能力。[浏览器入口](../../native/host/src/webui/session.js)负责扫码和同源请求。Windows 本机交接与系统外壳留给下一批。
+- [Linux 入口](../../native/host/src/local/web/mod.rs)只通过同用户的 [HTTPS 上游](../../native/distribution/README.md#开通-vps-网页)提供页面和有限操作。手机走原 SSH 管理锁和私有管理通道，浏览器不能提供管理指令、原始内核请求或任意路径。浏览器请求由[宿主](../../native/host/src/local/web/actions.rs)重建目标、查权限，交给原常驻执行器；关闭窗口不发送停止。授权和退场见[决定 #309](DECISIONS.md#309-vps-网页与桌面共用前端2026-12-30)。
+- 文件引用与附件分开。引用把路径放入请求；[附件](../../native/kernel/src/chat/attachments.rs)在接收私聊或继续委托的同一事务核对工作区、助手、文件版本并写入原消息附件表。成品只读已交付版本。群聊按原群和获准的成员读取；任务和审批只投影授权范围，审批点击时再次核对当前操作及内容。

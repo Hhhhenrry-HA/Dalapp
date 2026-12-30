@@ -257,7 +257,7 @@ impl Home {
                     target,
                     &input,
                     installed,
-                    &message.attachments,
+                    chat::attachments::InputFiles::Device(&message.attachments),
                 )
             }
             Destination::During { run, token, .. } => {

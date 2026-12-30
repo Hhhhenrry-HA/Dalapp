@@ -4,6 +4,12 @@
 
 ## 当前交接
 
+- **第五批：VPS Web 与 Windows 共用前端，候选云端交接。** 基于 `verify/linux-host-20261230` 的 `32e5d77`（[第四批云端构建和离线验证已通过](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52760395522)）。按[定稿基线](WINDOWS_DESIGN.md#界面基线)接通[唯一页面资源与 Linux 入口](ARCHITECTURE.md#vps-web-与共享前端)，包括私聊、群聊、工作区与附件、委托及任务、审批、设置、浏览器会话及关页恢复。[管理手机扫码与撤权](MOBILE_UX.md#原页候选网页访问)只改保留的原生界面与系统接入，登录和权限由 Rust 宿主负责；[部署前提](../../native/distribution/README.md#开通-vps-网页)和[决定 #309](DECISIONS.md#309-vps-网页与桌面共用前端2026-12-30)。
+- **证据**：本机仅静态检查（Rust 解析与锁定清单、TypeScript 无输出检查、JS 语法及资源引用、Kotlin PSI、Python 和 Android XML、差异）。未在本机构建、测试、打开浏览器、实连服务器或调用模型。未删除既有 Kotlin 业务；七项安卓原入口、候选依赖图及成品残留沿用原证据。
+- **云端交接**：沿用[联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)的 `vps-candidate`，按第五批提交核对 Linux 双架构、内核离线验证和 Android 候选包，接单即交接。[真实故障和关页恢复](../../native/mobile/EVIDENCE.md#vps-网页待验)、界面对照另验。第六批接 Windows 本机与桌面外壳，第七批正式切换与退场。
+
+### 第四批云端交接
+
 - **第四批：跨设备协作，候选云端交接。** 基于 `verify/linux-host-20261230` 的 `0369b8c`（[第二、三批联合云端已通过](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52751286885)）。接通[首页、VPS 管理和助手入口](MOBILE_UX.md#原页候选跨设备协作)，移除家庭访问落到未开放提示的分支；[边界](ARCHITECTURE.md#手机与-vps-跨设备协作)和[决定 #308](DECISIONS.md#308-手机与-linux-助手协作2026-12-30)。仅改切换后保留的界面和平台接入，无新包依赖，不维护待退役 Kotlin 业务。
 - **核对范围**：Rust 静态解析、Kotlin PSI、Python 语法、Android XML 与资源引用、差异和回执路径复核。按主人要求沿用[联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/verify.yml?query=branch%3Averify%2Flinux-host-20261230)的 `vps-candidate`，接单即交接；本地未构建、运行测试、实连 VPS 或使用真实模型。原七项代表旅程、依赖图、成品残留沿用先前证据。[第四批契约](../../native/mobile/EVIDENCE.md#跨设备协作待验)的真机和真实 VPS 联合验收另列；Windows、DSH、自有 Web 及正式切换均不在本轮范围。
 

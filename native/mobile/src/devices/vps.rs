@@ -166,6 +166,7 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
     let method = field(req, "method")?;
     let read = match method {
         "inspect" | "logs" => true,
+        "web-admin" => matches!(req["data"]["op"].as_str(), Some("list" | "scan")),
         "request" => serde_json::from_value::<Intent>(req["data"].clone())
             .map_err(|_| Error::Invalid)?
             .phone_read()

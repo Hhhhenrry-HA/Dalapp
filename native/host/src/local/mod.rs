@@ -32,7 +32,14 @@ enum Channel {
     Owner,
     Model,
     Forward,
+    #[cfg(target_os = "linux")]
+    Web,
 }
+
+#[cfg(target_os = "linux")]
+mod web;
+#[cfg(target_os = "linux")]
+pub use web::admin_request;
 
 pub mod model;
 use platform::{Listener, connect_local};
@@ -80,6 +87,8 @@ fn serve_owner(
 pub(crate) struct Listeners {
     owner: Listener,
     forward: Listener,
+    #[cfg(target_os = "linux")]
+    web: web::Portal,
 }
 
 impl Listeners {
@@ -87,12 +96,24 @@ impl Listeners {
         // Reserve both names before starting work or taking an owner request.
         let forward = Listener::bind(root, Channel::Forward)?;
         let owner = Listener::bind(root, Channel::Owner)?;
-        Ok(Self { owner, forward })
+        Ok(Self {
+            owner,
+            forward,
+            #[cfg(target_os = "linux")]
+            web: web::Portal::new(root),
+        })
     }
 
     pub(crate) fn serve(self, resident: &Resident) -> Result<()> {
-        let Self { owner, forward } = self;
+        let Self {
+            owner,
+            forward,
+            #[cfg(target_os = "linux")]
+            web,
+        } = self;
         let stop = resident.stopping();
+        #[cfg(target_os = "linux")]
+        let portal = &web;
         thread::scope(|scope| {
             let forward = thread::Builder::new()
                 .name("dalapp-forward".into())
@@ -100,7 +121,17 @@ impl Listeners {
                     stop_on_exit(resident, || serve_forward(forward, resident))
                 })?;
             let owner = stop_on_exit(resident, || {
-                serve_owner(owner, stop, OWNER_LIMIT, &|input| resident.exchange(input))
+                #[cfg(target_os = "linux")]
+                let _http = thread::Builder::new()
+                    .name("dalapp-web".into())
+                    .spawn_scoped(scope, move || portal.serve(resident))?;
+                serve_owner(owner, stop, OWNER_LIMIT, &|input| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(payload) = input.strip_prefix(web::PREFIX) {
+                        return portal.manage(resident, payload);
+                    }
+                    resident.exchange(input)
+                })
             });
             owner.and(forward.join().map_err(|_| Error::Poisoned)?)
         })

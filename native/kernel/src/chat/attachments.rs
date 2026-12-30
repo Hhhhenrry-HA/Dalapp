@@ -146,6 +146,74 @@ impl Attachment {
     }
 }
 
+pub(crate) enum InputFiles<'a> {
+    Device(&'a [Attachment]),
+    Workspace(&'a crate::resources::WorkspaceFile),
+}
+
+impl InputFiles<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Device(items) if items.is_empty())
+    }
+
+    pub(crate) fn commit(
+        &self,
+        home: &Home,
+        db: &Connection,
+        target: &Target,
+        run: i64,
+    ) -> Result<()> {
+        let input = match self {
+            Self::Device(items) => return store(home, db, run, None, items),
+            Self::Workspace(input) => input,
+        };
+        let file = input.snapshot(db, target)?;
+        if sensitive(&file.bytes) {
+            return Err(Error::Denied);
+        }
+        let name = file.version.path.rsplit('/').next().ok_or(Error::Invalid)?;
+        let mime = match name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => "application/octet-stream",
+        };
+        let item = describe(name.into(), mime.into(), &file.bytes)?;
+        if item.is_image()
+            && !super::selection(db, &target.assistant)?
+                .ok_or(Error::Missing)?
+                .model
+                .vision
+        {
+            return Err(Error::Denied);
+        }
+        insert(
+            db,
+            &item,
+            Some(question(db, run)?),
+            None,
+            None,
+            0,
+            &file.bytes,
+        )
+    }
+}
+
+fn question(db: &Connection, run: i64) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT seq FROM messages WHERE run=? AND reply=0",
+        [run],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) fn store(
     home: &Home,
     db: &Connection,
@@ -156,12 +224,7 @@ pub(crate) fn store(
     if items.is_empty() {
         return Ok(());
     }
-    let question: i64 = db.query_row(
-        "SELECT seq FROM messages WHERE run=? AND reply=0",
-        [run],
-        |r| r.get(0),
-    )?;
-    store_at(home, db, Some(question), addition, None, items)
+    store_at(home, db, Some(question(db, run)?), addition, None, items)
 }
 
 pub(crate) fn store_at(
@@ -186,9 +249,22 @@ pub(crate) fn store_at(
         if classify(&item.name, &item.mime_type) != item.kind {
             return Err(Error::Invalid);
         }
-        db.execute("INSERT INTO chat_attachments(id,question,addition,post,ordinal,name,mime,kind,sha256,bytes)
-            VALUES(?,?,?,?,?,?,?,?,?,?)",params![item.id,question,addition,post,ordinal as i64,item.name,item.mime_type,item.kind,hash,bytes])?;
+        insert(db, item, question, addition, post, ordinal, &bytes)?;
     }
+    Ok(())
+}
+
+fn insert(
+    db: &Connection,
+    item: &Attachment,
+    question: Option<i64>,
+    addition: Option<&str>,
+    post: Option<i64>,
+    ordinal: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    db.execute("INSERT INTO chat_attachments(id,question,addition,post,ordinal,name,mime,kind,sha256,bytes)
+        VALUES(?,?,?,?,?,?,?,?,?,?)",params![item.id,question,addition,post,ordinal as i64,item.name,item.mime_type,item.kind,item.sha256,bytes])?;
     Ok(())
 }
 
@@ -206,6 +282,25 @@ pub(crate) fn export(
         params![run, operation],
         |r| r.get(0),
     )?;
+    let item = describe(name, mime_type, bytes)?;
+    db.execute(
+        "INSERT INTO chat_attachments(id,export_run,ordinal,name,mime,kind,sha256,bytes)
+        VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            item.id,
+            run,
+            ordinal,
+            item.name,
+            item.mime_type,
+            item.kind,
+            item.sha256,
+            bytes
+        ],
+    )?;
+    Ok(item)
+}
+
+fn describe(name: String, mime_type: String, bytes: &[u8]) -> Result<Attachment> {
     let mut id = crate::unique()?;
     for i in [20, 16, 12, 8] {
         id.insert(i, '-');
@@ -225,20 +320,6 @@ pub(crate) fn export(
     {
         return Err(Error::Content);
     }
-    db.execute(
-        "INSERT INTO chat_attachments(id,export_run,ordinal,name,mime,kind,sha256,bytes)
-        VALUES(?,?,?,?,?,?,?,?)",
-        params![
-            item.id,
-            run,
-            ordinal,
-            item.name,
-            item.mime_type,
-            item.kind,
-            item.sha256,
-            bytes
-        ],
-    )?;
     Ok(item)
 }
 

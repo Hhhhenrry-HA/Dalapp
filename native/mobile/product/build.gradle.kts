@@ -183,6 +183,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
     implementation(libs.jsch)
+    implementation(libs.zxing.core)
     implementation(libs.bouncycastle.bcprov)
     implementation("org.yaml:snakeyaml:2.7")
     implementation("androidx.webkit:webkit:1.14.0")

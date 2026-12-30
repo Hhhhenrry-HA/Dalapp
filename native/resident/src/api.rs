@@ -166,6 +166,7 @@ pub enum Intent {
     ContinueWork {
         target: Target,
         input: channels::WorkSubmission,
+        file: Option<dalapp_kernel::resources::WorkspaceFile>,
     },
     CompactWork {
         target: Target,
@@ -340,6 +341,7 @@ pub enum Intent {
         request: String,
         text: String,
         base: Option<Version>,
+        file: Option<dalapp_kernel::resources::WorkspaceFile>,
         /// The model selection revision shown when the owner pressed send.
         selection: i64,
         /// Execution policy revision (writable + approval mode) seen in the composer.
@@ -1311,9 +1313,17 @@ impl Core {
                 before,
                 limit,
             } => return output(h.work_list(k, &target, before, limit)?),
-            ContinueWork { target, input } => {
-                output(h.continue_work(k, &target, &input, &self.models()?.installed())?)?
-            }
+            ContinueWork {
+                target,
+                input,
+                file,
+            } => output(h.continue_with_file(
+                k,
+                &target,
+                &input,
+                &self.models()?.installed(),
+                file.as_ref(),
+            )?)?,
             CompactWork { target, input } => {
                 output(h.compact_work(k, &target, &input, &self.models()?.installed())?)?
             }
@@ -1573,11 +1583,12 @@ impl Core {
                 request,
                 text,
                 base,
+                file,
                 selection,
                 policy,
                 history,
                 compaction,
-            } => output(h.submit_conversation(
+            } => output(h.submit_with_file(
                 k,
                 &Submission {
                     target,
@@ -1595,6 +1606,7 @@ impl Core {
                         None => Some(h.compression_preference(k)?),
                     },
                 },
+                file.as_ref(),
             )?)?,
             OfferInput {
                 target,

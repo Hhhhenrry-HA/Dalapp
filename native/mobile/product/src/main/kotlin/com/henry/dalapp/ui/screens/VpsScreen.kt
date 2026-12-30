@@ -136,6 +136,9 @@ internal class Vps(
 }
 
 internal fun vpsIssue(code: String?) = when (code) {
+    "WEB_EXPIRED" -> R.string.web_expired
+    "WEB_SITE" -> R.string.web_invalid_site
+    "WEB_WRONG_SITE" -> R.string.web_wrong_site
     "EXPIRED" -> R.string.peer_expired
     "MEMBER", "MEMBER_KEYS", "MEMBER_LIMIT" -> R.string.peer_key_problem
     "MEMBER_REVOKED" -> R.string.peer_revoked
@@ -281,6 +284,7 @@ private fun Vps.Overview(state: JsonObject) {
     if (active) {
         PreferenceBlock {
             Menu(R.string.peer_title) { collaborate() }
+            if (!pending) Menu(R.string.web_access) { webAccess() }
             Menu(R.string.vps_assistants) { assistants() }
             Menu(R.string.vps_providers) { providers() }
             Menu(R.string.vps_skills) { skills() }

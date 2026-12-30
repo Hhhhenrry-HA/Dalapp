@@ -88,6 +88,7 @@ private fun Vps.Collaboration(sync: JsonObject) {
     PreferenceBlock {
         Menu(R.string.peer_files) { transfer() }
         Menu(R.string.peer_family) { members() }
+        Menu(R.string.web_access) { webAccess() }
         Menu(R.string.peer_sync) { syncSettings() }
     }
     if ("issue" in sync) {

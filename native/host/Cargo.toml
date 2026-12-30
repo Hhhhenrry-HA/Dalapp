@@ -24,6 +24,9 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+httparse = "1.10.1"
+qrcodegen = "1.8.0"
+url = "2.5"
 
 [dev-dependencies]
 tempfile.workspace = true

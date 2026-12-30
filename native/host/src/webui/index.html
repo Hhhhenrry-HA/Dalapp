@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="dalapp-ui" content="@VERSION@" />
+    <title>Dalapp</title>
+    <link rel="stylesheet" href="/@VERSION@/desk.css" />
+    <script type="module" src="/@VERSION@/app.js"></script>
+  </head>
+  <body>
+    <section id="gate" aria-live="polite">
+      <div>
+        <h1>Dalapp</h1>
+        <div id="login">
+          <p>如果页面没有打开，请<a href="/">刷新重试</a>。</p>
+        </div>
+      </div>
+    </section>
+    <div id="app" hidden class="maximized" data-mode="chat">
+      <div id="body">
+        <button id="veil" data-do="hide-list" aria-label="收起列表"></button>
+        <aside id="left" aria-label="会话列表">
+          <div class="row findbar" id="findbar">
+            <div class="row fill find">
+              <span id="searchIcon"></span
+              ><input id="finder" type="search" autocomplete="off" aria-label="搜索" /><span
+                id="endSearch"
+              ></span>
+            </div>
+            <button
+              type="button"
+              id="addFriend"
+              class="ico"
+              data-do="create"
+              title="发起群聊"
+              aria-label="发起群聊"
+            ></button>
+          </div>
+          <nav id="rail" aria-label="主导航"></nav>
+          <div id="roster" class="scroll"></div>
+          <div id="listFoot"></div>
+        </aside>
+        <main id="conversation">
+          <header class="row" id="friend"></header>
+          <div id="desk">
+            <section id="thread" aria-label="对话">
+              <div id="feed" class="scroll">
+                <div id="messages" class="threadWidth" role="log" aria-label="聊天记录"></div>
+              </div>
+              <div id="dock" class="threadWidth">
+                <div id="offline" hidden></div>
+                <div id="compose">
+                  <div class="editor">
+                    <div id="attachment"></div>
+                    <textarea
+                      id="text"
+                      rows="1"
+                      maxlength="32768"
+                      aria-label="输入消息"
+                      autocomplete="off"
+                    ></textarea>
+                    <div class="row composerBar" id="composerBar"></div>
+                  </div>
+                </div>
+              </div>
+            </section>
+            <aside id="work" aria-label="工作现场">
+              <div
+                id="splitter"
+                role="separator"
+                aria-label="拖动或用方向键调整工作现场宽度"
+                aria-orientation="vertical"
+                tabindex="0"
+                title="拖动调整宽度，双击还原"
+              ></div>
+              <header class="heading" id="worktabs"></header>
+              <div id="artifact"></div>
+              <footer id="path" class="row sourcebar"></footer>
+            </aside>
+          </div>
+        </main>
+        <section id="prefs" aria-label="设置" hidden>
+          <header class="prefBrand row" id="prefTitle"></header>
+          <aside class="prefNav">
+            <label class="find row" id="prefFilter"
+              ><input
+                type="search"
+                id="prefSearch"
+                autocomplete="off"
+                placeholder="搜索设置"
+                aria-label="搜索设置"
+            /></label>
+            <nav id="prefList" class="scroll" aria-label="设置分类"></nav>
+          </aside>
+          <section class="prefPage" aria-labelledby="prefHeading">
+            <header class="prefHeading row">
+              <button
+                type="button"
+                class="crumb"
+                id="prefBack"
+                data-do="pref-back"
+                aria-label="返回设置列表"
+              ></button>
+              <h2 id="prefHeading" tabindex="-1"></h2>
+            </header>
+            <div id="prefContents" class="scroll"></div>
+          </section>
+        </section>
+      </div>
+      <div id="toast" role="status"></div>
+    </div>
+    <dialog id="dialog" aria-labelledby="dialogTitle">
+      <div class="dialogHead row">
+        <h2 id="dialogTitle"></h2>
+        <button class="ico" id="dismiss" data-do="dismiss" aria-label="关闭"></button>
+      </div>
+      <div class="dialogBody" id="dialogBody"></div>
+    </dialog>
+  </body>
+</html>

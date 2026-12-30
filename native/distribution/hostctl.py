@@ -168,12 +168,22 @@ def manage(user, action):
 def revoke_phone(user):
     import family
     family.clear(user)
+    clear_web(user)
     record = user / layout.PHONE
     if os.path.lexists(record):
         private_file(record, r.MAX_MANIFEST, 0o600)
         record.unlink()
         layout.sync_dir(record.parent)
     return {"revoked": True}
+
+
+def clear_web(user):
+    access = user / layout.ROOT / "web-access.json"
+    if os.path.lexists(access):
+        layout.private_dir(access.parent)
+        private_file(access, 1 << 20, 0o600)
+        access.unlink()
+        layout.sync_dir(access.parent)
 
 
 def manage_locked(user, action):

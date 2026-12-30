@@ -398,8 +398,21 @@ impl Home {
         input: &WorkSubmission,
         installed: &[(&str, i64)],
     ) -> Result<i64> {
+        self.continue_with_file(key, target, input, installed, None)
+    }
+
+    pub fn continue_with_file(
+        &self,
+        key: &Credential,
+        target: &Target,
+        input: &WorkSubmission,
+        installed: &[(&str, i64)],
+        file: Option<&crate::resources::WorkspaceFile>,
+    ) -> Result<i64> {
+        use crate::chat::attachments::InputFiles;
         let mut state = self.state()?;
-        self.continue_work_locked(&mut state, key, target, input, installed, &[])
+        let files = file.map_or(InputFiles::Device(&[]), InputFiles::Workspace);
+        self.continue_work_locked(&mut state, key, target, input, installed, files)
     }
 
     pub(crate) fn continue_work_locked(
@@ -409,7 +422,7 @@ impl Home {
         target: &Target,
         input: &WorkSubmission,
         installed: &[(&str, i64)],
-        files: &[crate::chat::attachments::Attachment],
+        files: crate::chat::attachments::InputFiles<'_>,
     ) -> Result<i64> {
         Grant::owner(&state.db, key)?;
         self.check_target(&state.db, target)?;
@@ -448,7 +461,7 @@ impl Home {
             &input.text,
             !files.is_empty(),
         )?;
-        crate::chat::attachments::store(self, &tx, run, None, files)?;
+        files.commit(self, &tx, target, run)?;
         input.compaction.bind(&tx, run)?;
         tx.commit()?;
         Ok(run)

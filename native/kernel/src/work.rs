@@ -30,6 +30,7 @@ pub(crate) fn require_transport(
 pub(crate) enum Entry<'a> {
     Direct,
     Local(&'a [crate::chat::attachments::Attachment]),
+    Workspace(&'a crate::resources::WorkspaceFile),
     Forward,
     Notification(&'a crate::channels::Notice),
 }
@@ -441,7 +442,19 @@ impl Home {
         installed: &[(&str, i64)],
         seen: crate::chat::Seen,
     ) -> Result<Receipt> {
-        self.submit_checked(owner, input, Some(installed), Entry::Direct, Some(seen))
+        self.submit_with_file(owner, input, installed, seen, None)
+    }
+
+    pub fn submit_with_file(
+        &self,
+        owner: &Credential,
+        input: &Submission,
+        installed: &[(&str, i64)],
+        seen: crate::chat::Seen,
+        file: Option<&crate::resources::WorkspaceFile>,
+    ) -> Result<Receipt> {
+        let entry = file.map_or(Entry::Direct, Entry::Workspace);
+        self.submit_checked(owner, input, Some(installed), entry, Some(seen))
     }
 
     /// Accept a text handoff only with a live grant for this assistant. Never
@@ -558,12 +571,14 @@ impl Home {
         if actor.scope.is_none() && reserved {
             return Err(Error::Conflict);
         }
+        use crate::chat::attachments::InputFiles;
         let files = match entry {
-            Entry::Local(files) => files,
-            _ => &[],
+            Entry::Local(files) => InputFiles::Device(files),
+            Entry::Workspace(file) => InputFiles::Workspace(file),
+            _ => InputFiles::Device(&[]),
         };
         let reply = match (entry, actor.scope) {
-            (Entry::Local(_), None) => None,
+            (Entry::Local(_) | Entry::Workspace(_), None) => None,
             (Entry::Notification(notice), None) => Some(notice),
             (Entry::Forward, Some(Scope::Forward))
             | (Entry::Direct, None | Some(Scope::Forward)) => None,
@@ -650,7 +665,7 @@ impl Home {
             input.base.as_ref().map(|v| v.run),
             false,
         )?;
-        crate::chat::attachments::store(self, &tx, run, None, files)?;
+        files.commit(self, &tx, &input.target, run)?;
         if let Some(choice) = seen.and_then(|s| s.compaction) {
             choice.bind(&tx, run)?;
         }

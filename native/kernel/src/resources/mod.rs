@@ -17,7 +17,10 @@ mod skills;
 mod tools;
 mod web;
 pub(crate) mod workspace;
-pub use workspace::{DocumentAction, EntryKey, PREVIEW_BYTES, Workspace, WorkspaceAction, WorkspaceRead};
+pub use workspace::{
+    DocumentAction, EntryKey, PREVIEW_BYTES, Workspace, WorkspaceAction, WorkspaceFile,
+    WorkspaceRead,
+};
 
 use crate::{Credential, Error, Grant, Home, Phase, Result, Target};
 use rusqlite::{Connection, OptionalExtension, params};

@@ -24,6 +24,7 @@ def verifier(secret):
 
 def authorize(user, home, secret):
     family.clear(user)
+    hostctl.clear_web(user)
     data = {"home": home, "verifier": verifier(secret), "generation": uuid.uuid4().hex}
     layout.atomic_file(user / layout.INSTALL, layout.PHONE.name, r.canonical(data))
 
@@ -82,7 +83,11 @@ def run_host(user, view, action, data):
     r.require(not view["failed"], "INACTIVE")
     program = verified_slot(user, view["slot"])
     home = view["home"]
-    if action == "request":
+    if action == "web-admin":
+        r.require(view["active"], "INACTIVE")
+        payload = {"home": home, "generation": view["generation"], "edit": data}
+        command = action
+    elif action == "request":
         r.require(view["active"], "INACTIVE")
         payload = {"home": home, "protocol": layout.PROTOCOL, "intent": data}
         command = "phone-request"
@@ -90,7 +95,7 @@ def run_host(user, view, action, data):
         r.require(action in SETTINGS and isinstance(data, dict), "INPUT")
         payload = dict(data, home=home)
         command = action
-    restart = action != "request" and view["active"]
+    restart = action in SETTINGS and view["active"]
     if restart:
         system.stop(user / layout.UNIT_DIR / layout.UNIT)
     try:
@@ -196,7 +201,7 @@ def execute(user, req, view, payload):
                 return family.manage(user, view, req["data"])
             if action == "binding":
                 return binding(user, view, req["data"])
-            if action in SETTINGS or action == "request":
+            if action in SETTINGS or action in ("request","web-admin"):
                 return run_host(user, view, action, req["data"])
             if action == "uninstall":
                 state = system.managed_state(user / layout.UNIT_DIR / layout.UNIT)
@@ -233,7 +238,7 @@ def single():
             result = inspect(user, None)
         else:
             with hostctl.management_lock(user):
-                probe = action in ("inspect", "request", "family", "binding") or action in SETTINGS
+                probe = action in ("inspect", "request", "family", "binding", "web-admin") or action in SETTINGS
                 result = execute(user, req, inspect(user, secret, probe), payload)
         reply = {"status": "ok", "value": result}
     except Failure as exc:

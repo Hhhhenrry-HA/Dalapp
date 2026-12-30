@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="web_access">网页访问</string>
+    <string name="web_site">开通网页访问</string>
+    <string name="web_setup">先为这台服务器准备一个专用的 HTTPS 网址，将请求转发到下方地址。请只使用自己管理的站点。</string>
+    <string name="web_url">例如 https://desk.example.com</string>
+    <string name="web_invalid_site">请输入完整的 HTTPS 网址，域名用小写，后面不要添加路径。</string>
+    <string name="web_enable">启用网页访问</string>
+    <string name="web_enable_note">请确认这是你管理的专用网址。只有在这台手机扫码并同意后，浏览器才能访问助手。</string>
+    <string name="web_offline">网页服务无法接收请求。请检查服务器并重启助手服务，已有授权仍可撤销。</string>
+    <string name="web_visit">在电脑浏览器打开上面的网址，点「手机扫码登录」，再用本机拍下二维码。</string>
+    <string name="web_disable">关闭网页访问</string>
+    <string name="web_disable_note">所有浏览器将失去权限，等待中的登录也会取消。服务器上的任务继续运行。</string>
+    <string name="web_scan">扫码登录</string>
+    <string name="web_camera">相机打不开，请检查系统相机后再试。</string>
+    <string name="web_cancelled">已取消拍摄。要登录请重新扫码。</string>
+    <string name="web_cleanup">登录照片清理失败，请清理应用缓存。</string>
+    <string name="web_rescan">未识别到登录二维码，请将完整二维码对准画面中央，靠近后再拍。</string>
+    <string name="web_expired">登录请求已失效，请返回上一级，在网页重新获取二维码后再扫。</string>
+    <string name="web_wrong_site">二维码与这台服务器不符，请返回核对网址，再重新扫码。</string>
+    <string name="web_verify">核对码 %1$s · 请核对浏览器中的网址和号码。只确认你刚刚发起的登录。</string>
+    <string name="web_reject">拒绝登录</string>
+    <string name="web_pick">允许访问哪些好友</string>
+    <string name="web_private">勾选后，浏览器可以查看这些好友的私聊历史和新回复。</string>
+    <string name="web_empty">服务器上还没有好友，请先在服务器管理里创建助手。</string>
+    <string name="web_permissions">其他权限</string>
+    <string name="web_cost">发送和审批可能让助手使用模型、工具或执行命令，产生费用或更改文件。请只授权给可信设备。</string>
+    <string name="web_send">发送消息、选择模型</string>
+    <string name="web_stop">停止运行</string>
+    <string name="web_groups">查看群聊，允许发送时也可建群和发言</string>
+    <string name="web_tasks">查看任务，允许发送时也可委托和追问</string>
+    <string name="web_files">查看和下载工作区文件、交付成果</string>
+    <string name="web_write">上传、新建文件夹和编辑文件</string>
+    <string name="web_review">查看并处理审批请求</string>
+    <string name="web_approve">允许登录</string>
+    <string name="web_approve_note">授权给当前浏览器，30 天后到期。你可以随时在「网页访问」里撤销。</string>
+    <string name="web_session">浏览器 %1$s</string>
+    <string name="web_expiry">有效期至 %1$s</string>
+    <string name="web_range">可查看 %1$d 位好友的私聊</string>
+    <string name="web_none">当前没有已授权的浏览器。</string>
+    <string name="web_revoke">撤销授权</string>
+    <string name="web_revoke_note">此浏览器将失去访问权限，已提交的任务在服务器继续运行。已下载的文件仍留在对方设备。</string>
+</resources>

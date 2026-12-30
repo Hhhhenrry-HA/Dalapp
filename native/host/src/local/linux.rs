@@ -20,6 +20,7 @@ fn socket(channel: Channel) -> &'static str {
         Channel::Owner => "api.sock",
         Channel::Model => "model.sock",
         Channel::Forward => "forward.sock",
+        Channel::Web => "web.sock",
     }
 }
 
@@ -279,7 +280,7 @@ impl Listener {
         Ok(Self {
             endpoint,
             _root: root,
-            owner: matches!(channel, Channel::Owner),
+            owner: matches!(channel, Channel::Owner | Channel::Web),
         })
     }
 

@@ -1,5 +1,5 @@
 //! Non-interactive local launcher. Input goes through stdin, not the command
-//! line. The resident has no web server, implicit sample account, or shell.
+//! line. Browser access requires explicit phone approval on a private endpoint.
 #![forbid(unsafe_code)]
 use dalapp_host::{
     configure, configure_resource, create, discover_models, identify, local, open, remove,
@@ -159,6 +159,8 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
             let (home, key) = open(root)?;
             json!({"home":home.identity(&key)?, "protocol":PROTOCOL})
         }
+        #[cfg(target_os = "linux")]
+        "web-admin" => return Ok(local::admin_request(root, &input()?)?),
         #[cfg(target_os = "linux")]
         "phone-request" => {
             let message = bounded_input(dalapp_resident::Envelope::MAX_WIRE)?;

@@ -34,6 +34,34 @@ pub struct EntryKey {
     id: String,
 }
 
+/// A reference to the version seen in the file browser, never an OS path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceFile {
+    space: Workspace,
+    entry: EntryKey,
+}
+
+fn permit(db: &Connection, space: &Workspace) -> Result<access::Permit> {
+    let grant = access::project(db, &space.target, &space.project)?;
+    if (grant.item.revision, grant.epoch) != (space.revision, space.epoch) {
+        return Err(Error::Stale);
+    }
+    Ok(grant)
+}
+
+impl WorkspaceFile {
+    pub(crate) fn snapshot(&self, db: &Connection, target: &Target) -> Result<files::File> {
+        if &self.space.target != target {
+            return Err(Error::Denied);
+        }
+        permit(db, &self.space)?;
+        files::unlocked(db, &self.space.project, None)?;
+        let current = tree::file(db, &self.space.project, &self.entry)?;
+        files::load(db, &current.project, &current.id, None)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceRead {
@@ -92,11 +120,7 @@ pub enum WorkspaceAction {
 impl Resources<'_> {
     fn workspace_permit(&self, db: &Connection, space: &Workspace) -> Result<access::Permit> {
         self.authorize(db, &space.target)?;
-        let grant = access::project(db, &space.target, &space.project)?;
-        if (grant.item.revision, grant.epoch) != (space.revision, space.epoch) {
-            return Err(Error::Stale);
-        }
-        Ok(grant)
+        permit(db, space)
     }
 
     fn workspace_grant(&self, db: &Connection, space: &Workspace) -> Result<access::Permit> {

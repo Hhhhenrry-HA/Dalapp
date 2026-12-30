@@ -1,5 +1,14 @@
 //! Per-user Windows and Linux service. The process, not the window, owns the writer.
 
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut text, "{byte:02x}").expect("writing to a string");
+    }
+    text
+}
+
 pub fn error_code(error: dalapp_kernel::Error) -> dalapp_resident::Code {
     match error {
         #[cfg(target_os = "linux")]
@@ -26,6 +35,7 @@ pub mod process;
 pub mod resources;
 #[cfg(any(windows, target_os = "linux"))]
 mod vault;
+pub mod webui;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod workspace;
 #[cfg(windows)]

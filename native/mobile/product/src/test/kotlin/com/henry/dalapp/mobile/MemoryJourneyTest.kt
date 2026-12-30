@@ -160,7 +160,8 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
             }
             respond = { upload ->
                 val body = Json.parseToJsonElement(upload.body).jsonObject
-                val line = body.getValue("messages").jsonArray.last().jsonObject
+                val messages = body.getValue("messages").jsonArray
+                val line = messages.last().jsonObject
                 val text = line.string("content")
                 val toolId = line["tool_call_id"]?.jsonPrimitive?.content
                 when {
@@ -187,8 +188,16 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                         check(evidence in text)
                         reply(if (goal in upload.body) workAnswer else publicAnswer)
                     }
-                    text == goal || publicAsk in text -> tool("skill_read", buildJsonObject { put("id", "report") })
+                    text == goal -> tool("skill_read", buildJsonObject { put("id", "report") })
                     text == follow -> reply("已保留要求")
+                    line.string("role") == "user" && publicAsk in upload.body -> {
+                        val address = Json.parseToJsonElement(text).jsonObject
+                        val post = Json.parseToJsonElement(messages[messages.lastIndex - 1].jsonObject.string("content")).jsonObject
+                        check(address.string("self") == id && address.number("respondTo") == post.number("id"))
+                        check(post.flag("owner") && publicAsk in post.string("text"))
+                        check(privateAsk !in upload.body && goal !in upload.body && workAnswer !in upload.body)
+                        tool("skill_read", buildJsonObject { put("id", "report") })
+                    }
                     else -> error("Unexpected request")
                 }
             }

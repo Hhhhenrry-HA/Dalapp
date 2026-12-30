@@ -30,6 +30,13 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 internal class ProviderJourneyTest : ResidentFixture() {
+    // Both fixture writers supply one line. The preceding instructions belong
+    // to the model, not to the evidence or the dispatch address it returns.
+    private fun JsonObject.singleLineNote(): String {
+        check(string("role") == "user" && string("name") == "summary")
+        return string("content").substringAfterLast('\n')
+    }
+
     private suspend fun PrivateChat.finished(ref: TurnRef, phase: String = "Answered") = withTimeout(10000) {
         val end = frames(ref).last()
         assertEquals(phase, end.phase)
@@ -121,7 +128,12 @@ internal class ProviderJourneyTest : ResidentFixture() {
                         val report = Json.parseToJsonElement(last.string("content")).jsonObject
                         reply("汇总：" + report.getValue("recent").jsonArray.single().jsonObject.string("text"))
                     }
-                    else -> reply(last.string("content"))
+                    last["name"]?.jsonPrimitive?.content == "summary" -> {
+                        val note = last.singleLineNote()
+                        check(note == finding)
+                        reply(note)
+                    }
+                    else -> error("Unexpected worker request")
                 }
             }
             val chat = bridge.chat
@@ -315,7 +327,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
                         last["tool_call_id"]?.jsonPrimitive?.content == "call-spawn_agent" -> tool("file_read", file)
                     last["name"]?.jsonPrimitive?.content == "summary" -> {
                         if (history.any { it["content"]?.jsonPrimitive?.content == question }) {
-                            val note = Json.parseToJsonElement(last.string("content")).jsonObject
+                            val note = Json.parseToJsonElement(last.singleLineNote()).jsonObject
                             tool("wait_agent", note.getValue("assignments").jsonArray.single().jsonObject)
                         } else reply(result)
                     }

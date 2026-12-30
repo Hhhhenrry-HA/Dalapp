@@ -197,7 +197,7 @@ internal class AndroidJourneyTest : OriginalScreenJourney() {
             }
             screen(resident) {
                 button("海风")
-                icon(getString(R.string.context_measured_percent, 0))
+                icon(getString(R.string.context_usage_unavailable))
                 click { it.getOrNull(SemanticsActions.OnClick)?.label == getString(R.string.composer_switch_model) }
                 button(selected.modelId)
                 await { h.selection(id).record == selected.id }

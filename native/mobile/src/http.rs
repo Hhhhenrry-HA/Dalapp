@@ -126,11 +126,11 @@ impl JavaHttp {
 
         // Anonymous pages and DNS have already selected and validated the
         // actual address. They use the raw channel but share the dispatch check.
-        let (route, selection) = if let Some(network) = self.network.as_deref() {
+        let (route, selection) = if let Some(network) = self.network.as_ref() {
             let epoch = network.route_epoch().map_err(|_| Dispatch::NotSent)?;
             (
                 network.proxy(req.url, req.proxy, req.cancel)?,
-                Some((network, epoch)),
+                Some((network.as_ref(), epoch)),
             )
         } else {
             (req.proxy.map(str::to_string), selected)

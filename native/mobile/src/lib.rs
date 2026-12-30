@@ -24,6 +24,16 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, RwLock},
 };
 
+fn fingerprint(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(text.as_bytes()) {
+        write!(out, "{byte:02x}").expect("writing into String");
+    }
+    out
+}
+
 struct Forwarder {
     token: GlobalRef,
     credential: Credential,

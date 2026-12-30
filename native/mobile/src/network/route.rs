@@ -15,16 +15,10 @@ struct Rules {
     blocks: Vec<(u128, u32, bool)>,
 }
 static RULES: LazyLock<Option<Rules>> = LazyLock::new(|| {
-    use sha2::{Digest, Sha256};
     let domains = include_str!("../../../../app/src/main/assets/china-rules/domains.txt");
     let prefixes = include_str!("../../../../app/src/main/assets/china-rules/cidr.txt");
     // Pin the canonical, LF-normalized snapshots, not a partial list.
-    let signature = |text: &str| {
-        format!(
-            "{:x}",
-            Sha256::digest(text.replace("\r\n", "\n").as_bytes())
-        )
-    };
+    let signature = |text: &str| crate::fingerprint(&text.replace("\r\n", "\n"));
     if signature(domains) != "4da5aadbd4b50dda93443018650a8cdfc4fa1a03063826f3dc3d51a013da4c87"
         || signature(prefixes) != "d4e42235fe50d2ee20ed60522776d99ad055ae4175a5ee485720214ed645bfe9"
     {

@@ -519,10 +519,7 @@ impl Home {
              WHERE f.id=?1 AND r.assistant=?2 AND r.scope=(?3 IS NOT NULL)
              AND length(f.bytes)>=?4-1",
             )?
-            .query_row(
-                params![id, target.assistant, thread, start],
-                |r| r.get(0),
-            )
+            .query_row(params![id, target.assistant, thread, start], |r| r.get(0))
             .optional()?
             .ok_or(Error::Missing)?;
         if thread.is_some() && crate::channels::work_thread(db, run)? != thread {

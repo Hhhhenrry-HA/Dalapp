@@ -6,6 +6,7 @@ mod ssh;
 use crate::{
     Bridge,
     assembly::{load_bytes, stage},
+    fingerprint,
     network::Network,
 };
 use dalapp_kernel::{
@@ -297,16 +298,6 @@ impl ResourceHost for Devices {
         lines.push(json!({"tool":tool.name,"outcome":outcome}));
         result
     }
-}
-
-fn fingerprint(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-    let mut out = String::with_capacity(64);
-    for byte in Sha256::digest(text.as_bytes()) {
-        write!(out, "{byte:02x}").expect("writing into String");
-    }
-    out
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {

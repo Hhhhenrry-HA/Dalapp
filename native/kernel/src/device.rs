@@ -4,6 +4,9 @@ use rusqlite::{Connection, OpenFlags};
 mod appearance;
 pub use appearance::{Appearance, Display};
 
+pub(crate) const DB: &str = "device.sqlite";
+pub(crate) const PORTRAITS: &str = "portraits";
+
 impl Inner {
     pub fn device(&mut self, home: &Home) -> Result<&mut Connection> {
         if self.device.is_none() {
@@ -15,7 +18,7 @@ impl Inner {
 
 fn open(home: &Home, primary: &Connection) -> Result<Connection> {
     let db = Connection::open_with_flags(
-        home.root.join("device.sqlite"),
+        home.root.join(DB),
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,

@@ -1123,10 +1123,14 @@ fn background_and_private_chat_keep_the_same_explicit_summary_service() -> Resul
     assert_eq!(chat.load(Ordering::SeqCst), 0);
     request["compaction"]["record"] = json!("notes");
     let run = admitted(&s, &request);
-    status(&s, &t, run, "Answered");
-    let id = ok(&s, json!({"action":"work_list","target":t,"limit":1}))[0]["id"]
-        .as_i64()
-        .unwrap();
+    // Observe the actual dispatch and the worker before checking collection.
+    // Polling only the waiting parent hides the failed step and its receipts.
+    let work = until(
+        || ok(&s, json!({"action":"work_list","target":t,"limit":1})),
+        |list| list[0]["id"].is_i64(),
+    );
+    let id = work[0]["id"].as_i64().unwrap();
+    assert_eq!(work[0]["run"], id);
     let worker = status(&s, &t, id, "Answered");
     let n = writer.load(Ordering::SeqCst);
     assert!(n > 1);

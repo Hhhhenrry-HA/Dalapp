@@ -2,13 +2,10 @@
 use crate::{
     Credential, Home, Receipt, Result, Submission,
     chat::{Preset, Service},
+    home::clean_sample as clean,
 };
 use rusqlite::params;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{fs, path::PathBuf, time::Instant};
 mod coding;
 mod idle;
 
@@ -36,20 +33,6 @@ fn fixture() -> Result<(PathBuf, Credential, Home, crate::Target)> {
     )?;
     home.select_model(&key, &t, 0, "local", "sim")?;
     Ok((root, key, home, t))
-}
-
-fn clean(root: &Path) -> Result<()> {
-    for file in [crate::home::DB, "writer.lock", "device.sqlite"] {
-        let path = root.join(file);
-        if path.try_exists()? {
-            fs::remove_file(path)?;
-        }
-    }
-    for folder in [crate::archive::SOURCES, crate::archive::OBJECTS] {
-        fs::remove_dir(root.join(folder))?;
-    }
-    fs::remove_dir(root)?;
-    Ok(())
 }
 
 #[test]

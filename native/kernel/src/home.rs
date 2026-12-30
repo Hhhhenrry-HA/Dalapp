@@ -47,6 +47,26 @@ pub(crate) fn interrupt_runs(db: &Connection) -> Result<()> {
 }
 const LOCK: &str = "writer.lock";
 
+// Remove only the empty sample layout; unexpected files must fail the test.
+#[cfg(test)]
+pub(crate) fn clean_sample(root: &Path) -> Result<()> {
+    for file in [DB, LOCK, crate::device::DB] {
+        let path = root.join(file);
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    let portraits = root.join(crate::device::PORTRAITS);
+    if portraits.try_exists()? {
+        fs::remove_dir(portraits)?;
+    }
+    for folder in [archive::SOURCES, archive::OBJECTS] {
+        fs::remove_dir(root.join(folder))?;
+    }
+    fs::remove_dir(root)?;
+    Ok(())
+}
+
 pub(crate) struct Inner {
     pub db: Connection,
     pub device: Option<Connection>,

@@ -192,15 +192,5 @@ fn only_committed_prefixes_survive_restart_and_undo_checks_versions() -> Result<
             .exists([])?
     );
     drop(h);
-    for name in [crate::home::DB, "writer.lock", "device.sqlite"] {
-        let path = root.join(name);
-        if path.try_exists()? {
-            std::fs::remove_file(path)?;
-        }
-    }
-    for name in [crate::archive::SOURCES, crate::archive::OBJECTS] {
-        std::fs::remove_dir(root.join(name))?;
-    }
-    std::fs::remove_dir(root)?;
-    Ok(())
+    crate::home::clean_sample(&root)
 }

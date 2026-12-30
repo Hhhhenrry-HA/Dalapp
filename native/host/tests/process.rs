@@ -44,6 +44,7 @@ fn registered_worker() -> io::Result<()> {
         }
         "stdin_echo" => {
             use io::Read;
+            fs::File::create_new("started")?;
             let mut buf = Vec::new();
             io::stdin().lock().read_to_end(&mut buf)?;
             let mut out = io::stdout().lock();
@@ -246,8 +247,8 @@ fn stdin_input_is_piped_when_enabled_and_rejected_when_disabled() -> dalapp_kern
         Credential, Home, Phase, Receipt, Submission,
         chat::{ChatModel, Delta, Preset, Runtime, Service, ToolCall, Turn},
         resources::{
-            Audience, Control, Decision, Item, Kind, Outcome, Request, ResourceHost, Resources,
-            Review,
+            Audience, Control, Decision, Effect, Item, Kind, Outcome, Request, ResourceHost,
+            Resources, Review,
         },
     };
     use serde_json::json;
@@ -291,10 +292,12 @@ fn stdin_input_is_piped_when_enabled_and_rejected_when_disabled() -> dalapp_kern
         worker(&work, "stdin_echo")?,
         Duration::from_secs(6),
     )?;
+    let disabled = dir.path().join("disabled");
+    fs::create_dir(&disabled)?;
     commands.register(
         cmd_no.clone(),
         &project,
-        worker(&work, "stdin_echo")?,
+        worker(&disabled, "stdin_echo")?,
         Duration::from_secs(6),
     )?;
 
@@ -318,7 +321,7 @@ fn stdin_input_is_piped_when_enabled_and_rejected_when_disabled() -> dalapp_kern
     }
     struct EchoModel(
         std::sync::Mutex<Vec<Turn>>,
-        std::sync::Mutex<Option<String>>,
+        std::sync::Mutex<Option<serde_json::Value>>,
     );
     impl ChatModel for EchoModel {
         fn generate(
@@ -328,10 +331,7 @@ fn stdin_input_is_piped_when_enabled_and_rejected_when_disabled() -> dalapp_kern
             _: &mut dyn FnMut(Delta) -> bool,
         ) -> dalapp_kernel::Result<Turn> {
             if let Some(dalapp_kernel::chat::Message::Tool { value, .. }) = req.messages.last() {
-                *self.1.lock().unwrap() = value
-                    .get("stdout")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
+                *self.1.lock().unwrap() = Some(value.clone());
             }
             Ok(self.0.lock().unwrap().remove(0))
         }
@@ -389,9 +389,11 @@ fn stdin_input_is_piped_when_enabled_and_rejected_when_disabled() -> dalapp_kern
             .1
             .lock()
             .unwrap()
-            .as_deref()
+            .as_ref()
+            .and_then(|v| v["stdout"].as_str())
             .is_some_and(|out| out.contains("ECHO:immutable-file-snapshot-42"))
     );
+    assert!(work.join("started").is_file());
 
     // 2. Command registered WITHOUT input returns NotSent (refused, never spawns) when input is passed!
     let Receipt::Admitted { run: run2 } = home.submit(
@@ -408,26 +410,44 @@ fn stdin_input_is_piped_when_enabled_and_rejected_when_disabled() -> dalapp_kern
     };
     resources.route(&target, run2, Audience::Private)?;
     let model2 = EchoModel(
-        std::sync::Mutex::new(vec![Turn {
-            receipt: "t3".into(),
-            text: String::new(),
-            reasoning: None,
-            calls: vec![ToolCall {
-                id: "c2".into(),
-                name: "command".into(),
-                arguments: json!({
-                    "service": cmd_no.id,
-                    "project": project.id,
-                    "input": file.id,
-                    "arguments": []
-                }),
-            }],
-        }]),
+        std::sync::Mutex::new(vec![
+            Turn {
+                receipt: "t3".into(),
+                text: String::new(),
+                reasoning: None,
+                calls: vec![ToolCall {
+                    id: "c2".into(),
+                    name: "command".into(),
+                    arguments: json!({
+                        "service": cmd_no.id,
+                        "project": project.id,
+                        "input": file.id,
+                        "arguments": []
+                    }),
+                }],
+            },
+            Turn {
+                receipt: "t4".into(),
+                text: "not sent".into(),
+                reasoning: None,
+                calls: vec![],
+            },
+        ]),
         std::sync::Mutex::new(None),
     );
-    assert!(matches!(
-        home.converse(run2, &Runtime::new("svc", &model2).with_tools(&resources)),
-        Err(dalapp_kernel::Error::Denied)
-    ));
+    assert_eq!(
+        home.converse(run2, &Runtime::new("svc", &model2).with_tools(&resources))?,
+        Phase::Answered
+    );
+    assert!(!disabled.join("started").exists());
+    assert_eq!(
+        *model2.1.lock().unwrap(),
+        Some(json!({"ok":false,"error":"tool_not_sent","sent":false}))
+    );
+    let ops = home.operations(&key, run2)?;
+    assert_eq!(ops.len(), 3);
+    let rejected = resources.action(&ops[1].id)?;
+    assert_eq!(rejected.state, Effect::Failed);
+    assert!(rejected.receipt.is_none());
     Ok(())
 }

@@ -3,7 +3,7 @@ use dalapp_host::commands::Commands;
 use dalapp_kernel::{
     Credential, Home, Result,
     chat::{Preset, Service},
-    resources::{Kind, ResourceHost, Resources},
+    resources::{Effect, Kind, ResourceHost, Resources},
 };
 use dalapp_resident::{PROTOCOL, Ports, Protocol, Resident};
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ fn only_the_registered_project_and_empty_arguments_can_run_after_approval() -> R
     fs::create_dir(&live_work)?;
     let marker = work.join("completed");
     let owner = Credential::issue()?;
+    let reopen = Credential::restore(*owner.key_bytes());
     let home = Home::create(&dir.path().join("home"), &owner)?;
     let target = home.create_assistant(&owner, "A")?;
     home.register_service(
@@ -79,12 +80,23 @@ fn only_the_registered_project_and_empty_arguments_can_run_after_approval() -> R
         let last=request["messages"].as_array().unwrap().last().unwrap();
         let (delta,finish)=if last["role"]=="tool" {
             let result:Value=serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
-            assert_eq!(result["code"],0);
-            let stdout=result["stdout"].as_str().unwrap();
-            let stderr=result["stderr"].as_str().unwrap();
-            assert!(stdout.contains(&"O".repeat(NORMAL_BYTES)));
-            assert!(!stdout.contains("EEEE"));
-            assert_eq!(stderr,"E".repeat(NORMAL_BYTES));
+            let question = request["messages"].as_array().unwrap().iter()
+                .find(|m| m["role"] == "user").unwrap();
+            match question["content"].as_str().unwrap() {
+                "other" | "args" =>
+                    assert_eq!(result,json!({"ok":false,"error":"tool_not_sent","sent":false})),
+                "overflow" =>
+                    assert_eq!(result,json!({"ok":false,"error":"tool_failed","sent":true,"retryable":false})),
+                "approved" => {
+                    assert_eq!(result["code"],0);
+                    let stdout=result["stdout"].as_str().unwrap();
+                    let stderr=result["stderr"].as_str().unwrap();
+                    assert!(stdout.contains(&"O".repeat(NORMAL_BYTES)));
+                    assert!(!stdout.contains("EEEE"));
+                    assert_eq!(stderr,"E".repeat(NORMAL_BYTES));
+                }
+                other => panic!("unexpected response for {other}"),
+            }
             (json!({"content":"ok"}),"stop")
         } else {
             let case=last["content"].as_str().unwrap();
@@ -110,6 +122,7 @@ fn only_the_registered_project_and_empty_arguments_can_run_after_approval() -> R
         let reply = exchange(intent);
         reply.get("ok").unwrap_or_else(|| panic!("{reply}")).clone()
     };
+    let mut failed = Vec::new();
     for case in ["other", "args", "deny", "overflow", "live", "approved"] {
         let m = call(json!({"action":"models","target":target}));
         let send = json!({
@@ -169,10 +182,21 @@ fn only_the_registered_project_and_empty_arguments_can_run_after_approval() -> R
                 assert_eq!(status["operations"][1]["outcome"], "Confirmed");
                 assert!(marker.exists());
             }
-            "overflow" => {
-                assert_eq!(status["phase"], "Failed");
-                assert_eq!(status["operations"][1]["outcome"], "Failed");
-                assert!(overflow_work.join("completed").is_file());
+            "other" | "args" | "overflow" => {
+                // The assistant got the failure and finished the conversation.
+                // Check the failed action itself after reopening the database.
+                assert_eq!(status["phase"], "Answered", "{status}");
+                assert_eq!(status["operations"].as_array().unwrap().len(), 3);
+                assert_eq!(status["operations"][1]["id"], pending["operation"]);
+                failed.push((
+                    pending["operation"].as_str().unwrap().to_owned(),
+                    case == "overflow",
+                ));
+                assert_eq!(
+                    overflow_work.join("completed").is_file(),
+                    case == "overflow"
+                );
+                assert!(!marker.exists());
             }
             "live" => {
                 assert_eq!(status["phase"], "Stopped");
@@ -186,5 +210,14 @@ fn only_the_registered_project_and_empty_arguments_can_run_after_approval() -> R
             }
         }
     }
-    resident.close()
+    resident.close()?;
+    let home = Home::open(&dir.path().join("home"), &reopen)?;
+    let commands = Commands::default();
+    let resources = Resources::new(&home, &reopen, &commands);
+    for (op, sent) in failed {
+        let action = resources.action(&op)?;
+        assert_eq!(action.state, Effect::Failed);
+        assert_eq!(action.receipt.as_deref(), sent.then_some(op.as_str()));
+    }
+    Ok(())
 }

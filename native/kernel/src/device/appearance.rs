@@ -52,7 +52,7 @@ pub(super) fn retire_unused(home: &Home, db: &Connection, opening: bool) -> Resu
         .avatars
         .into_values()
         .collect::<std::collections::HashSet<_>>();
-    let dir = home.root.join("portraits");
+    let dir = home.root.join(super::PORTRAITS);
     if !dir.try_exists()? {
         fs::create_dir(&dir)?;
     }
@@ -151,7 +151,7 @@ impl Home {
             if !valid_id(id) {
                 return Err(Error::Invalid);
             }
-            let dir = self.root.join("portraits");
+            let dir = self.root.join(super::PORTRAITS);
             archive::require(&dir, true)?;
             let source = dir.join(format!("self-{id}.part"));
             let destination = dir.join(format!("self-{id}.png"));

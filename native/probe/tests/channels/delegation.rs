@@ -150,6 +150,13 @@ fn receipt_before_dispatch_uses_the_workers_own_model_and_only_the_issuer_can_co
         Some("RETURNED")
     );
     assert!(h.claim_followup(k, source).is_err());
+    // The owner's later turn has its own notification in the original
+    // thread. It must never issue another return to the delegating assistant.
+    let notices = h.channel_notices(k, false)?;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].run, later);
+    assert_eq!(notices[0].kind, NoticeKind::Work { thread: worker });
+    assert!(notices[0].system);
     assert!(h.channel_notices(k, false)?.is_empty());
     h.delete_handoffs(k, source)?;
     assert!(h.handoff(k, &l.a, first.id).is_err());

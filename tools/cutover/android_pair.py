@@ -151,6 +151,18 @@ def compile_status(package):
     return sorted(set(re.findall(r"\[status=([\w-]+)]\s+\[reason=([\w-]+)]", data)))
 
 
+def install_diagnostics(package):
+    # Only ART flags about this APK, before its first launch. Drop log text and paths.
+    log = shell("logcat", "-d", "-b", "system", "-b", "main", "-t", "2000", "-v", "brief")
+    flags = set()
+    for line in log.splitlines():
+        if re.search(re.escape(package) + r"(?![\w.])", line) and re.search(r"dexopt|artd|dex2oat", line, re.I):
+            flags.update(re.findall(
+                r"(?i)\b(?:(?:compilerFilter|compiler-filter|reason|status|result|flags)[=: ]+"
+                r"[\w-]+|cancelled|skipped|failed|error|aborted|timeout)\b", line))
+    return sorted(flags)
+
+
 def measure_home(packages, samples, navigation):
     for turn in range(6):
         order = packages if turn % 2 == 0 else reversed(packages)
@@ -337,13 +349,18 @@ def accept():
               "abi": shell("getprop", "ro.product.cpu.abi"), "packages": {}}
     previous_package = "com.henry.dalapp"
     candidate_package = previous_package + ".localcandidate"
-    for package, apk, source in ((previous_package, old, old),
-                                 (candidate_package, current, unsigned)):
+    # Check both IDs before installing either; the candidate ID extends the previous one.
+    require(not shell("pm", "list", "packages", previous_package), "fresh guest required")
+    installs = ((candidate_package, current, unsigned), (previous_package, old, old))
+    result["install_order"] = [package for package, _, _ in installs]
+    for package, apk, source in installs:
         report = {"sha256": digest(source), "bytes": source.stat().st_size, "samples": []}
         result["packages"][package] = report
         try:
-            require(not shell("pm", "list", "packages", package), "fresh guest required")
+            started = time.monotonic_ns()
             adb("install", "-g", str(apk), timeout=150)
+            report["install_ms"] = (time.monotonic_ns() - started) // 1_000_000
+            report["install_flags"] = install_diagnostics(package)
             report["free_data_kib"] = int(shell("df", "-k", "/data").splitlines()[-1].split()[3])
             report["art_at_install"] = compile_status(package)
             exercise(package, report)

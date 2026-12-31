@@ -82,6 +82,9 @@ def control(package, label, scroll=False):
         area = None
         visible.clear()
         for node in tree.iter("node"):
+            for name, text in labels().items():
+                if name.startswith("upgrade37_") and text == node.get("text"):
+                    visible.add(name)
             visible.add(node.get("package", "") + "/" + node.get("class", "").rsplit(".", 1)[-1])
             if node.get("package") != package or node.get("enabled") != "true":
                 continue
@@ -395,12 +398,28 @@ def handover(package, root, old):
     return {"upgrade": True, "original": True, "backup": True, "reopened": True}
 
 
+def diagnostic(root, old):
+    # Disposable VM, previously measured public fixture only.
+    wait_ready()
+    package = "com.henry.dalapp"
+    install(old,package)
+    launch(package)
+    control(package,labels()["home_me"])
+    try:
+        print(handover(package, root, old))
+    except Exception:
+        print(shell("ls", "-lRZ", "/data/user/0/com.henry.dalapp/no_backup/dalapp-mobile"))
+        print(shell("ls","-lZ","/data/user/0/com.henry.dalapp/databases"))
+        print(shell("logcat","-d","-t","600","|","grep","-iE", "'sqlite|avc:|dalapp.mobile|exception'","|","tail","-45"))
+        raise
+
+
 def accept():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
             (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" or
              os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main") and
-            os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck"), "disposable VM only")
+            os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck","android-handover"), "disposable VM only")
     root = Path(os.environ["RUNNER_TEMP"])
     old = root / "previous.apk"
     unsigned = Path(os.environ["CANDIDATE_APK"])
@@ -408,6 +427,8 @@ def accept():
     require(digest(old) == os.environ["PREVIOUS_SHA"] and
             digest(unsigned) == json.loads(os.environ["DALAPP_MOBILE_REPORT"])["apk"]["sha256"],
             "APK payload mismatch")
+    if os.environ["DALAPP_VERIFY_TARGET"] == "android-handover":
+        return diagnostic(root, old)
     wait_ready()
     result = {"revision": os.environ["DALAPP_PRODUCT_SHA"], "inspection": os.environ["GITHUB_SHA"],
               "sdk": shell("getprop", "ro.build.version.sdk"),

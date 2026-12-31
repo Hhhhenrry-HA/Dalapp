@@ -91,7 +91,7 @@ if ($Cloud) {
     $Gradle = $localGradle[0].FullName
 }
 $toolsDir = (Resolve-Path -LiteralPath (Join-Path $Sdk "build-tools/$Tools")).Path
-$expectedSymbols = 'start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
+$expectedSymbols = 'upgrade37','start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
 $expectedSymbols += 'speech','portraits','documentText'
 $abis = $platform.Targets
 

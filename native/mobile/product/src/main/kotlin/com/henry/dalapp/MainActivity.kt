@@ -68,7 +68,9 @@ class MainActivity : ComponentActivity() {
         else setIntent(android.content.Intent(this, MainActivity::class.java))
         setContent {
             val entry = incoming.head
-            Dalapp(app.resident, entry = entry) { if (entry != null) incoming.finish(entry) }
+            UpgradeGate(app) {
+                Dalapp(app.resident, entry = entry) { if (entry != null) incoming.finish(entry) }
+            }
         }
     }
 }

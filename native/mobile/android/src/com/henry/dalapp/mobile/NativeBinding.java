@@ -19,6 +19,8 @@ final class NativeBinding {
     }
 
     static native long start(byte[] home, byte[] owner, boolean create, ServiceConnections connections);
+    static native byte[] upgrade37(byte[] home, byte[] owner, byte[] databases, byte[] files,
+            ServiceConnections connections, ServiceConnections.Writer writer);
     static native long startWith(byte[] home, byte[] owner, boolean create, ServiceConnections connections,
             ServiceConnections resources, HttpChannel httpChannel);
     static native long startBound(byte[] home, byte[] owner, ModelBinding binding);

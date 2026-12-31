@@ -1,0 +1,269 @@
+//! Only private owner/assistant exchanges become model history. Historic tool
+//! requests, approvals and receipts must never become new dispatches.
+use super::{Connection, Error, Report, Result, parse};
+use crate::{Phase, chat::attachments, resources::encode_image};
+use rusqlite::params;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileRef {
+    id: String,
+    name: String,
+    mime_type: String,
+    local_path: String,
+    kind: Option<String>,
+    #[serde(default)]
+    size_bytes: usize,
+}
+#[derive(Deserialize)]
+struct Thought {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Message {
+    id: String,
+    role: String,
+    created_at: i64,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    attachments: Vec<FileRef>,
+    #[serde(default)]
+    thoughts: Vec<Thought>,
+    #[serde(default)]
+    is_error: bool,
+    #[serde(default)]
+    requires_review: bool,
+}
+
+enum Origin<'a> {
+    Phone(&'a Path),
+    Host(&'a Connection, &'a str),
+}
+
+impl Origin<'_> {
+    fn bytes(&self, file: &FileRef) -> Result<Vec<u8>> {
+        if file.size_bytes > attachments::MAX_BYTES || !attachments::valid_id(&file.id) {
+            return Err(Error::Content);
+        }
+        let bytes = match self {
+            Self::Phone(root) => {
+                let (_, name) = file
+                    .local_path
+                    .rsplit_once("/attachments/")
+                    .ok_or(Error::Denied)?;
+                if !crate::resources::files::path_ok(name) {
+                    return Err(Error::Denied);
+                }
+                let path = root.join("attachments").join(name);
+                if fs::metadata(&path)?.len() > attachments::MAX_BYTES as u64 {
+                    return Err(Error::Content);
+                }
+                fs::read(path)?
+            }
+            Self::Host(old, owner) => media(old, owner, file)?,
+        };
+        if file.size_bytes != 0 && file.size_bytes != bytes.len() {
+            return Err(Error::Content);
+        }
+        Ok(bytes)
+    }
+}
+
+fn media(old: &Connection, owner: &str, file: &FileRef) -> Result<Vec<u8>> {
+    if !file.local_path.is_empty() {
+        return Err(Error::Denied);
+    }
+    let (size, hash): (i64, String) = old.query_row(
+        "SELECT size,digest FROM generated_media WHERE owner=? AND id=? AND receipt IS NOT NULL",
+        params![owner, file.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if size < 1 || size as usize != file.size_bytes {
+        return Err(Error::Content);
+    }
+    let mut stmt = old.prepare(
+        "SELECT start,data FROM generated_media_block WHERE owner=? AND media_id=? ORDER BY start",
+    )?;
+    let mut rows = stmt.query(params![owner, file.id])?;
+    let mut bytes = Vec::with_capacity(file.size_bytes);
+    while let Some(row) = rows.next()? {
+        let block = row.get_ref(1)?.as_blob().map_err(|_| Error::Content)?;
+        if row.get::<_, i64>(0)? != bytes.len() as i64
+            || block.len() > file.size_bytes - bytes.len()
+        {
+            return Err(Error::Content);
+        }
+        bytes.extend_from_slice(block);
+    }
+    if bytes.len() != file.size_bytes || encode_image(&Sha256::digest(&bytes)) != hash {
+        return Err(Error::Content);
+    }
+    Ok(bytes)
+}
+
+struct Journal<'a> {
+    db: &'a Connection,
+    source: Origin<'a>,
+    id: &'a str,
+    latest: Option<(i64, i64)>,
+    report: &'a mut Report,
+}
+
+impl Journal<'_> {
+    fn files(
+        &mut self,
+        files: &[FileRef],
+        question: Option<i64>,
+        answer: Option<i64>,
+    ) -> Result<()> {
+        for file in files {
+            let bytes = self.source.bytes(file)?;
+            let kind = file.kind.as_deref().unwrap_or("BINARY");
+            if !matches!(kind, "BINARY" | "TEXT_DOCUMENT" | "IMAGE")
+                || file.name.trim().is_empty()
+                || file.mime_type.is_empty()
+            {
+                return Err(Error::Content);
+            }
+            // An old file can occur in more than one turn. New rows belong
+            // to exactly one receipt, even when their contents are identical.
+            let mut key = file.id.clone();
+            if self
+                .db
+                .prepare("SELECT 1 FROM chat_attachments WHERE id=?")?
+                .exists([&key])?
+            {
+                key = crate::unique()?;
+                for i in [20, 16, 12, 8] {
+                    key.insert(i, '-')
+                }
+            }
+            self.db.execute("INSERT INTO chat_attachments(id,question,export_run,ordinal,name,mime,kind,sha256,bytes)
+                SELECT ?1,?2,?3,count(*),?4,?5,?6,?7,?8 FROM chat_attachments WHERE question=?2 OR export_run=?3",
+                params![key,question,answer,file.name,file.mime_type,kind,crate::digest(&bytes),bytes])?;
+            self.report.attachments += 1;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, msg: Message) -> Result<()> {
+        match msg.role.as_str() {
+            "USER" => {
+                self.db.execute(
+                    "INSERT INTO runs(assistant,origin,request,policy,phase)
+                    SELECT ?1,id,?2,1,?3 FROM grants WHERE scope='owner'",
+                    params![
+                        self.id,
+                        format!("v37:{}:{}", self.id, msg.id),
+                        Phase::Interrupted
+                    ],
+                )?;
+                let run = self.db.last_insert_rowid();
+                self.db.execute("INSERT INTO chat_turns(run,root,selection,service,model) VALUES(?1,?1,0,'','')",[run])?;
+                self.db.execute(
+                    "INSERT INTO messages(assistant,run,content,created_ms) VALUES(?,?,?,?)",
+                    params![self.id, run, msg.content, msg.created_at],
+                )?;
+                let seq = self.db.last_insert_rowid();
+                self.latest = Some((run, seq));
+                self.report.questions += 1;
+                self.files(&msg.attachments, Some(seq), None)?;
+            }
+            "ASSISTANT" if !msg.is_error && !msg.requires_review => {
+                if msg.content.is_empty() && msg.attachments.is_empty() {
+                    return Ok(());
+                }
+                let (run, _) = self.latest.ok_or(Error::Content)?;
+                let thoughts = msg
+                    .thoughts
+                    .into_iter()
+                    .map(|s| s.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if self.db.execute(
+                    "UPDATE runs SET phase=? WHERE id=? AND phase=?",
+                    params![Phase::Answered, run, Phase::Interrupted],
+                )? == 1
+                {
+                    self.report.answers += 1
+                }
+                self.db.execute("INSERT INTO chat_answers(run,created_ms,text,reasoning) VALUES(?,?,?,nullif(?,''))
+                    ON CONFLICT(run) DO UPDATE SET text=concat_ws(char(10),nullif(text,''),excluded.text),
+                    reasoning=nullif(concat_ws(char(10),reasoning,excluded.reasoning),''),created_ms=excluded.created_ms",
+                    params![run,msg.created_at,msg.content,thoughts])?;
+                self.files(&msg.attachments, None, Some(run))?;
+            }
+            "TOOL" | "NOTICE" | "CHECKPOINT" | "ASSISTANT" => {}
+            _ => return Err(Error::Content),
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn phone(
+    old: &Connection,
+    db: &Connection,
+    root: &Path,
+    owner: &str,
+    id: &str,
+    report: &mut Report,
+) -> Result<()> {
+    let mut journal = Journal {
+        db,
+        source: Origin::Phone(root),
+        id,
+        latest: None,
+        report,
+    };
+    let mut stmt = old.prepare(
+        "SELECT id,role,content,createdAt,attachmentsJson,thoughtsJson,isError,requiresReview
+        FROM messages WHERE conversationId=? ORDER BY position",
+    )?;
+    let mut rows = stmt.query([owner])?;
+    while let Some(row) = rows.next()? {
+        journal.push(Message {
+            id: row.get(0)?,
+            role: row.get(1)?,
+            content: row.get(2)?,
+            created_at: row.get(3)?,
+            attachments: parse(&row.get::<_, String>(4)?)?,
+            thoughts: parse(&row.get::<_, String>(5)?)?,
+            is_error: row.get(6)?,
+            requires_review: row.get(7)?,
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn host(
+    old: &Connection,
+    db: &Connection,
+    owner: &str,
+    id: &str,
+    report: &mut Report,
+) -> Result<()> {
+    let mut journal = Journal {
+        db,
+        source: Origin::Host(old, owner),
+        id,
+        latest: None,
+        report,
+    };
+    let mut stmt =
+        old.prepare("SELECT id,body FROM messages WHERE owner=? AND journal='' ORDER BY seq")?;
+    let mut rows = stmt.query([owner])?;
+    while let Some(row) = rows.next()? {
+        let msg: Message = parse(&row.get::<_, String>(1)?)?;
+        if msg.id != row.get::<_, String>(0)? {
+            return Err(Error::Content);
+        }
+        journal.push(msg)?;
+    }
+    Ok(())
+}

@@ -226,7 +226,7 @@ def single():
         action, secret = req["method"], req.get("secret")
         payload = None
         if action in ("install", "upgrade"):
-            hostctl.old_host_absent(user)
+            hostctl.previous(user)
             payload = upload(req["manifest"])
             hostctl.ensure(user, layout.INSTALL)
         # A closed SSH session must not interrupt a committed switch or
@@ -234,7 +234,7 @@ def single():
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         if not os.path.lexists(user / layout.INSTALL):
             r.require(action == "inspect", "CHANGED")
-            hostctl.old_host_absent(user)
+            hostctl.previous(user)
             result = inspect(user, None)
         else:
             with hostctl.management_lock(user):

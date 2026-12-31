@@ -1,0 +1,13 @@
+<resources>
+    <string name="upgrade37_title">正在搬入原有资料</string>
+    <string name="upgrade37_work">正在这台手机上备份并核对资料。聊天和文件较多时会久一些，请保持电量充足。</string>
+    <string name="upgrade37_error">资料暂时打不开</string>
+    <string name="upgrade37_retry">原资料已保留。请检查手机剩余空间并解锁手机，然后重试。仍然失败时请保留应用和数据。</string>
+    <string name="upgrade37_invalid">有资料缺失或无法读取。原件已保留，请勿卸载应用或清除数据。补回缺失资料后可重试。</string>
+    <string name="upgrade37_done">原有资料已搬入</string>
+    <string name="upgrade37_check">请核对助手、聊天和工作区。原资料和备份仍在这台手机上。设备连接和工具需要重新授权。</string>
+    <string name="upgrade37_count">%1$d 位助手 · %2$d 条提问 · %3$d 个附件 · %4$d 份工作区文件</string>
+    <string name="upgrade37_keys">请在模型服务里重新填写密钥：%1$s</string>
+    <string name="upgrade37_continue">打开应用</string>
+    <string name="upgrade37_again">重试</string>
+</resources>

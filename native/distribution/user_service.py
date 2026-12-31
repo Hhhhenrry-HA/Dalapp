@@ -28,8 +28,8 @@ def properties(unit=layout.UNIT):
     return info
 
 
-def control(action):
-    args = [] if action == "daemon-reload" else [layout.UNIT]
+def control(action, unit=layout.UNIT):
+    args = [] if action == "daemon-reload" else [unit]
     return invoke(action, MANAGER, "--user", "--no-pager", "--no-ask-password", action, *args, timeout=150)
 
 

@@ -18,19 +18,7 @@ import kotlinx.serialization.json.*
 
 // One application lifetime. Screens never own or close a JNI handle.
 class AndroidResident internal constructor(factory: () -> PhoneHome) {
-    constructor(app: Application) : this({
-        val base = File(app.noBackupFilesDir, "dalapp-mobile")
-        val owner = OwnerVault(base)
-        val create = OwnerVault.absent(base)
-        val vault = ConnectionVault(base)
-        val resources = ConnectionVault(base, "resources", "dalapp.mobile.resources.v1")
-        PhoneHome(
-            File(base, "home"), if (create) owner.create() else owner.open(), create,
-            ProfileSlots(vault, vault::save, vault::discard, vault::forgetBoth), resources,
-            if (app.checkSelfPermission(android.Manifest.permission.INTERNET) ==
-                android.content.pm.PackageManager.PERMISSION_GRANTED) AndroidHttp(context = app) else null,
-        )
-    })
+    constructor(app: Application) : this(Upgrade37(app)::open)
 
     private val home by lazy(factory)
     internal suspend fun <T> archiveIo(action: PhoneHome.() -> T) = withContext(Dispatchers.IO) { home.action() }

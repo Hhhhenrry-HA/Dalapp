@@ -44,6 +44,8 @@ pub mod zones;
 #[cfg(any(windows, target_os = "linux"))]
 mod service;
 #[cfg(any(windows, target_os = "linux"))]
+pub mod upgrade37;
+#[cfg(any(windows, target_os = "linux"))]
 pub use service::{
     configure, configure_resource, create, discover_models, identify, open, remove,
     remove_resource, restore_copy, serve, serve_local_model, shutdown,

@@ -1,0 +1,80 @@
+package com.henry.dalapp
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.res.stringResource
+import com.henry.dalapp.mobile.*
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+
+@Composable
+internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit) {
+    val gate = remember(app) { Upgrade37(app) }
+    var finished by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    var failure by remember { mutableIntStateOf(0) }
+    var result by remember { mutableStateOf<JsonObject?>(null) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(attempt) {
+        failure = 0
+        result = null
+        try {
+            if (withContext(Dispatchers.IO) { gate.pending() }) {
+                app.resident.settings()
+                result = withContext(Dispatchers.IO) { gate.result() }
+            } else finished = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = when (e.bindingCode()) {
+                "content", "missing", "invalid" -> R.string.upgrade37_invalid
+                else -> R.string.upgrade37_retry
+            }
+        }
+    }
+    if (finished) {
+        content()
+        return
+    }
+    val data = result
+    val problem = failure != 0
+    val title = when {
+        problem -> R.string.upgrade37_error
+        data != null -> R.string.upgrade37_done
+        else -> R.string.upgrade37_title
+    }
+    AlertDialog(onDismissRequest = {}, title = { Text(stringResource(title)) }, text = {
+        Column {
+            when {
+                problem -> Text(stringResource(failure))
+                data != null -> {
+                    data["summary"]?.jsonObject?.let { summary ->
+                        Text(stringResource(R.string.upgrade37_count, summary.number("assistants"),
+                            summary.number("questions"), summary.number("attachments"), summary.number("files")))
+                    }
+                    Text(stringResource(R.string.upgrade37_check))
+                    val services = data.getValue("services").jsonArray
+                    if (services.isNotEmpty()) Text(stringResource(R.string.upgrade37_keys,
+                        services.joinToString("、") { it.jsonPrimitive.content }))
+                }
+                else -> {
+                    LinearProgressIndicator()
+                    Text(stringResource(R.string.upgrade37_work))
+                }
+            }
+        }
+    }, confirmButton = {
+        if (problem) TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.upgrade37_again)) }
+        else if (data != null) TextButton(onClick = {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { gate.accept() }
+                    finished = true
+                } catch (_: java.io.IOException) {
+                    failure = R.string.upgrade37_retry
+                }
+            }
+        }) { Text(stringResource(R.string.upgrade37_continue)) }
+    })
+}

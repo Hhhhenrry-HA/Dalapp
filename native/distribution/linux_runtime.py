@@ -43,9 +43,13 @@ def invoke(step, *args, timeout=15, allowed=(0,), payload=None, expected=None):
     return completed
 
 
-def receipt(program, action, root, expected=None):
+def receipt(program, action, root, expected=None, *, source=None):
     timeout = 70 if action in ("init", "wait-ready") else 10
-    result = invoke(action, program, action, root, timeout=timeout, allowed=(0, 1), expected=expected)
+    extra = ()
+    if action == "upgrade37":
+        extra = (source,)
+        timeout = 900
+    result = invoke(action, program, action, root, *extra, timeout=timeout, allowed=(0, 1), expected=expected)
     try:
         value = json.loads(result.stdout)
     except ValueError:

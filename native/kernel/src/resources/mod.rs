@@ -14,6 +14,8 @@ mod proposals;
 mod references;
 mod shell;
 mod skills;
+// 0.0.37 → 0.0.38 only. Remove this module and its platform callers in 0.0.39.
+pub mod upgrade37;
 mod tools;
 mod web;
 pub(crate) mod workspace;

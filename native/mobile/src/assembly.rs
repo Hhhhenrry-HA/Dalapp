@@ -985,3 +985,60 @@ pub(super) fn discover_models(
     .map_err(Code::from)?;
     serde_json::to_vec(&models).map_err(|_| Code::Storage)
 }
+
+// No remote or general-purpose import API. The only caller is the package
+// upgrade gate before starting the first resident in this Android account.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_upgrade37(
+    env: JNIEnv,
+    _class: jni::objects::JClass,
+    root: JByteArray,
+    owner: JByteArray,
+    databases: JByteArray,
+    files: JByteArray,
+    vault: JObject,
+    writer: JObject,
+) -> jni::sys::jbyteArray {
+    use dalapp_kernel::resources::upgrade37::{self, Source};
+    super::call(env, std::ptr::null_mut(), |env| {
+        let slot = super::slot()?;
+        slot.require_stopped()?;
+        let root = super::path(env, &root)?;
+        let owner = super::credential(env, &owner)?;
+        let databases = super::path(env, &databases)?;
+        let files = super::path(env, &files)?;
+        let mut seal = |id: &str, bytes: &[u8], models: Vec<dalapp_kernel::chat::Preset>| {
+            let key = slot_key(id, 1);
+            stage(env, &writer, &key, bytes)?;
+            let Saved::Found(connection) = load(env, &vault, &key)? else {
+                return Err(Error::Storage);
+            };
+            let setting = Setting {
+                home: String::new(),
+                models,
+                service: connection.service,
+                revision: connection.revision,
+                protocol: connection.protocol,
+                address: connection.address,
+                credential: connection.credential,
+                proxy: connection.proxy,
+                auth: connection.auth,
+            };
+            setting.prepare().map(|v| v.0)
+        };
+        let report = upgrade37::migrate(
+            Source::Android {
+                databases: &databases,
+                files: &files,
+                stage: &mut seal,
+            },
+            &root,
+            &owner,
+        )
+        .map_err(Code::from)?;
+        super::output(
+            env,
+            &serde_json::to_vec(&report).map_err(|_| Code::Storage)?,
+        )
+    })
+}

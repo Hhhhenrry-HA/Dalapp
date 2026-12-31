@@ -31,7 +31,10 @@ def stage(user, old, home, pin, manifest, payload):
     arch = native_arch()
     r.require(r.metadata(arch, payload) == r.read_manifest(manifest, pin)[arch]
               and r.elf_arch(payload, runtime=True) == arch, "ARTIFACT_MISMATCH")
-    hostctl.old_host_absent(user)
+    if home:
+        hostctl.old_host_absent(user)
+    else:
+        hostctl.previous(user)
     unit = hostctl.ensure(user, layout.UNIT_DIR) / layout.UNIT
     if old:
         previous = verified_slot(user, old)
@@ -46,7 +49,7 @@ def stage(user, old, home, pin, manifest, payload):
     if initialize:
         # No partial initialization can become the live home. Only a verified
         # receipt permits moving this private directory into place.
-        home = receipt(program, "init", user / layout.SLOTS / token / "initial")
+        home = hostctl.initialize_home(user, program, user / layout.SLOTS / token / "initial")
         layout.sync_dir(program.parent)
     plan = {"home": home, "next": token, "old": old, "initial": initialize,
             "enable": state["UnitFileState"] == "enabled" if old else system.linger(),
@@ -72,12 +75,18 @@ def initialize_home(user, plan):
 
 
 def finish(user, plan, rollback=False):
-    hostctl.old_host_absent(user)
+    if plan["initial"]:
+        prior = hostctl.previous(user)
+        if prior:
+            r.require(system.stopped(prior) and prior["UnitFileState"] == "disabled", "OLD_WRITER")
+    else:
+        hostctl.old_host_absent(user)
     unit = user / layout.UNIT_DIR / layout.UNIT
     wanted = plan["old"] if rollback else plan["next"]
     r.require(wanted, "NO_PREVIOUS")
     program = verified_slot(user, wanted)
     initialize_home(user, plan)
+    hostctl.old_host_absent(user)
     current = system.managed_unit(unit) if os.path.lexists(unit) else None
     r.require(current in (plan["old"], plan["next"]), "FOREIGN_UNIT")
     if current:

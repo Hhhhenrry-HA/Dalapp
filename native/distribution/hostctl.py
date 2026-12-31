@@ -98,9 +98,72 @@ def expected_home(user):
     return token
 
 
+LEGACY = "dalapp-server.service"
+LEGACY_UNIT = b"""# dalapp-managed-install-v1
+[Unit]
+Description=Dalapp Server
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=%h/.local/share/dalapp-server/data
+Environment="DALAPP_SERVER_DATA=%h/.local/share/dalapp-server/data"
+Environment=PATH=/usr/bin:/bin
+ExecStart="%h/.local/share/dalapp-server/current/bin/dalapp-server" serve
+Restart=on-failure
+[Install]
+WantedBy=default.target
+"""
+
+
+def previous(user):
+    folder = user / ".local/share/dalapp-server"
+    unit = user / layout.UNIT_DIR / LEGACY
+    info = system.properties(LEGACY)
+    if (not os.path.lexists(folder) and not os.path.lexists(unit)
+            and info["LoadState"] == "not-found"):
+        return None
+    r.require(os.path.lexists(folder) and os.path.lexists(unit) and info["LoadState"] == "loaded"
+              and info["FragmentPath"] == str(unit) and not info["DropInPaths"]
+              and info["NeedDaemonReload"] == "no" and info["UnitFileState"] in ("enabled", "disabled")
+              and not os.path.lexists(folder / "pending"), "OLD_WRITER")
+    layout.private_dir(folder)
+    layout.private_dir(folder / "data")
+    r.require(private_file(folder / "owner", 128, 0o600) == b"dalapp-managed-install-v1\n"
+              and private_file(unit, r.MAX_MANIFEST, 0o600) == LEGACY_UNIT
+              and (folder / "data/server.sqlite").is_file(), "OLD_WRITER")
+    return info
+
+
 def old_host_absent(user):
-    r.require(not os.path.lexists(user / ".local/share/dalapp-server")
-              and system.properties("dalapp-server.service")["LoadState"] == "not-found", "OLD_WRITER")
+    info = previous(user)
+    if info:
+        r.require(system.stopped(info) and info["UnitFileState"] == "disabled"
+                  and (user / layout.ROOT / "handover-v37.json").is_file(), "OLD_WRITER")
+
+
+def initialize_home(user, program, destination):
+    original = previous(user)
+    if not original:
+        return receipt(program, "init", destination)
+    running = original["ActiveState"] == "active"
+    enabled = original["UnitFileState"] == "enabled"
+    r.require(running or system.stopped(original), "OLD_WRITER")
+    try:
+        if running:
+            system.control("stop", LEGACY)
+        if enabled:
+            system.control("disable", LEGACY)
+        info = previous(user)
+        r.require(info and system.stopped(info) and info["UnitFileState"] == "disabled", "OLD_WRITER")
+        return receipt(program, "upgrade37", destination, source=user / ".local/share/dalapp-server/data")
+    except (Failure, r.Invalid, OSError):
+        # Destination is unpublished. Only the original service may run.
+        state = previous(user)
+        if state and enabled and state["UnitFileState"] == "disabled":
+            system.control("enable", LEGACY)
+        if state and running and system.stopped(state):
+            system.control("start", LEGACY)
+        raise
 
 
 def stage_slot(user, arch, pin, raw, binary):
@@ -130,7 +193,10 @@ def install(user, source, pin, initialize):
     raw = r.read_file(source / r.MANIFEST, r.MAX_MANIFEST)
     binary = r.verify_selected(source, raw, pin, arch)
     r.require(r.elf_arch(binary, runtime=True) == arch, "ARCH_MISMATCH")
-    old_host_absent(user)
+    if initialize:
+        previous(user)
+    else:
+        old_host_absent(user)
     ensure(user, layout.INSTALL)
     with management_lock(user):
         r.require(not os.path.lexists(user / layout.SWITCH), "PENDING_SWITCH")
@@ -148,7 +214,10 @@ def install(user, source, pin, initialize):
             expected_home(user)
         token, program = stage_slot(user, arch, pin, raw, binary)
         if initialize:
-            home = receipt(program, "init", root)
+            fresh = program.parent / "initial"
+            home = initialize_home(user, program, fresh)
+            fresh.rename(root)
+            layout.sync_dir(program.parent)
             layout.exclusive(user / layout.IDENTITY, layout.identity_file(home))
             layout.sync_dir(user / layout.INSTALL)
         expected = expected_home(user)

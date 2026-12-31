@@ -214,6 +214,10 @@ fn main() -> ExitCode {
             "platform": env::consts::OS,
         }))
         .encode()),
+        [action, root, source] if action == "upgrade37" => {
+            dalapp_host::upgrade37::take_over(Path::new(root), Path::new(source))
+                .map(|home| Response::Ok(json!({"home":home,"protocol":PROTOCOL})).encode())
+        }
         [action, root] => action
             .to_str()
             .ok_or(Error::Invalid)

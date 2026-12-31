@@ -9,6 +9,7 @@ internal sealed interface Route {
     data object Me : Route
     data class Chat(val id: String, val thread: WorkHead? = null, val search: Boolean = false, val hit: ChatLocation? = null) : Route
     data class Contact(val id: String) : Route
+    data class Hosted(val address: String) : Route
     data class Persona(val id: String?) : Route
     data class Search(val id: String? = null) : Route
     data class Workspace(val id: String, val source: Chat? = null) : Route

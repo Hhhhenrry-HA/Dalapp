@@ -24,7 +24,7 @@ internal fun DirectorySearch(inbox: Inbox, resident: AndroidResident, back: () -
         return
     }
     val query = input.trim()
-    val rows = remember(inbox.rows, query) { inbox.rows.filter { it.name.contains(query, true) } }
+    val rows = remember(inbox, query) { (inbox.directory + inbox.groups).filter { it.name.contains(query, true) } }
     SubPageScaffold(stringResource(R.string.inbox_search_title), back) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding().padding(horizontal = 16.dp)) {
             OutlinedTextField(input, onInput, Modifier.fillMaxWidth(), singleLine = true,

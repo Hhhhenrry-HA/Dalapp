@@ -57,7 +57,7 @@ internal fun MessageList(
     }
     LazyColumn(state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
         if (rows.isEmpty() && !inbox.failed) item(key = "start") {
-            val single = inbox.friends.singleOrNull()?.takeIf { inbox.groups.isEmpty() && !it.hidden }
+            val single = inbox.directory.singleOrNull()?.takeIf { inbox.groups.isEmpty() && !it.hidden }
             if (single != null) {
                 Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -161,7 +161,7 @@ private fun InboxRow.options(actions: InboxActions, onProfile: () -> Unit): List
     options += Option(stringResource(if (muted) R.string.inbox_unmute else R.string.inbox_mute)) {
         actions.mute(key, !muted)
     }
-    if (!group) options += Option(stringResource(R.string.home_contact), onProfile)
+    if (!group && host == null) options += Option(stringResource(R.string.home_contact), onProfile)
     if (!attention && !active) options += Option(stringResource(R.string.inbox_hide)) {
         actions.hide(key, stamp)
     }

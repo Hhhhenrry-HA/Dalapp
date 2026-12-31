@@ -99,6 +99,8 @@ jobs:
             echo "::error::缺少发布说明 docs/releases/${TAG_NAME}.md"
             exit 1
           fi
+      - name: Check release reuse contracts
+        run: python3 -E -s -B .github/scripts/test_release_inputs.py
       - name: Identify completed tasks with identical release inputs
         id: prior
         env:
@@ -219,10 +221,11 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           "$sdk" --licenses < <(yes) >/dev/null
           "$sdk" --install "platforms;$(jq -er .Platform "$platform")" "build-tools;$(jq -er .BuildTools "$platform")"
-      - name: Compile Android UI, resources and Java bindings before packaging
+      - name: Check Android UI, bindings, DEX and test sources before packaging
         run: >-
           ./gradlew -p native/mobile/product -PverifyCandidate=true
-          --build-cache --console=plain --stacktrace :compileReleaseKotlin :compileReleaseJavaWithJavac
+          --build-cache --console=plain --stacktrace
+          :compileReleaseKotlin :compileReleaseJavaWithJavac :dexBuilderRelease :compileReleaseUnitTestKotlin
 
   windows-candidate:
     needs: version
@@ -266,6 +269,32 @@ jobs:
       contents: read
     with:
       joint: ${{ inputs.target == 'joint-candidate' }}
+
+  # This proof consumes the Linux package, but is not part of building it.
+  # Run it on every main push even if the complete package was restored.
+  phone-upgrade:
+    needs: [version, linux-host]
+    if: >-
+      !cancelled() && inputs.target == 'joint-candidate' && github.event_name == 'push'
+      && github.ref == 'refs/heads/main' && needs.version.result == 'success'
+      && (needs.linux-host.result == 'success' || fromJSON(needs.version.outputs.plan).linux.origin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: dalapp-host-linux-${{ github.sha }}
+          path: ${{ runner.temp }}/dalapp-linux
+      - name: Recover legacy friends through root and Ubuntu SSH logins
+        env:
+          DALAPP_MANIFEST: &linux-manifest ${{ needs.linux-host.outputs.manifest || fromJSON(needs.version.outputs.plan || '{}').linux.manifest }}
+        run: |
+          pair="$RUNNER_TEMP/dalapp-linux"
+          python3 -E -s -B native/distribution/release.py verify-assets "$pair/apk" "$DALAPP_MANIFEST" --evidence "$pair/evidence"
+          sudo -n --preserve-env=RUNNER_ENVIRONMENT /usr/bin/python3 -E -s -B native/distribution/verify_phone_upgrade.py "$pair/apk" "$DALAPP_MANIFEST"
 
   linux-recheck:
     if: inputs.target == 'joint-recheck'
@@ -434,7 +463,7 @@ jobs:
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_INTEROP: ${{ runner.temp }}/exchange
-          DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest || fromJSON(needs.version.outputs.plan || '{}').linux.manifest }}
+          DALAPP_LINUX_MANIFEST: *linux-manifest
           DALAPP_FIXTURE_SHA: ${{ fromJSON(needs.version.outputs.plan || '{}').linux.origin || github.sha }}
         shell: pwsh
         run: ./native/mobile/verify-product.ps1
@@ -517,7 +546,7 @@ jobs:
     outputs:
       report: ${{ steps.combine.outputs.report }}
     steps:
-      - name: Match both APK receipts before installation
+      - name: Match both APK receipts before cross-platform acceptance
         id: combine
         env:
           CANDIDATE: ${{ needs.android-isolated.outputs.report || toJSON(fromJSON(needs.version.outputs.plan).candidate.report) }}
@@ -531,24 +560,23 @@ jobs:
             | $u + {apk: $c.apk}')
           echo "report=$report" >> "$GITHUB_OUTPUT"
 
+  # Each guest checks its own inspected APK. Only the cross-platform check
+  # and final handover need both receipts.
   android-pair:
     if: >-
-      !cancelled() && ((inputs.target == 'joint-candidate' && needs.android-candidate.result == 'success')
+      !cancelled() && ((inputs.target == 'joint-candidate' && needs.version.result == 'success'
+      && (needs.android-isolated.result == 'success' || fromJSON(needs.version.outputs.plan).candidate.origin))
       || (inputs.target == 'joint-recheck' && needs.original.result == 'success'))
-    needs: [android-candidate, original, version]
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: ${{ fromJSON((inputs.target == 'joint-candidate' || contains(needs.original.outputs.receipt, 'upgrade_apk')) && '["pair","handover"]' || '["pair"]') }}
-    permissions:
+    needs: [android-isolated, original, version]
+    permissions: &guest-permissions
       actions: read
       contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     env:
-      DALAPP_SUITE: ${{ matrix.suite }}
-      DALAPP_MOBILE_REPORT: ${{ needs.original.outputs.receipt || needs.android-candidate.outputs.report }}
-    steps:
+      DALAPP_SUITE: pair
+      DALAPP_MOBILE_REPORT: ${{ needs.original.outputs.receipt || needs.android-isolated.outputs.report || toJSON(fromJSON(needs.version.outputs.plan || '{}').candidate.report) }}
+    steps: &guest-steps
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -557,21 +585,21 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: actions/download-artifact@v4
-        if: matrix.suite == 'pair'
+        if: env.DALAPP_SUITE == 'pair'
         with:
           name: android-candidate-${{ needs.original.outputs.sha || github.sha }}
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/candidate
       - uses: actions/download-artifact@v4
-        if: matrix.suite == 'pair'
+        if: env.DALAPP_SUITE == 'pair'
         with:
           name: linux-synthetic-backup-${{ needs.original.outputs.sha || github.sha }}
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/exchange
       - uses: actions/download-artifact@v4
-        if: matrix.suite == 'handover'
+        if: env.DALAPP_SUITE == 'handover'
         with:
           name: android-upgrade-${{ needs.original.outputs.sha || github.sha }}
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
@@ -641,7 +669,7 @@ jobs:
             done
           fi
       - name: Prepare the independent home-screen observer for API 35
-        if: matrix.suite == 'pair'
+        if: env.DALAPP_SUITE == 'pair'
         run: |
           api="$ANDROID_HOME/platforms/android-35/android.jar"
           bin="$ANDROID_HOME/build-tools/$(jq -er .BuildTools gradle/android-targets.json)"
@@ -653,7 +681,7 @@ jobs:
           "$bin/aapt2" link -I "$api" --manifest "$src/AndroidManifest.xml" -o "$tmp/probe.apk"
           zip -qj "$tmp/probe.apk" "$tmp/classes.dex"
           "$bin/apksigner" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/observer.apk" "$tmp/probe.apk"
-      - name: Run installed Android checks offline (${{ matrix.suite }})
+      - name: Run installed Android checks offline (${{ env.DALAPP_SUITE }})
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_PRODUCT_SHA: ${{ needs.original.outputs.sha || github.sha }}
@@ -676,10 +704,25 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: android-${{ matrix.suite }}-${{ github.sha }}${{ job.status != 'success' && format('-failed-{0}', github.run_attempt) || '' }}
-          path: ${{ runner.temp }}/android-${{ matrix.suite }}.json
+          name: android-${{ env.DALAPP_SUITE }}-${{ github.sha }}${{ job.status != 'success' && format('-failed-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/android-${{ env.DALAPP_SUITE }}.json
           if-no-files-found: error
           retention-days: 7
+
+  android-handover:
+    if: >-
+      !cancelled() && ((inputs.target == 'joint-candidate' && needs.version.result == 'success'
+      && (needs.android-upgrade.result == 'success' || fromJSON(needs.version.outputs.plan).upgrade.origin))
+      || (inputs.target == 'joint-recheck' && needs.original.result == 'success'
+      && fromJSON(needs.original.outputs.receipt).upgrade_apk))
+    needs: [android-upgrade, original, version]
+    permissions: *guest-permissions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      DALAPP_SUITE: handover
+      DALAPP_MOBILE_REPORT: ${{ needs.original.outputs.receipt || needs.android-upgrade.outputs.report || toJSON(fromJSON(needs.version.outputs.plan || '{}').upgrade.report) }}
+    steps: *guest-steps
 
   joint:
     if: >-
@@ -731,14 +774,18 @@ jobs:
 
   handover:
     if: "!cancelled() && inputs.target == 'joint-candidate'"
-    needs: [version, build-record, android-candidate, android-pair, joint]
+    needs: [version, build-record, android-candidate, android-pair, android-handover, joint, phone-upgrade]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require all builds, recovery, installation and in-place upgrade checks
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'length == 5 and all(.[]; . == "success")' <<< "$RESULTS"
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'length == 7 and all(to_entries[];
+            if .key == "phone-upgrade" and env.GITHUB_EVENT_NAME == "workflow_dispatch"
+            then .value.result == "skipped"
+            else .value.result == "success" end)' <<< "$RESULTS"
 
   verify:
     if: inputs.target == 'app'

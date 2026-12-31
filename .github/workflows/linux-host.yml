@@ -162,11 +162,6 @@ jobs:
       - name: Prepare the disposable runner's user manager
         id: user_manager
         run: python3 -E -s -B native/distribution/verify_live.py prepare
-      - name: Recover legacy friends through root and Ubuntu SSH logins
-        if: inputs.joint && runner.arch == 'X64' && github.ref == 'refs/heads/main' && github.event_name == 'push'
-        run: >-
-          sudo -n --preserve-env=RUNNER_ENVIRONMENT /usr/bin/python3 -E -s -B native/distribution/verify_phone_upgrade.py
-          "$RUNNER_TEMP/dalapp-stage/apk" "$DALAPP_MANIFEST"
       - name: Exercise the actual release ELF and verify retention across a crash and reinstall
         run: >-
           python3 -E -s -B native/distribution/verify_live.py accept

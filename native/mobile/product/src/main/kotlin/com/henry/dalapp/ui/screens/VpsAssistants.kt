@@ -49,7 +49,7 @@ internal fun Vps.assistants(after: String? = null) {
     }
 }
 
-private fun Vps.profile(contact: JsonObject) {
+internal fun Vps.profile(contact: JsonObject) {
     val target = contact.obj("target")
     open(R.string.vps_profile, { intent("profile") { put("target", target) } }) { result ->
         val old = result.jsonObject
@@ -83,6 +83,14 @@ private fun Vps.profile(contact: JsonObject) {
     }
 }
 
+internal suspend fun Vps.chooseRemoteModel(target: JsonObject, view: JsonObject, service: JsonObject, name: String) {
+    intent("choose_preset") {
+        put("target", target); put("expected", view.number("revision"))
+        put("service", service.string("id")); put("service_revision", service.number("revision"))
+        put("model", name)
+    }
+}
+
 private fun Vps.models(target: JsonObject) {
     open(R.string.vps_choose_model, { intent("models") { put("target", target) } }) { result ->
         val view = result.jsonObject
@@ -99,13 +107,7 @@ private fun Vps.models(target: JsonObject) {
                     val name = model.string("name")
                     val checked = current?.string("service") == provider && current.obj("model").string("name") == name
                     OutlinedButton(enabled = ready && !checked, onClick = {
-                        change {
-                            intent("choose_preset") {
-                                put("target", target); put("expected", view.number("revision"))
-                                put("service", provider); put("service_revision", service.number("revision"))
-                                put("model", name)
-                            }
-                        }
+                        change { chooseRemoteModel(target, view, service, name) }
                     }) { Text(if (checked) stringResource(R.string.vps_selected, name) else name) }
                 }
             }

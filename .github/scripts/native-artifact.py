@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_inputs import api, prior_tasks, read_files
+from release_inputs import api, native_inputs, prior_tasks, read_files
 
 ENV = os.environ
 DIST = Path("native/distribution")
@@ -44,14 +44,7 @@ def android_target(triple):
 
 
 def artifact_name(prefix, inputs):
-    # Include build recipes, locked workspace, bundled resources and SDK pins.
-    # The desktop shell and Android product source sets do not enter these crates.
-    paths = ["native", ":!native/mobile/product", ":!native/mobile/EVIDENCE.md", ":!native/windows",
-             ".cargo", ".gitattributes", "rust-toolchain*", "gradle/android-targets.json",
-             "app/src/main/assets/china-rules", ".github/scripts/native-artifact.py",
-             ".github/workflows/verify.yml", ".github/workflows/linux-host.yml",
-             ".github/workflows/release.yml", ".github/scripts/release_inputs.py"]
-    tree = subprocess.check_output(["git", "ls-files", "--stage", "-z", "--", *paths])
+    tree = subprocess.check_output(["git", "ls-files", "--stage", "-z", "--", *native_inputs()])
     digest = hashlib.sha256(tree)
     digest.update(json.dumps([prefix, inputs, ENV.get("ImageVersion")], sort_keys=True).encode())
     return f"{prefix}-{digest.hexdigest()}"

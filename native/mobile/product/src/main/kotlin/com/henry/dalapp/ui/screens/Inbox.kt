@@ -13,21 +13,26 @@ internal data class InboxRow(
     val phase: String?, val active: Boolean, val attention: Boolean, val automatic: Boolean, val muted: Boolean, val pinned: Boolean,
     val hidden: Boolean, val unread: Boolean, val stamp: Long, val at: Long, val excerpt: String, val draft: String?,
     val history_epoch: Long = 0,
+    val host: JsonObject? = null, val target: JsonObject? = null,
+    val initial: Boolean = false, val pending: Boolean = false,
 ) {
     val key get() = address
     val group get() = room != null
 }
 
 internal class Inbox(val rows: List<InboxRow>, val actions: InboxActions, val loading: Boolean,
-    val failed: Boolean, val retry: () -> Unit) {
+    val failed: Boolean, val retry: () -> Unit, remote: List<InboxRow>) {
+    // Only phone contacts can receive a local shell, backup or skill grant.
     val friends = rows.filterNot { it.group }
+    val directory = friends + remote
     val groups = rows.filter { it.group }
-    val messages = rows.filterNot { it.hidden }.sortedWith(
+    val messages = (rows + remote).filterNot { it.hidden }.sortedWith(
         compareByDescending<InboxRow> { it.pinned }.thenByDescending { it.at })
     val unread = messages.count { it.unread && !it.muted }
 }
 
-internal class InboxActions(private val resident: AndroidResident, private val submit: (suspend () -> Unit) -> Unit) {
+internal class InboxActions(private val resident: AndroidResident, private val submit: (suspend () -> Unit) -> Unit,
+    private val mail: FriendMail) {
     suspend fun linkedMembers(): Map<Long, Int> {
         val reply = resident.deviceMcp("vps") {
             put("method", "collaborate")
@@ -41,6 +46,12 @@ internal class InboxActions(private val resident: AndroidResident, private val s
     }
 
     private fun change(key: String, kind: String, fields: JsonObjectBuilder.() -> Unit) = submit {
+        if (mail.rows.any { it.key == key }) {
+            mail.edit(key, "display") {
+                putJsonObject("change") { put("kind", kind); fields() }
+            }
+            return@submit
+        }
         val apply: PhoneHome.() -> Unit = {
             command("display") {
                 put("address", key)

@@ -1321,6 +1321,22 @@ impl Core {
                 if page.revision != view.history_epoch {
                     return Err(Error::Stale);
                 }
+                // Reuse the last matching provider reading. Do not walk an
+                // entire private history on each phone status refresh.
+                let mut context = Value::Null;
+                if owner_notes
+                    && let Some(selected) = &view.selected
+                    && selected.model.token_budget
+                    && let Some(last) = page.records.first()
+                    && last.service.as_ref() == Some(&selected.service)
+                    && last.model.as_ref() == Some(&selected.model.name)
+                    && let Some(usage) = &last.usage
+                    && matches!(usage.source, chat::UsageSource::Reported)
+                    && let Some(input) = usage.counts.input
+                {
+                    context =
+                        json!({"units": input, "limit": view.input_limit, "trigger": view.trigger});
+                }
                 let records=page.records.into_iter().map(|record| {
                     let additions=record.additions.iter().map(|v|json!({"text":v.text,"fragment":v.fragment})).collect::<Vec<_>>();
                     let files=match record.version{
@@ -1338,10 +1354,12 @@ impl Core {
                     }
                     Ok(row)
                 }).collect::<Result<Vec<_>>>()?;
-                return Ok(
-                    json!({"records":records,"next":page.next,"selection":view.revision,
-                    "policy":view.policy,"history":page.revision,"ready":view.selected.is_some()}),
-                );
+                let mut result = json!({"records":records,"next":page.next,"selection":view.revision,
+                    "policy":view.policy,"history":page.revision,"ready":view.selected.is_some()});
+                if !context.is_null() {
+                    result["context"] = context;
+                }
+                return Ok(result);
             }
             Commission {
                 target,

@@ -23,7 +23,6 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.feature.chat.CompactionSettingsLink
 import com.henry.dalapp.feature.chat.CompactionSettingsSummary
-import com.henry.dalapp.mobile.AndroidResident
 import com.henry.dalapp.ui.components.ChatAvatar
 import com.henry.dalapp.ui.components.dalappPageWidth
 import com.henry.dalapp.ui.navigation.Route
@@ -48,7 +47,7 @@ internal fun rememberHomeLists(): HomeLists {
 
 @Composable
 internal fun HomeScreen(
-    page: Route, lists: HomeLists, inbox: Inbox, resident: AndroidResident, ready: Boolean, draftFailure: Boolean, retryDrafts: () -> Unit,
+    page: Route, lists: HomeLists, inbox: Inbox, ready: Boolean, draftFailure: Boolean, retryDrafts: () -> Unit,
     onNavigate: (Route) -> Unit, onOpen: (String) -> Unit, onAdd: () -> Unit, onGroup: () -> Unit,
     onDsh: () -> Unit,
     onMove: (String, Boolean) -> Unit,
@@ -58,13 +57,6 @@ internal fun HomeScreen(
     val palette = MaterialTheme.colorScheme
     val selected = pages.single { it.route == page }
     val count = inbox.unread
-    val devices = if (page == Route.Contacts) rememberDevices(resident, load = false) else null
-    val remoteScope = rememberCoroutineScope()
-    var remote by remember { mutableStateOf<Vps?>(null) }
-    remote?.let { ui ->
-        VpsPages(ui) { remote = null }
-        return
-    }
     Scaffold(
         topBar = {
             Surface {
@@ -120,8 +112,7 @@ internal fun HomeScreen(
             }
             when (page) {
                 Route.Messages -> MessageList(lists.messages, inbox, ready, onOpen, onNavigate)
-                Route.Contacts -> Directory(lists.contacts, inbox, onNavigate, onOpen, onGroup, ready, onMove,
-                    checkNotNull(devices), remoteScope) { remote = it }
+                Route.Contacts -> Directory(lists.contacts, inbox, onNavigate, onOpen, onGroup, ready, onMove)
                 Route.Me -> MeList(lists.me, inbox, compactionSummary, onNavigate, onDsh, network)
                 else -> error("Not a home destination")
             }
@@ -133,7 +124,6 @@ internal fun HomeScreen(
 private fun Directory(
     list: LazyListState, inbox: Inbox, onNavigate: (Route) -> Unit, onOpen: (String) -> Unit,
     onGroup: () -> Unit, ready: Boolean, onMove: (String, Boolean) -> Unit,
-    devices: DeviceList, remoteScope: kotlinx.coroutines.CoroutineScope, openVps: (Vps) -> Unit,
 ) {
     var groups by rememberSaveable { mutableStateOf(false) }
     var counts by remember { mutableStateOf<Map<Long, Int>?>(null) }
@@ -152,7 +142,6 @@ private fun Directory(
             }
         }
     }
-    val remoteRows = if (groups || !ready) null else vpsDirectory(devices, remoteScope, openVps) { onNavigate(Route.Ssh) }
     LazyColumn(state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "filter") {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -161,7 +150,7 @@ private fun Directory(
                 FilterChip(selected = groups, onClick = { groups = true }, label = { Text(stringResource(R.string.home_groups)) })
             }
         }
-        val rows = if (groups) inbox.groups else inbox.friends
+        val rows = if (groups) inbox.groups else inbox.directory
         if (groups && failed) item(key = "retry_counts") {
             TextButton({ retry++ }) { Text(stringResource(R.string.remote_members_retry_count)) }
         }
@@ -172,7 +161,7 @@ private fun Directory(
         }
         itemsIndexed(rows, key = { _, row -> "contact:${row.key}" }) { index, row ->
             Row(Modifier.fillMaxWidth().animateItem().clickable(role = Role.Button) {
-                if (row.group) onOpen(row.key) else onNavigate(Route.Contact(row.key))
+                if (row.group || row.host != null) onOpen(row.key) else onNavigate(Route.Contact(row.key))
             }.heightIn(min = 68.dp).padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 ChatAvatar(row.key, row.name, Modifier.size(46.dp))
@@ -180,6 +169,7 @@ private fun Directory(
                     PrimaryName(row.name)
                     val linked = counts
                     val info = when {
+                        row.host != null -> row.host.text("name").ifBlank { stringResource(R.string.peer_server) }
                         row.room == null -> stringResource(R.string.resident_local)
                         linked == null || (row.members == 0 && row.room !in linked) -> stringResource(R.string.group_details)
                         else -> stringResource(R.string.home_group_count, row.members + (linked[row.room] ?: 0))
@@ -187,7 +177,7 @@ private fun Directory(
                     Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (!row.group && rows.size > 1) Box {
+                if (!row.group && row.host == null && inbox.friends.size > 1) Box {
                     var show by remember { mutableStateOf(false) }
                     IconButton(onClick = { show = true }, enabled = ready) {
                         Icon(Icons.Rounded.MoreHoriz, stringResource(R.string.drawer_conversation_actions, row.name),
@@ -196,13 +186,12 @@ private fun Directory(
                     DropdownMenu(expanded = show, onDismissRequest = { show = false }) {
                         DropdownMenuItem(text = { Text(stringResource(R.string.drawer_assistant_move_up)) }, enabled = index > 0,
                             leadingIcon = { Icon(Icons.Rounded.ArrowUpward, null) }, onClick = { show = false; onMove(row.key, true) })
-                        DropdownMenuItem(text = { Text(stringResource(R.string.drawer_assistant_move_down)) }, enabled = index < rows.lastIndex,
+                        DropdownMenuItem(text = { Text(stringResource(R.string.drawer_assistant_move_down)) }, enabled = index < inbox.friends.lastIndex,
                             leadingIcon = { Icon(Icons.Rounded.ArrowDownward, null) }, onClick = { show = false; onMove(row.key, false) })
                     }
                 }
             }
         }
-        remoteRows?.invoke(this)
     }
 }
 

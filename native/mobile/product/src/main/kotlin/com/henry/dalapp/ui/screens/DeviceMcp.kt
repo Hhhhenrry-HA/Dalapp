@@ -69,7 +69,7 @@ internal class DeviceList(private val resident: AndroidResident, private val sco
         private set
 
     // Only retry the initial permission challenge. No bytes have been sent to the device.
-    suspend fun connect(op: String, input: JsonObject): JsonObject? {
+    suspend fun connect(op: String, input: JsonObject, interactive: Boolean = true): JsonObject? {
         suspend fun send(): JsonObject {
             val fields = JsonObject(input + ("lan" to JsonPrimitive(context.localDevicesAllowed())))
             if (op == "vps") return resident.vps(context.assets, fields)
@@ -79,6 +79,7 @@ internal class DeviceList(private val resident: AndroidResident, private val sco
         }
         val reply = send()
         if (reply["status"] != JsonPrimitive("permission")) return reply
+        if (!interactive) return null
         val answer = CompletableDeferred<Boolean>()
         permission = reply.string("host") to answer
         val allowed = try { answer.await() } finally { permission = null }

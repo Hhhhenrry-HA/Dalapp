@@ -4,7 +4,7 @@ use super::{
     ChatModel, Line, Message, Record, Request, Selection, diagnostics, services, timeline,
 };
 use crate::{Credential, Error, Grant, Home, Result, Target, digest, unique};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -136,15 +136,20 @@ impl Home {
         let db = &state.db;
         Grant::owner(db, owner)?;
         self.check_target(db, target)?;
-        if !db
+        let at: i64 = db
             .prepare_cached(
-                "SELECT 1 FROM chat_journal WHERE seq=? AND assistant=? AND run IS ? AND scope=0",
+                "SELECT coalesce(a.created_ms,q.created_ms) FROM chat_journal j
+                 JOIN messages q ON q.seq=j.seq LEFT JOIN chat_answers a ON a.run=j.run
+                 WHERE j.seq=? AND j.assistant=? AND j.run IS ? AND j.scope=0",
             )?
-            .exists(params![record.seq, target.assistant, record.version])?
-        {
-            return Err(Error::Stale);
-        }
+            .query_row(
+                params![record.seq, target.assistant, record.version],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Stale)?;
         let mut notes = serde_json::Map::new();
+        notes.insert("at".to_owned(), serde_json::json!(at));
         let mut stmt = db.prepare_cached(
             "SELECT line,outcome,translated,status,detail FROM chat_translations WHERE question=? AND line IN ('question','answer')")?;
         let mut rows = stmt.query([record.seq])?;

@@ -3,6 +3,7 @@
 //! no entry in the SSH account list, MCP or terminal.
 mod bindings;
 mod family;
+pub(in crate::devices) mod letters;
 mod rooms;
 mod sync;
 mod transfer;
@@ -18,6 +19,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Book {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    friends: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) refresh_friends: bool,
     rooms: Vec<Value>,
     pending: BTreeMap<String, Value>,
     sync: sync::Ledger,
@@ -137,6 +142,7 @@ impl Link<'_, '_, '_, '_> {
             }
             return Err(match result {
                 Ok(reply) => Fault(reply),
+                Err(Error::Io(_) | Error::Unconfirmed) if read => issue("connection"),
                 Err(e) if read => e.into(),
                 Err(_) => issue("UNCONFIRMED"),
             });
@@ -178,6 +184,8 @@ impl Link<'_, '_, '_, '_> {
     fn act(&mut self, editor: &mut Editor, data: &Value) -> Flow {
         let remote = data["remote"] == true;
         match field(data, "op")? {
+            "friends" => letters::refresh(self),
+            "conversation" => letters::sync(self, data),
             "read" => {
                 let input = &data["input"];
                 let intent: Intent =
@@ -261,29 +269,35 @@ impl Link<'_, '_, '_, '_> {
         self.save()?;
         let result = self.call(remote, input);
         if let Err(e) = &result
-            && !matches!(
-                e.0["code"].as_str(),
-                Some(
-                    "busy"
-                        | "denied"
-                        | "stale"
-                        | "invalid"
-                        | "missing"
-                        | "conflict"
-                        | "budget"
-                        | "AUTH"
-                        | "CHANGED"
-                        | "PC_IDENTITY"
-                        | "PC_OFFLINE"
-                        | "INACTIVE"
-                )
-            )
+            && !e.refused()
         {
             return Err(issue("RECEIPT"));
         }
         self.book().pending.remove(&address);
         self.save()?;
         result
+    }
+}
+
+impl Fault {
+    fn refused(&self) -> bool {
+        matches!(
+            self.0["code"].as_str(),
+            Some(
+                "busy"
+                    | "denied"
+                    | "stale"
+                    | "invalid"
+                    | "missing"
+                    | "conflict"
+                    | "budget"
+                    | "AUTH"
+                    | "CHANGED"
+                    | "PC_IDENTITY"
+                    | "PC_OFFLINE"
+                    | "INACTIVE"
+            )
+        )
     }
 }
 

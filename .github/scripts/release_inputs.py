@@ -17,23 +17,44 @@ ROOT = Path(ENV["RUNNER_TEMP"]) / "release-inputs"
 JOBS = {"linux": "linux-host", "windows": "windows-candidate", "jni": "native-offline",
         "candidate": "android-isolated", "upgrade": "android-upgrade"}
 APKS = {"candidate", "upgrade"}
+# These checks run against the selected packages on each push. Linux service
+# checks, by contrast, produce the recovery sample consumed by both APKs.
+POST_BUILD_CHECKS = {
+    "native/distribution/verify_phone_upgrade.py", "native/windows/verify_joint.py",
+    "native/windows/verify_window.ps1", "tools/cutover/android_pair.py",
+    "tools/cutover/legacy_inventory.py", "tools/cutover/recovery_faults.py",
+}
+LINUX_CHECKS = {f"native/distribution/{name}" for name in (
+    "verify_browser.py", "verify_live.py", "verify_web.py", "Scan.java",
+    "verify_user_unit.py", "test_distribution.py", "test_relay.py", "rehearsal.py",
+)}
 
 
-def eligible(base):
-    delta = subprocess.check_output(
-        ["git", "diff", "--no-renames", "--name-only", "-z", base, SHA]
-    ).decode().split("\0")
+def native_inputs():
+    # Keep unknown native files, the embedded manager, build recipes and SDK
+    # pins. The desktop shell and Android UI do not enter the Rust libraries.
+    return [
+        "native", ":!native/mobile/product", ":!native/mobile/EVIDENCE.md", ":!native/windows",
+        ".cargo", ".gitattributes", "rust-toolchain*", "gradle/android-targets.json",
+        "app/src/main/assets/china-rules", ".github/scripts/native-artifact.py",
+        ".github/workflows/verify.yml", ".github/workflows/linux-host.yml",
+        ".github/workflows/release.yml", ".github/scripts/release_inputs.py",
+        *(f":!{path}" for path in sorted(LINUX_CHECKS | POST_BUILD_CHECKS)),
+    ]
+
+
+def eligible(delta):
     keep = set(JOBS)
     for path in filter(None, delta):
-        if path in {".github/scripts/release_inputs.py",
-                    "docs/dev/STATUS.md", "docs/dev/DECISIONS.md", "docs/dev/P0_BASELINE.md",
-                    "native/mobile/EVIDENCE.md", "tools/cutover/android_pair.py",
-                    "tools/cutover/legacy_inventory.py", "tools/cutover/recovery_faults.py",
-                    "native/windows/verify_joint.py", "native/windows/verify_window.ps1"}:
+        if path in POST_BUILD_CHECKS or path in {
+            ".github/scripts/release_inputs.py", ".github/scripts/test_release_inputs.py",
+            "docs/dev/STATUS.md", "docs/dev/DECISIONS.md",
+            "docs/dev/P0_BASELINE.md", "native/mobile/EVIDENCE.md",
+        }:
             continue
         if path.startswith(("tools/cutover/android/", "docs/releases/")):
             continue
-        if path == "native/distribution/verify_phone_upgrade.py":
+        if path in LINUX_CHECKS:
             keep.discard("linux")
         elif path.startswith("native/windows/"):
             keep.discard("windows")
@@ -94,7 +115,8 @@ def sources():
             continue
         if subprocess.run(["git", "merge-base", "--is-ancestor", base, SHA]).returncode:
             continue
-        allowed = eligible(base)
+        paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, SHA])
+        allowed = eligible(paths.decode().split("\0"))
         if not allowed:
             continue
         artifacts, record = prior_tasks(run)
@@ -106,8 +128,7 @@ def sources():
         yield run, allowed, artifacts, record
 
 
-def save_record():
-    jobs = json.loads(ENV["BUILD_JOBS"])
+def build_record(jobs):
     version = jobs["version"]["outputs"]
     prior = json.loads(version["plan"])
     groups = {}
@@ -122,9 +143,19 @@ def save_record():
                 groups[key]["manifest"] = job["outputs"]["manifest"]
         elif job["result"] == "skipped" and key in prior:
             groups[key] = prior[key]
-    record = {"sha": SHA, "version": version["version_name"], "groups": groups,
-              "native": [platform for platform, name in (("android", "android-native"), ("linux", JOBS["linux"]))
-                         if jobs[name]["result"] == "success"]}
+    native = []
+    if jobs["android-native"]["result"] == "success":
+        native.append("android")
+    # Only assemble emits a manifest, after verifying both independent native
+    # builds. A later service failure still excludes the Linux package above.
+    if jobs[JOBS["linux"]]["outputs"].get("manifest"):
+        native.append("linux")
+    return {"sha": SHA, "version": version["version_name"], "groups": groups, "native": native}
+
+
+def save_record():
+    record = build_record(json.loads(ENV["BUILD_JOBS"]))
+    groups = record["groups"]
     (Path(ENV["RUNNER_TEMP"]) / "record.json").write_text(json.dumps(record), encoding="utf-8")
     with open(ENV["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write("complete=" + str(groups.keys() == JOBS.keys()).lower() + "\n")

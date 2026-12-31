@@ -1,8 +1,5 @@
 <resources>
     <string name="vps_manage">管理 VPS</string>
-    <string name="vps_contacts">VPS 好友 · %1$s</string>
-    <string name="vps_contacts_connect">查找 VPS 好友</string>
-    <string name="vps_contacts_setup">请先在 SSH 里确认这台服务器的连接。</string>
     <string name="vps_locked">需要管理授权</string>
     <string name="vps_pending">上次安装或升级中断</string>
     <string name="vps_retained">已卸载，资料已保留</string>
@@ -63,8 +60,6 @@
     <string name="vps_legacy">已找到原来的 Dalapp</string>
     <string name="vps_old_identity">这台服务器上的 Dalapp 和原来配对的记录不一致。请核对 SSH 地址和用户名，原资料已保留。</string>
     <string name="vps_sqlite">服务器缺少 Python 的 SQLite 组件，无法核对旧版资料。请安装该组件后再试。</string>
-    <string name="vps_contacts_update">升级 VPS 后可继续聊天</string>
-    <string name="vps_contacts_upgrade">接回好友</string>
     <string name="vps_recover_protect">接回时会关闭其他同组用户在 .local 下新建和删除文件的权限，不改文件内容和登录方式。</string>
     <string name="vps_recover_isolate">继续使用原来的登录方式。Dalapp 会自动为助手安排独立账号，开机后也能运行。</string>
     <string name="vps_recover">接回好友和聊天记录</string>

@@ -208,6 +208,10 @@ tasks.withType<Test>().configureEach {
         systemProperty("robolectric.dependency.dir", providers.gradleProperty("androidTestRuntime").getOrElse("missing-local-android-runtime"))
     } else {
         systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+        // Only the hosted build runs online. Each fork still owns a single JNI class loader.
+        maxParallelForks = gradle.startParameter.maxWorkerCount
+        // A restored test result would omit the receipt for this run's Linux backup.
+        outputs.doNotCacheIf("Exercise the current JNI library and recovery fixture") { true }
     }
     val jni = layout.projectDirectory.dir("../target/jvm/release")
     inputs.file(jni.file("dalapp_mobile.dll"))

@@ -124,8 +124,11 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
             }
         }
     }
-    val actions = remember(resident) { InboxActions(resident, submit) }
-    val inbox = remember(rows, failed, connecting) { Inbox(rows, actions, connecting, failed, retry) }
+    val mail = rememberFriendMail(resident, root, refresh)
+    val actions = remember(resident, mail) { InboxActions(resident, submit, mail) }
+    val inbox = remember(rows, failed, connecting, mail.rows, mail.failed) {
+        Inbox(rows, actions, connecting, failed || mail.failed, retry, mail.rows)
+    }
     LaunchedEffect(rows, changes, connecting, failed) {
         if (!connecting && !failed) context.syncShareTargets(resident, rows)
     }
@@ -141,7 +144,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
 
             is Route.Search -> if (next.id == null) stack.add(next) else stack.add(Route.Chat(next.id, search = true))
 
-            is Route.Chat, is Route.Group, is Route.Tasks, is Route.Contact, is Route.Persona, is Route.Presets, Route.CompactionSettings,
+            is Route.Chat, is Route.Hosted, is Route.Group, is Route.Tasks, is Route.Contact, is Route.Persona, is Route.Presets, Route.CompactionSettings,
             Route.MyProfile, is Route.PrivateMemory, Route.SharedMemory, is Route.Skills, is Route.Workspace,
             Route.Network, Route.Settings, Route.About, Route.Appearance, Route.Diagnostics, Route.Speech, Route.DeliverResponse,
             Route.ImageGeneration, Route.WebSearch, Route.Mcp, Route.Environments, Route.Ssh, Route.Dsh, Route.Family,
@@ -158,6 +161,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
         if (source == null && (stack.lastOrNull() as? Route.Chat)?.id != owner) navigate(Route.Chat(owner))
     }
     fun open(key: String) {
+        if (mail.rows.any { it.key == key }) return navigate(Route.Hosted(key))
         val row = rows.find { it.key == key } ?: return warn(R.string.inbox_search_missing)
         navigate(if (row.group) Route.Group(row.room) else Route.Chat(row.key))
     }
@@ -245,13 +249,14 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
     }
     BackHandler(!root, back)
     Surface(Modifier.fillMaxSize()) {
-        CompositionLocalProvider(LocalChatAvatarCatalog provides (appearance?.catalog ?: ChatAvatarCatalog()),
+        CompositionLocalProvider(LocalFriendMail provides mail,
+            LocalChatAvatarCatalog provides (appearance?.catalog ?: ChatAvatarCatalog()),
             LocalPhonePending provides (request != null || chooser != null || capture != null),
             LocalCapture provides capture?.let { item -> CaptureRequest(item) { if (capture === item) capture = null } }) {
             key(route) { AudioPage(resident) { com.henry.dalapp.network.ChatBrowser(resident, route, names, browserExit) {
                 when (route) {
                     Route.Messages, Route.Me, Route.Contacts -> HomeScreen(
-                        route, lists, inbox, resident, !connecting && !failed, false, retry,
+                        route, lists, inbox, !connecting && !failed, false, retry,
                         ::navigate, ::open, { navigate(Route.Persona(null)) }, { navigate(Route.Group(null)) },
                         { navigate(Route.Dsh) }, actions::move,
                         current?.takeIf { route == Route.Me }?.let { compactionSettingsSummary(it, profiles) },
@@ -266,6 +271,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
                         navigate(Route.Group(id))
                     }
 
+                    is Route.Hosted -> HostedConversation(mail, route.address, back)
                     is Route.Chat -> {
                         val chat = remember { LocalChat(route.id, route.thread, resident, models, scope) }
                         val editor = remember { drafts.getOrPut(chat.address) { EditorDraft(chat.address, resident, scope, route.id) } }

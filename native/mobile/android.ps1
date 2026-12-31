@@ -164,7 +164,7 @@ foreach ($triple in $abis.Keys) {
 $flags = @('--no-configuration-cache','--console=plain','-p',$android,"-PmobileInput=$work",
     "-PmobileAbis=$($abis.Values.Abi -join ',')",':packageRelease')
 if ($Cloud) {
-    $flags += @('-PverifyCandidate=true','--continue','--stacktrace')
+    $flags += @('-PverifyCandidate=true','--build-cache','--max-workers=2','--continue','--stacktrace')
 } else {
     $flags += '--offline'
 }

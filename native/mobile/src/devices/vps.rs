@@ -60,10 +60,14 @@ pub(super) fn sources() -> String {
 }
 
 pub(super) fn persist(s: &mut Settings<'_, '_, '_>, account: &Account) -> Result<()> {
-    s.accounts.insert(account.id(), account.clone());
+    let previous = s.accounts.insert(account.id(), account.clone());
     local(s.handle, s.home, |_| {
         save(s.env, s.vault, &s.key, &s.accounts)
-    })
+    })?;
+    if let Some(old) = previous {
+        super::peers::letters::retire(s, &old, account.management.as_ref())?;
+    }
+    Ok(())
 }
 
 fn transfer(
@@ -237,12 +241,23 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
         }
         match result {
             Ok(value) => break value,
+            Err(_) if read && disconnected => return Ok(json!({"status":"connection"})),
             Err(_) if !read => return Ok(json!({"status":"error","code":"UNCONFIRMED"})),
             Err(e) => return Err(e),
         }
     };
     if reply["status"] == "ok" {
         match method {
+            "request"
+                if matches!(
+                    req["data"]["action"].as_str(),
+                    Some("create" | "delete_contact" | "set_profile")
+                ) =>
+            {
+                let grant = account.management.as_mut().ok_or(Error::Denied)?;
+                grant.book.refresh_friends = true;
+                persist(s, &account)?;
+            }
             "uninstall" | "revoke" => {
                 account.management = None;
                 if let Some(profile) = &mut account.profile {

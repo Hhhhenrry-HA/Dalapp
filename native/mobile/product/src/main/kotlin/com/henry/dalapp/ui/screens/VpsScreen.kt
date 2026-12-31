@@ -35,6 +35,7 @@ internal class Vps(
     private val account: JsonObject?,
     private val scope: CoroutineScope,
     first: VpsPage? = null,
+    private val interactive: Boolean = true,
 ) {
     val windows = account?.on("windows") == true
     val remoteLabel get() = if (windows) R.string.pc_name else R.string.peer_server
@@ -66,7 +67,7 @@ internal class Vps(
             put("method", method)
             seen?.let { put("seen", it) }
             put("data", data)
-        }) ?: throw HomeFailure("permission")
+        }, interactive) ?: throw HomeFailure("permission")
         when (val status = reply.string("status")) {
             "ok" -> return reply.getValue("value")
             "error" -> throw HomeFailure(reply.string("code"))

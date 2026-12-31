@@ -29,6 +29,9 @@
 -keep interface com.henry.dalapp.mobile.ServiceConnections$Writer {
     void save(byte[], byte[]);
 }
+-keep interface com.henry.dalapp.mobile.ServiceConnections$Editable {
+    void forgetBoth(java.lang.String);
+}
 -keep interface com.henry.dalapp.mobile.HttpChannel {
     boolean supports(byte[]);
     com.henry.dalapp.mobile.HttpChannel$Request prepare(byte[], byte[], byte[], byte[], byte[]);

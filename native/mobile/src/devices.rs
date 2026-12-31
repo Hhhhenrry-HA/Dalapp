@@ -276,6 +276,9 @@ struct State {
     phones: phone_link::Links,
     network: Arc<Network>,
     editor: Mutex<Editor>,
+    // Never hold this lock across a network call. Offline posting must not
+    // wait behind a slow SSH connection.
+    letters: Mutex<()>,
     terminal: Mutex<Option<terminal::Terminal>>,
     active: RwLock<BTreeMap<String, Arc<Active>>>,
     shells: RwLock<BTreeMap<String, (Item, Account)>>,
@@ -288,6 +291,7 @@ impl Devices {
             phones: phone_link::Links::default(),
             network,
             editor: Mutex::default(),
+            letters: Mutex::default(),
             terminal: Mutex::default(),
             active: RwLock::default(),
             shells: RwLock::default(),
@@ -528,6 +532,11 @@ pub(super) fn request(
     }
     if req["op"] == "terminal" {
         return terminal::exchange(&devices, req).map_err(Code::from);
+    }
+    if req["op"] == "friends" {
+        let _guard = devices.0.letters.lock().map_err(|_| Code::Storage)?;
+        let accounts = load_accounts(env, vault, &accounts_key(home)).map_err(Code::from)?;
+        return peers::letters::local(env, vault, &accounts, req).map_err(Code::from);
     }
     let mut editor = devices.0.editor.try_lock().map_err(|_| Code::Busy)?;
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -854,6 +863,7 @@ impl Settings<'_, '_, '_> {
             let rename_only = previous_id == id
                 && req["reuse"] == true
                 && same_login.is_some_and(|a| a.pin == account.pin);
+            let retired = previous.filter(|_| same_login.is_none()).cloned();
             let active = &self.devices.0.active;
             local(self.handle, self.home, |res| {
                 if rename_only || editor.editing.is_none() {
@@ -884,6 +894,9 @@ impl Settings<'_, '_, '_> {
                 self.accounts.insert(id.clone(), account);
                 save(self.env, self.vault, &self.key, &self.accounts)
             })?;
+            if let Some(old) = retired {
+                peers::letters::retire(self, &old, None)?;
+            }
             if !rename_only && editor.editing.is_some() {
                 terminal::retire(self.devices, &previous_id)?;
             }
@@ -914,6 +927,7 @@ impl Settings<'_, '_, '_> {
                 }
                 save(self.env, self.vault, &self.key, &self.accounts)
             })?;
+            peers::letters::retire(self, &account, None)?;
             terminal::retire(self.devices, id)?;
             editor.shell_epoch += 1;
             editor.plan = None;

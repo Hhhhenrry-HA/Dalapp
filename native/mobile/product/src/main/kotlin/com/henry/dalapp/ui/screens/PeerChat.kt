@@ -16,6 +16,7 @@ import com.henry.dalapp.ui.components.*
 import kotlinx.serialization.json.*
 
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.activity.compose.BackHandler
 
 internal fun submission(action: String, target: JsonObject? = null, id: Long? = null) = buildJsonObject {
     put("action", action)
@@ -60,6 +61,30 @@ internal fun Vps.Checked(receipt: JsonElement, remote: Boolean, input: JsonObjec
 internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = null, after: JsonObject? = null, focus: JsonObject? = null) {
     val target = contact.obj("target")
     val latest = after == null && focus == null
+    if (remote && latest && member == null && !windows) {
+        open(R.string.peer_dialog, { peer("friends") }, fullScreen = true) {
+            val mail = LocalFriendMail.current
+            var loading by remember { mutableStateOf(true) }
+            var error by remember { mutableIntStateOf(0) }
+            val exit = { backToParent() }
+            BackHandler(onBack = exit)
+            LaunchedEffect(target) {
+                try { mail.reload() }
+                catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                catch (failure: Exception) { error = R.string.hosted_chat_storage }
+                finally { loading = false }
+            }
+            val address = mail.rows.find { it.target == target }?.key
+            when {
+                loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                error != 0 || address == null -> TextButton(exit, modifier = Modifier.statusBarsPadding()) {
+                    Text(stringResource(if (error != 0) error else R.string.inbox_search_missing))
+                }
+                else -> HostedConversation(mail, address, exit)
+            }
+        }
+        return
+    }
     val key = submission("send", target)
     open(R.string.peer_dialog, {
         val extended = member == null && (!remote || hasPhoneActions())
@@ -147,7 +172,7 @@ internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = 
 }
 
 @Composable
-private fun Vps.PeerTranslation(remote: Boolean, target: JsonObject, chat: JsonObject, record: JsonObject, key: String) {
+internal fun Vps.PeerTranslation(remote: Boolean, target: JsonObject, chat: JsonObject, record: JsonObject, key: String) {
     val notes = record["notes"] as? JsonObject ?: return
     val saved = notes[key]?.let { Json.decodeFromJsonElement<MessageTranslation>(it) }
     TranslationState(saved, false)
@@ -170,7 +195,7 @@ private fun Vps.PeerTranslation(remote: Boolean, target: JsonObject, chat: JsonO
 }
 
 @Composable
-private fun Vps.Handoff(remote: Boolean, name: String, text: String) {
+internal fun Vps.Handoff(remote: Boolean, name: String, text: String) {
     if (text.isBlank()) return
     Action(R.string.peer_forward) {
         open(R.string.peer_forward, { people(!remote) }) { list ->
@@ -187,7 +212,7 @@ private fun Vps.Handoff(remote: Boolean, name: String, text: String) {
     }
 }
 
-private fun Vps.composeAt(remote: Boolean, contact: JsonObject, text: String, task: Boolean) {
+internal fun Vps.composeAt(remote: Boolean, contact: JsonObject, text: String, task: Boolean) {
     val target = contact.obj("target")
     val key = submission(if (task) "commission" else "send", target)
     open(if (task) R.string.peer_delegate else R.string.peer_send, {

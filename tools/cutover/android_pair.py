@@ -1,5 +1,6 @@
 """Paired startup and resume on the two shipped APK payloads, disposable GitHub VM only."""
 import hashlib
+from functools import cache
 import json
 import math
 import os
@@ -54,6 +55,7 @@ def process(package):
     return value
 
 
+@cache
 def labels():
     # Use the UI's own accessible names for navigation, not a copy contract.
     base = Path("app/src/main/res/values")
@@ -67,6 +69,7 @@ def labels():
 def control(package, label, scroll=False):
     deadline = time.monotonic() + 40
     visible = set()
+    upgrade = {text: name for name, text in labels().items() if name.startswith("upgrade37_")}
     while time.monotonic() < deadline:
         target = f"/data/local/tmp/dalapp-{time.monotonic_ns()}.xml"
         reply = shell("uiautomator", "dump", target)
@@ -85,6 +88,8 @@ def control(package, label, scroll=False):
             visible.add(node.get("package", "") + "/" + node.get("class", "").rsplit(".", 1)[-1])
             if node.get("package") != package or node.get("enabled") != "true":
                 continue
+            if node.get("text") in upgrade:
+                visible.add(upgrade[node.get("text")])
             x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", node.get("bounds")))
             if scroll and node.get("scrollable") == "true" and y2 > y1:
                 area = ((x1 + x2) // 2, y1 + (y2 - y1) * 3 // 4, y1 + (y2 - y1) // 4)
@@ -357,7 +362,11 @@ def handover(package, root, old):
     navigation = labels()
     control(package, navigation["home_me"])
     shell("am", "force-stop", package)
-    adb("root")
+    # adbd can disconnect before replying. Check the reconnected guest itself.
+    try:
+        adb("root")
+    except subprocess.CalledProcessError as error:
+        print(f"adbd restart returned {error.returncode}; verifying guest after reconnect", file=sys.stderr)
     adb("wait-for-device")
     require(shell("id", "-u") == "0" and shell("getprop", "ro.kernel.qemu") == "1", "test emulator only")
     data = f"/data/user/0/{package}"

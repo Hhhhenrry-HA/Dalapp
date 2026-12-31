@@ -6,6 +6,8 @@
 
 ### 第七批第一步：切换前验收与修复
 
+- **38 安卓原位升级复验**：[正式首轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52886398841)通过双架构服务、网页、Windows 实装和内核离线验收，安卓停在升级确认前。[隔离定位](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52893112599)发现系统路径映射触发 SQLite `SQLITE_CANTOPEN_SYMLINK`。仅在新建空白临时目录时解析系统路径，仍拒绝旧资料内的链接。模拟器调试服务重连后核验身份。[隔离复验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52893726683)覆盖升级、重开问答、原库和备份摘要一致均通过。正式签发仍以本次 main 完整联验为准。
+
 - **38 正式交接**：[旧资料初版联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52878476764)通过；[跨端候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52883537593)双架构与网页通过，Windows MSI 和离线工作区同因受邀电脑入口 `E0624` 阻断。已修正桌面模块访问范围，补齐群消息、草稿、暂停任务和空服务档案，按[决定 #320](DECISIONS.md#320-38-正式包和验收使用同一份产物2026-12-31)在正式流程复验及签发。结果按提交对应的正式工作流查验。旧端与原件保留到主人确认，真机验收沿用[分工](DECISIONS.md#317-切换前分工2026-12-31)。
 
 - **38 安装交接候选**：沿用正式版安卓身份和 Windows 升级系列，同一次联验分别检查隔离包与原位升级包。安卓在临时系统中装入同一临时签名的 37 副本和 38 升级包，核对正确归属、无重复、重开和原件/备份一致。Windows 按实际安装器表核对升级系列及版本。仍需成功运行和正式密钥核签。

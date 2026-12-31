@@ -7,6 +7,7 @@
 ### 0.0.40 正式发布交接
 
 - 发布范围见 [0.0.40 发布说明](../releases/v0.0.40.md)。同次提交接入下方两批改动，正式 [Release Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/release.yml) 按提交验收及签发。原资料和备份仍保留；实际发布结果以对应运行和标签为准。
+- [首轮正式验收](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52930522500)发现远程任务样本在创建第二个工作区后仍读取默认工作区。改为明确选择目标设备返回的工作区，保留保存结果与过期删除请求的核对。
 
 ### 39 反馈：原机补迁与私聊收尾
 

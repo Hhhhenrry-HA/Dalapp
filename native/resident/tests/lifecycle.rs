@@ -1948,22 +1948,36 @@ fn paired_task_creation_uses_the_remote_workspace_and_delete_checks_the_revision
     let calls = Arc::default();
     let (s, _) = start(dir.path(), &calls)?;
     let a = choose(&s);
-    paired(
+    let project = paired(
         &s,
         json!({"action":"project","target":a,"name":"Work"}),
         false,
     );
     let options = paired(&s, json!({"action":"task_options"}), true);
-    let person = &options["people"][0];
+    let person = options["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|person| person["target"] == a)
+        .unwrap();
+    // A new assistant already has one private workspace. With two available,
+    // the editor must send the explicit choice instead of guessing a default.
+    assert!(person["personal"].is_null());
+    let space = person["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|space| space["id"] == project["id"])
+        .unwrap();
     let create = json!({"action":"save_plan","edit":{"title":"Brief","instruction":"Prepare a brief",
         "notice":"All","timing":{"start":"2099-01-01T10:00","zone":"UTC","repeat":"once"},
-        "assignment":{"Assistant":{"target":a,"policy":person["policy"],"workspace":person["personal"],
+        "assignment":{"Assistant":{"target":a,"policy":person["policy"],"workspace":space,
         "service":"test","service_revision":1,"model":"local","mode":"Ask","kind":"Work"}}}});
     let id = paired(&s, create, false);
     let list = json!({"action":"plans","limit":10});
     let plans = paired(&s, list.clone(), true);
     assert_eq!(plans[0]["id"], id);
-    assert_eq!(plans[0]["workspace"], person["personal"]);
+    assert_eq!(&plans[0]["workspace"], space);
     let mut delete = json!({"action":"delete_plan","id":id,"revision":plans[0]["revision"]});
     let paused = paired(
         &s,

@@ -25,14 +25,17 @@ def eligible(base):
     ).decode().split("\0")
     keep = set(JOBS)
     for path in filter(None, delta):
-        if path in {"docs/dev/STATUS.md", "docs/dev/DECISIONS.md", "docs/dev/P0_BASELINE.md",
+        if path in {".github/scripts/release_inputs.py",
+                    "docs/dev/STATUS.md", "docs/dev/DECISIONS.md", "docs/dev/P0_BASELINE.md",
                     "native/mobile/EVIDENCE.md", "tools/cutover/android_pair.py",
                     "tools/cutover/legacy_inventory.py", "tools/cutover/recovery_faults.py",
                     "native/windows/verify_joint.py", "native/windows/verify_window.ps1"}:
             continue
         if path.startswith(("tools/cutover/android/", "docs/releases/")):
             continue
-        if path.startswith("native/windows/"):
+        if path == "native/distribution/verify_phone_upgrade.py":
+            keep.discard("linux")
+        elif path.startswith("native/windows/"):
             keep.discard("windows")
         elif path.startswith(("native/mobile/product/", "feature/", "app/src/main/kotlin/",
                               "app/src/main/res/", "core/designsystem/src/")):

@@ -37,7 +37,17 @@ def exercise(login, apk, pin, source, entry):
             hostctl.ensure(home, layout.UNIT_DIR)
             old.mkdir(parents=True)
             if uid:
-                (home / ".local").chmod(0o775)
+                # Reproduce the observed tree, not useradd's image-specific
+                # defaults. Only .local is group writable on the old machine.
+                for path, mode in ((".", 0o755), (".local", 0o775), (".local/share", 0o700),
+                                   (".config", 0o700), (".config/systemd", 0o700),
+                                   (".config/systemd/user", 0o700)):
+                    folder = home / path
+                    r.unsymlinked_dir(folder)
+                    folder.chmod(mode)
+                    info = folder.stat()
+                    r.require(info.st_uid == uid and info.st_gid == user.pw_gid, "FIXTURE_OWNER")
+                    print(path, oct(info.st_mode & 0o7777), flush=True)
             data = old / "data"
             data.mkdir()
             (data / "server.lock").touch()

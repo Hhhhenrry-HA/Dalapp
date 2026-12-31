@@ -39,6 +39,10 @@ def exercise(login, apk, pin, source, entry):
             if uid:
                 # Reproduce the observed tree, not useradd's image-specific
                 # defaults. Only .local is group writable on the old machine.
+                for path in reversed(home.parents):
+                    meta = path.stat()
+                    print(path, meta.st_uid, oct(meta.st_mode & 0o7777), flush=True)
+                    r.require(meta.st_uid == 0 and not meta.st_mode & 0o022, "FIXTURE_PARENT")
                 for path, mode in ((".", 0o755), (".local", 0o775), (".local/share", 0o700),
                                    (".config", 0o700), (".config/systemd", 0o700),
                                    (".config/systemd/user", 0o700)):
@@ -47,7 +51,9 @@ def exercise(login, apk, pin, source, entry):
                     folder.chmod(mode)
                     info = folder.stat()
                     r.require(info.st_uid == uid and info.st_gid == user.pw_gid, "FIXTURE_OWNER")
-                    print(path, oct(info.st_mode & 0o7777), flush=True)
+                    print(path, oct(info.st_mode & 0o7777), os.listxattr(folder), flush=True)
+                check = {}
+                r.require(hostctl.user_directory(preview=check) == home and check.get("protect"), "PREVIEW")
             data = old / "data"
             data.mkdir()
             (data / "server.lock").touch()
@@ -115,7 +121,7 @@ def exercise(login, apk, pin, source, entry):
     report = json.loads((service / layout.ROOT / "handover-v37.json").read_bytes())
     r.require(report["questions"] == report["answers"] == 1 and (old / "data/server.sqlite").is_file(), "HISTORY")
     call("stop", reopened)
-    print(f"{login}: upload interruption, handover, unprivileged restart and contacts verified")
+    print(f"{login}: upload interruption, handover, unprivileged service and contacts verified", flush=True)
 
 
 if __name__ == "__main__":
@@ -126,6 +132,8 @@ if __name__ == "__main__":
     names = re.findall(r'"([\w.-]+\.(?:py|in))"', (mobile / "vps.rs").read_text())
     source = r.canonical({name: (layout.BASE / name).read_text() for name in names}).rstrip(b"\n")
     entry = (mobile / "vps_entry.py").read_text().replace("@SOURCES@", r.digest(source))
-    subprocess.run(["useradd", "-m", "-U", "dalapp-proof"], check=True)
+    # Hosted runners manage /home for the runner itself. Keep the unrelated
+    # proof account under the same root-owned parent as the isolated service.
+    subprocess.run(["useradd", "-m", "-U", "-d", "/var/lib/dalapp-proof", "dalapp-proof"], check=True)
     for login in ("root", "dalapp-proof"):
         exercise(login, apk, sys.argv[2], source, entry)

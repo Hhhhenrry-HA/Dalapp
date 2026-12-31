@@ -6,6 +6,8 @@
 
 ### 0.0.42 正式发布交接
 
+- [第二轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52995640142/job/164094201096)已复用 Windows 包和 JNI。root 再次通过，Ubuntu 样本内部六层权限与实机一致仍被 ACCOUNT_PATH 拦住。将临时账号放在 root 管理的 /var/lib 下，补全父目录与 ACL 诊断，不修改宿主或关闭权限检查。
+
 - [首轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52993798409/job/164087611346) root 样本通过上传中断、接回、低权限运行和重新连接查好友；Ubuntu 样本在预览时返回 ACCOUNT_PATH。临时账号按真机逐层设置原目录模式，只有 .local 为 0775，保留产品目录检查和全部验收条件。仅改此样本时重跑 Linux，不复用其验收结果。
 
 - [发布说明](../releases/v0.0.42.md)与[决定 #328](DECISIONS.md#328-原登录接回旧助手与桌面更新2026-12-31)。Windows 用发布附件查更新；手机从已验证的原 SSH 找回服务器名册，确认后接回。旧 root 服务和 Ubuntu 目录同组可写两条路径在云端临时机用合成资料验收。实际两台旧服务只读核对：分别 1 位助手、677 条记录和 2 位助手、696 条记录。未在真实设备执行切换或清理。继续保留迁移入口、原件和备份，主人确认后再收尾。

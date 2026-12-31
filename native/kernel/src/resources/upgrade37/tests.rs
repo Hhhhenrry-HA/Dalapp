@@ -220,3 +220,14 @@ fn service_ignores_deleted_identity_and_rejects_unknown_schema() -> Result<()> {
     assert_eq!(home.contacts(&owner, "", 10)?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn inspect_room_fixture_38() -> Result<()> {
+    let temp = Temp::new()?;
+    let source=PathBuf::from(std::env::var("ROOM_FIXTURE").unwrap());
+    let mut stage = |id: &str, _: &[u8], models: Vec<crate::chat::Preset>| Ok(crate::chat::Service{id:id.to_string(),revision:1,models});
+    let target = temp.0.join("home");
+    let report = migrate(Source::Android {databases:&source,files:&source,stage:&mut stage},&target,&Credential::issue()?)?;
+    eprintln!("counts: {report:?}");
+    Ok(())
+}

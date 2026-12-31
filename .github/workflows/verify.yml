@@ -528,6 +528,13 @@ jobs:
           tail -n 45 "$RUNNER_TEMP/guest.log" || true
           tail -n 60 "$RUNNER_TEMP/crashes.log" || true
 
+      - name: Read the original Android database on a clean Linux host
+        if: failure()
+        env:
+          ROOM_FIXTURE: ${{ runner.temp }}/oldroom
+          RUST_BACKTRACE: "1"
+        run: cargo test --manifest-path native/Cargo.toml --locked -p dalapp-kernel --lib inspect_room_fixture_38 -- --nocapture
+
   joint:
     if: >-
       !cancelled() && ((inputs.target == 'joint-candidate' && needs.linux-host.result == 'success'

@@ -409,6 +409,15 @@ def diagnostic(root, old):
     try:
         print(handover(package, root, old))
     except Exception:
+        base = "/data/user/0/com.henry.dalapp/no_backup/dalapp-mobile"
+        print(shell("ls", "-ld", "/data/user/0", "/data/data"))
+        print(shell("realpath", base))
+        copies = shell("ls", "-d", base + "/backup-v37-*").splitlines()
+        if len(copies) == 1:
+            adb("pull", copies[0], str(root/"oldroom"))
+            for name in ("dalapp-services.db", "dalapp.db"):
+                print(name, shell("sqlite3", copies[0]+"/"+name, "'PRAGMA user_version; PRAGMA application_id; PRAGMA quick_check;'"))
+            print(shell("sqlite3", base + "/upgrade-v37-*.tmp/home/home.sqlite", "'select count(*) from assistants; select count(*) from chat_services;'"))
         print(shell("ls", "-lRZ", "/data/user/0/com.henry.dalapp/no_backup"))
         print(shell("ls","-lZ","/data/user/0/com.henry.dalapp/databases"))
         print(shell("logcat","-d","-t","600","|","grep","-iE", "'sqlite|avc:|dalapp.mobile|exception'","|","tail","-45"))

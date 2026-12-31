@@ -43,11 +43,38 @@ def wait_ready():
         require(time.monotonic() < deadline, "boot timeout")
         time.sleep(2)
     require(shell("getprop", "ro.product.cpu.abi") == "x86_64", "unexpected guest ABI")
+    require(shell("getprop", "ro.kernel.qemu") == "1", "test emulator only")
+    disable_radios()
+    shell("wm", "dismiss-keyguard")
+    shell("input", "keyevent", "KEYCODE_HOME")
+
+
+def disable_radios():
     shell("cmd", "connectivity", "airplane-mode", "enable")
     shell("svc", "wifi", "disable")
     shell("svc", "data", "disable")
-    shell("wm", "dismiss-keyguard")
-    shell("input", "keyevent", "KEYCODE_HOME")
+
+
+def guest_uplinks():
+    # Android selects per-network routing tables; the main table alone can be empty online.
+    routes = "\n".join(shell("ip", family, "route", "show", "table", "all") for family in ("-4", "-6"))
+    return set(re.findall(r"^default\s+.*?\bdev\s+([\w.-]+)", routes, re.MULTILINE)) - {"lo", "dummy0"}
+
+
+def isolate_upgrade_guest():
+    # Radio settings at boot can be superseded during provisioning. They also
+    # do not control the emulator's wired adapter. Only touch the disposable VM.
+    require(shell("id", "-u") == "0" and shell("getprop", "ro.kernel.qemu") == "1", "test emulator only")
+    uplinks = guest_uplinks()
+    print(f"Default interfaces before offline check: {sorted(uplinks)}", flush=True)
+    disable_radios()
+    for interface in sorted(uplinks):
+        if re.fullmatch(r"eth[0-9]+", interface):
+            shell("su", "0", "ip", "link", "set", "dev", interface, "down")
+    deadline = time.monotonic() + 12
+    while remaining := guest_uplinks():
+        require(time.monotonic() < deadline, f"Guest still has a default route: {sorted(remaining)}")
+        time.sleep(0.5)
 
 
 def process(package):
@@ -424,11 +451,15 @@ def handover(package, root, old, *, via=None):
         tap(package, navigation[name], scroll=True)
     control(package, server, scroll=True)
     control(package, "ubuntu@guest.invalid:2222", scroll=True)
+    isolate_upgrade_guest()
     # Only a manual check with no Android default network produces this result.
     # An automatic check, generic failure or HTTP error cannot satisfy it.
     launch(package)
-    for name in ("home_me", "home_about", "apk_check"):
+    for name in ("home_me", "home_about"):
         tap(package, navigation[name], scroll=True)
+    check = control(package, navigation["apk_check"], scroll=True)
+    require(not guest_uplinks(), "Guest reconnected before checking for updates")
+    shell("input", "tap", *check)
     control(package, navigation["apk_check_offline"], scroll=True)
     control(package, navigation["apk_check"], scroll=True)
     require("android.permission.REQUEST_INSTALL_PACKAGES" in shell("dumpsys", "package", package),

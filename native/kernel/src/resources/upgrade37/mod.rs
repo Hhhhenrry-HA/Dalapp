@@ -119,6 +119,13 @@ pub fn migrate(mut source: Source<'_>, root: &Path, owner: &Credential) -> Resul
     snapshot::private_dir(&temporary)?;
     let scratch = temporary.join("offline");
     snapshot::private_dir(&scratch)?;
+    // Resolve the OS-provided app directory before adding any legacy
+    // entries. SQLite must still reject links inside the private copy.
+    let scratch = scratch.canonicalize()?;
+    let _ = fs::write(
+        parent.join("synthetic-path.txt"),
+        format!("fixture resolved: {scratch:?}"),
+    );
     let index = source.snapshot(Some(&scratch))?;
     let backup = parent.join(snapshot::backup_name(&index));
     snapshot::verify(&scratch, &index)?;

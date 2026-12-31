@@ -8,6 +8,7 @@
 
 - 发布范围见 [0.0.40 发布说明](../releases/v0.0.40.md)。同次提交接入下方两批改动，正式 [Release Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/release.yml) 按提交验收及签发。原资料和备份仍保留；实际发布结果以对应运行和标签为准。
 - [首轮正式验收](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52930522500)发现远程任务样本在创建第二个工作区后仍读取默认工作区。改为明确选择目标设备返回的工作区，保留保存结果与过期删除请求的核对。
+- [第二轮正式验收](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52931344825)通过双架构 Linux、Web、Windows 与 Rust 离线验收。Android 编译指出媒体权限页缺少组件导入、VPS 搜索首页不能把空翻页标记写入请求，已定点修正。
 
 ### 39 反馈：原机补迁与私聊收尾
 

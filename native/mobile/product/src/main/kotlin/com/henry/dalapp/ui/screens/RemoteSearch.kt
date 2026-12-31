@@ -69,7 +69,8 @@ private fun Vps.searchPage(contact: JsonObject, query: String, cursor: JsonObjec
     open(R.string.remote_search, {
         readAt(true, "find_messages") {
             putJsonObject("scope") { put("kind", "private"); put("target", contact.obj("target")) }
-            put("query", query); put("limit", 20); put("after", cursor)
+            put("query", query); put("limit", 20)
+            cursor?.let { put("after", it) }
         }
     }) { result ->
         SectionCard(contact.summary(), query) {

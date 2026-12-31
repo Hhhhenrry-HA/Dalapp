@@ -45,6 +45,8 @@ import com.henry.dalapp.ui.markdown.CopyFeedback
 import com.henry.dalapp.ui.markdown.MarkdownText
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
+import androidx.lifecycle.repeatOnLifecycle
+import com.henry.dalapp.ui.screens.vpsIssue
 
 @Composable
 internal fun GroupChatScreen(
@@ -53,6 +55,7 @@ internal fun GroupChatScreen(
     draft: EditorDraft,
     candidates: List<GroupCandidate>,
     onBack: () -> Unit,
+    warn: (Int) -> Unit,
     onSpeech: () -> Unit,
     hit: Long?,
     readThrough: (Long) -> Unit,
@@ -166,12 +169,37 @@ internal fun GroupChatScreen(
         return
     }
     val profile = shown.profile
+    val peers = rememberGroupPeers(binding.resident, room)
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var unlink by remember(room) { mutableStateOf(false) }
+    LaunchedEffect(room, shown.revision, peers.wake, lifecycle) {
+        lifecycle.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            do {
+                if (peers.sync(shown)) refresh++
+                if (!peers.ongoing) break
+                delay(if (peers.problem == 0) 12_000L else 30_000L)
+            } while (true)
+        }
+    }
+    val remote = peers.participants
+    val former = if (peers.host == null) shown.former else emptyList()
+    val memberCount = profile.members.size + peers.memberCount
+    val roster = profile.members + remote
+    val remoteIds = remote.map { it.id }
 
     val editable = !saving && !draft.importing && work?.editable == true
     val editor = draft.group
     val everyone = editor?.flag("everyone") == true
     val memberIds = profile.members.map { it.id }
-    val recipients = if (everyone) memberIds else editor?.getValue("mentions")?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+    val requested = if (everyone) memberIds else editor?.getValue("mentions")?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+    val recipients = requested.filter { it in memberIds }
+    val invited = requested.filter { it in remoteIds }
+    // A saved local “everyone” can predate this binding. Never expand it to
+    // additional billable recipients, or silently send to only half the room.
+    val staleEveryone = everyone && peers.linked
+    val missing = requested.any { it !in memberIds && it !in remoteIds }
+    val unsupported = invited.isNotEmpty() && (draft.files.isNotEmpty() || draft.text.isBlank())
+    val disabled = staleEveryone || missing || unsupported || (invited.isNotEmpty() && (peers.problem != 0 || peers.waiting))
     LaunchedEffect(usageUpdate, work?.running, draft.text, draft.files, recipients) {
         if (usageUpdate == 0 || (!details && work?.running != false)) return@LaunchedEffect
         if (!details && usage != null) delay(175)
@@ -194,7 +222,7 @@ internal fun GroupChatScreen(
         )
     }
     fun mention(id: String) {
-        select(if (everyone) listOf(id) else (recipients + id).distinct(), false)
+        select(if (everyone) listOf(id) else (requested + id).distinct(), false)
     }
     fun locate(post: Long) {
         when {
@@ -204,8 +232,18 @@ internal fun GroupChatScreen(
         }
     }
     if (panel == "details") {
+        if (unlink) AlertDialog(
+            onDismissRequest = { unlink = false },
+            title = { Text(stringResource(R.string.peer_unlink)) },
+            text = { Text(stringResource(R.string.remote_members_unlink)) },
+            confirmButton = { TextButton({
+                unlink = false
+                submit { peers.disconnect(room) }
+            }) { Text(stringResource(R.string.peer_unlink)) } },
+            dismissButton = { TextButton({ unlink = false }) { Text(stringResource(R.string.group_cancel)) } }
+        )
         GroupDetailsScreen(
-            profile, candidates, editable, saving, error?.let { stringResource(it) },
+            profile, memberCount, candidates, editable && !peers.waiting, saving, error?.let { stringResource(it) },
             { panel = null }, { next ->
                 submit {
                     binding.save(shown, next)
@@ -223,13 +261,23 @@ internal fun GroupChatScreen(
             {
                 submit {
                     draft.sending()
-                    binding.act(shown, "delete_group")
-                    draft.detach()
-                    onBack()
+                    withContext(NonCancellable) {
+                        binding.act(shown, "delete_group")
+                        draft.detach()
+                        try {
+                            peers.disconnect(room, deleted = true)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            warn(R.string.remote_members_cleanup)
+                        } finally {
+                            onBack()
+                        }
+                    }
                 }
             },
             DocumentSave { original, draftText ->
-                if (!editable || original != profile.announcement) false else try {
+                if (!editable || peers.waiting || original != profile.announcement) false else try {
                     binding.save(shown, profile.copy(announcement = draftText))
                     refresh++
                     true
@@ -240,7 +288,36 @@ internal fun GroupChatScreen(
                     false
                 }
             },
-            preferences
+            {
+                preferences()
+                SectionCard(stringResource(R.string.remote_members)) {
+                    peers.host?.let { Text(it.string("id")) }
+                    if (former.isNotEmpty()) {
+                        Text(stringResource(R.string.remote_members_historical))
+                        val names = former.map { it.member }
+                        names.forEach { Text(it.approvalLabel(names)) }
+                    }
+                    remote.forEach { Text(it.nameIn(remote)) }
+                    if (peers.problem != 0 || peers.waiting) TextButton({ peers.retry() }) {
+                        Text(stringResource(if (peers.problem != 0) peers.problem else R.string.remote_members_waiting),
+                            color = MaterialTheme.colorScheme.error)
+                    }
+                    if (peers.host == null || peers.linked) InviteVpsFriends(peers, editable && !peers.waiting, peers.chosen, former) { selection ->
+                        submit {
+                            try {
+                                peers.invite(shown, selection)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                error = vpsIssue(e.bindingCode())
+                            }
+                        }
+                    }
+                    if (peers.host != null) TextButton({ unlink = true }, enabled = editable) {
+                        Text(stringResource(R.string.peer_unlink))
+                    }
+                }
+            }
         )
         return
     }
@@ -288,7 +365,7 @@ internal fun GroupChatScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 ChatBackButton(onBack, 0)
-                GroupChatHeading(profile.title, profile.members.size, Modifier.weight(1f)) { panel = "details" }
+                GroupChatHeading(profile.title, memberCount, Modifier.weight(1f)) { panel = "details" }
                 GroupTopMenu({
                     search = !search
                     query = ""
@@ -342,6 +419,20 @@ internal fun GroupChatScreen(
             }
             ChatDock(editorOutset = 0.dp, notices = {
                 ChatAudioControls(draft)
+                if (former.isNotEmpty()) TextButton({ panel = "details" }) {
+                    Text(stringResource(R.string.remote_members_reconnect, former.size))
+                }
+                if (peers.problem != 0 || peers.waiting) {
+                    val message = if (peers.problem != 0) peers.problem else R.string.remote_members_waiting
+                    TextButton({
+                        if (peers.needsConfirmation) panel = "details" else peers.retry()
+                    }) { Text(stringResource(message), color = MaterialTheme.colorScheme.error) }
+                }
+                if (staleEveryone) TextButton({ select(emptyList(), false) }) {
+                    Text(stringResource(R.string.remote_members_all_changed))
+                } else if (missing) TextButton({ select(recipients + invited, false) }) {
+                    Text(stringResource(R.string.remote_members_stale))
+                } else if (unsupported) Text(stringResource(R.string.remote_members_text))
                 error?.let { issue ->
                     TextButton({
                         error = null
@@ -363,8 +454,10 @@ internal fun GroupChatScreen(
                         input = it
                         if (it.text != draft.text) draft.text = it.text
                     },
-                    profile.members, people, candidates, recipients, { select(it, false) },
-                    everyone, { select(emptyList(), it) }, editorFocus, ::mention, draft, saving || audio.capturing(),
+                    roster, people + remoteIds, candidates, requested, { select(it, false) },
+                    everyone, {
+                        if (it && remote.isNotEmpty()) select(memberIds + remoteIds, false) else select(emptyList(), it)
+                    }, editorFocus, ::mention, draft, saving || audio.capturing(),
                     chatComposerHeight(availableHeight, work?.running == true), { target ->
                         GroupContextButton(profile.members, recipients, usage, work, Modifier.size(target, DalappSpacing.TouchTarget)) {
                             panel = "context"
@@ -372,15 +465,25 @@ internal fun GroupChatScreen(
                     }, {
                         draft.error = null
                         if (draft.loading) draft.restore() else draft.flush()
-                    }, true,
+                    }, !disabled,
                     media, onSpeech, draft::remove
                 ) {
                     focus.clearFocus(force = true)
                     if (editor == null) select(emptyList(), false)
                     val request = checkNotNull(draft.group).string("request")
                     submit {
-                        binding.send(shown, draft, request, recipients)
+                        try {
+                            binding.send(shown, draft, request, recipients, peers, invited)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (invited.isEmpty()) throw e
+                            error = vpsIssue(e.bindingCode())
+                            peers.retry()
+                            return@submit
+                        }
                         input = TextFieldValue()
+                        if (peers.linked) peers.retry()
                         refresh++
                         bottom++
                     }

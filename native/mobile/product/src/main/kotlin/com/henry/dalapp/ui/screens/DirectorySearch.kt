@@ -18,12 +18,20 @@ import com.henry.dalapp.ui.navigation.Route
 @Composable
 internal fun DirectorySearch(inbox: Inbox, resident: AndroidResident, back: () -> Unit, open: (String) -> Unit,
     navigate: (Route) -> Unit, input: String, onInput: (String) -> Unit) {
+    var remote by remember { mutableStateOf(false) }
+    if (remote) {
+        RemoteSearch(resident, input) { remote = false }
+        return
+    }
     val query = input.trim()
     val rows = remember(inbox.rows, query) { inbox.rows.filter { it.name.contains(query, true) } }
     SubPageScaffold(stringResource(R.string.inbox_search_title), back) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding().padding(horizontal = 16.dp)) {
             OutlinedTextField(input, onInput, Modifier.fillMaxWidth(), singleLine = true,
                 placeholder = { Text(stringResource(R.string.inbox_search_local_hint)) })
+            TextButton(onClick = { remote = true }) {
+                Text(stringResource(R.string.remote_search_choose))
+            }
             JournalResults(resident, query, showEmpty = rows.isEmpty(), names = {
                 items(rows, key = { it.key }) { row ->
                     Row(Modifier.fillMaxWidth().clickable { open(row.key) }.padding(6.dp),

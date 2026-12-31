@@ -1,0 +1,9 @@
+<resources>
+    <string name="office_position">%1$d / %2$d　%3$s</string>
+    <string name="office_grid_hint">左右滑动查看表格。表格预览有行列限制，完整内容请切到文字。</string>
+    <string name="office_prev">上一页</string>
+    <string name="office_next">下一页</string>
+    <string name="office_preview">分页查看</string>
+    <string name="office_full_text">查看全文</string>
+    <string name="office_chart_unavailable">这页没有可读取的图表数值，请用演示软件查看原件。</string>
+</resources>

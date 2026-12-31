@@ -7,6 +7,12 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
+mod details;
+
+pub(super) fn request(who: &str, id: &str) -> String {
+    format!("v37:{who}:{id}")
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileRef {
@@ -39,6 +45,16 @@ struct Message {
     is_error: bool,
     #[serde(default)]
     requires_review: bool,
+    #[serde(default = "no_calls")]
+    tool_calls: serde_json::Value,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    tool_status: Option<String>,
+    translation: Option<String>,
+}
+
+fn no_calls() -> serde_json::Value {
+    serde_json::Value::Array(Vec::new())
 }
 
 enum Origin<'a> {
@@ -153,17 +169,13 @@ impl Journal<'_> {
         Ok(())
     }
 
-    fn push(&mut self, msg: Message) -> Result<()> {
+    fn push(&mut self, msg: &Message) -> Result<()> {
         match msg.role.as_str() {
             "USER" => {
                 self.db.execute(
                     "INSERT INTO runs(assistant,origin,request,policy,phase)
                     SELECT ?1,id,?2,1,?3 FROM grants WHERE scope='owner'",
-                    params![
-                        self.id,
-                        format!("v37:{}:{}", self.id, msg.id),
-                        Phase::Interrupted
-                    ],
+                    params![self.id, request(self.id, &msg.id), Phase::Interrupted],
                 )?;
                 let run = self.db.last_insert_rowid();
                 self.db.execute("INSERT INTO chat_turns(run,root,selection,service,model) VALUES(?1,?1,0,'','')",[run])?;
@@ -183,8 +195,8 @@ impl Journal<'_> {
                 let (run, _) = self.latest.ok_or(Error::Content)?;
                 let thoughts = msg
                     .thoughts
-                    .into_iter()
-                    .map(|s| s.text)
+                    .iter()
+                    .map(|s| s.text.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
                 if self.db.execute(
@@ -233,31 +245,74 @@ pub(super) fn phone(
     id: &str,
     report: &mut Report,
 ) -> Result<()> {
-    let mut journal = Journal {
+    let journal = Journal {
         db,
         source: Origin::Phone(root),
         id,
         latest: None,
         report,
     };
+    read_phone(old, db, owner, id, Some(journal))
+}
+
+// 38 and 39 already imported the underlying exchanges. Resolve only their
+// immutable user-message keys; a missing or edited exchange stays missing.
+pub(super) fn supplement(old: &Connection, db: &Connection) -> Result<()> {
+    let mut people = old.prepare("SELECT conversationId FROM local_assistants")?;
+    for row in people.query_map([], |row| row.get::<_, String>(0))? {
+        let owner = row?;
+        read_phone(old, db, &owner, &super::records::local_id(&owner), None)?;
+    }
+    Ok(())
+}
+
+fn read_phone(
+    old: &Connection,
+    db: &Connection,
+    owner: &str,
+    id: &str,
+    mut journal: Option<Journal<'_>>,
+) -> Result<()> {
+    let mut details = details::Ledger::new(db, id);
     let mut stmt = old.prepare(
-        "SELECT id,role,content,createdAt,attachmentsJson,thoughtsJson,isError,requiresReview
+        "SELECT id,role,content,createdAt,attachmentsJson,thoughtsJson,isError,requiresReview,
+            toolCallsJson,toolCallId,toolName,toolStatus,translation
         FROM messages WHERE conversationId=? ORDER BY position",
     )?;
     let mut rows = stmt.query([owner])?;
     while let Some(row) = rows.next()? {
-        journal.push(Message {
+        let message = Message {
             id: row.get(0)?,
             role: row.get(1)?,
             content: row.get(2)?,
             created_at: row.get(3)?,
-            attachments: parse(&row.get::<_, String>(4)?)?,
-            thoughts: parse(&row.get::<_, String>(5)?)?,
+            attachments: if journal.is_some() {
+                parse(&row.get::<_, String>(4)?)?
+            } else {
+                Vec::new()
+            },
+            thoughts: if journal.is_some() {
+                parse(&row.get::<_, String>(5)?)?
+            } else {
+                Vec::new()
+            },
             is_error: row.get(6)?,
             requires_review: row.get(7)?,
-        })?;
+            // The old reader accepted incomplete call lists. Record an
+            // unknown outcome instead of discarding the entire conversation.
+            tool_calls: serde_json::from_str(&row.get::<_, String>(8)?)
+                .unwrap_or(serde_json::Value::Null),
+            tool_call_id: row.get(9)?,
+            tool_name: row.get(10)?,
+            tool_status: row.get(11)?,
+            translation: row.get(12)?,
+        };
+        if let Some(journal) = &mut journal {
+            journal.push(&message)?;
+        }
+        details.push(&message)?;
     }
-    Ok(())
+    details.finish()
 }
 
 pub(super) fn host(
@@ -274,6 +329,7 @@ pub(super) fn host(
         latest: None,
         report,
     };
+    let mut details = details::Ledger::new(db, id);
     let mut stmt =
         old.prepare("SELECT id,body FROM messages WHERE owner=? AND journal='' ORDER BY seq")?;
     let mut rows = stmt.query([owner])?;
@@ -282,9 +338,10 @@ pub(super) fn host(
         if msg.id != row.get::<_, String>(0)? {
             return Err(Error::Content);
         }
-        journal.push(msg)?;
+        journal.push(&msg)?;
+        details.push(&msg)?;
     }
-    Ok(())
+    details.finish()
 }
 
 pub(super) fn draft_files(

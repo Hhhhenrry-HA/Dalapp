@@ -123,6 +123,7 @@ internal fun ProfileEditor(resident: AndroidResident, owner: String, back: () ->
                     ) { voice = true }
                 }
             }
+            FriendMedia(resident, owner)
             if (failed) TextButton(onClick = { retry++ }) { Text(stringResource(R.string.memory_retry)) }
         }
     }

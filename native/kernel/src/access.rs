@@ -142,7 +142,11 @@ impl Home {
     pub fn revoke_forwarder(&self, owner: &Credential, target: &Target, origin: i64) -> Result<()> {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
-        self.check_target(&state.db, target)?;
+        // A retired contact has already lost its grants. Its owner must still
+        // be able to finish removing the matching device from their vault.
+        if target.home != self.id {
+            return Err(Error::Denied);
+        }
         if state.db.execute(
             "UPDATE grants SET verifier=NULL WHERE id=? AND assistant=? AND scope='forward'",
             params![origin, target.assistant],

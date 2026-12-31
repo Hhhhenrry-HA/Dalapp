@@ -1,4 +1,5 @@
 //! Owner-only file access. No assistant grant or executable command is created.
+mod sftp;
 use super::{Account, Editor, Settings, field, fingerprint};
 use dalapp_kernel::{Error, Result};
 use serde_json::{Value, json};
@@ -32,6 +33,31 @@ fn components(path: &str, root: bool) -> Result<Vec<&str>> {
         return Err(Error::Invalid);
     }
     Ok(path.split('/').collect())
+}
+
+/// Empty means the login home. Relative directories are always relative to
+/// that home, not to a previous terminal or file browser visit.
+pub(super) fn root(input: &str) -> Option<String> {
+    let raw = input.trim();
+    let absolute = raw.starts_with('/');
+    let raw = raw
+        .strip_prefix("~/")
+        .unwrap_or(if raw == "~" { "" } else { raw });
+    let mut root = if absolute {
+        String::from("/")
+    } else {
+        String::new()
+    };
+    for part in raw.split('/').filter(|s| !matches!(*s, "" | ".")) {
+        if !valid_name(part) {
+            return None;
+        }
+        if !root.is_empty() && root != "/" {
+            root.push('/');
+        }
+        root.push_str(part);
+    }
+    (root.len() <= 4095).then_some(root)
 }
 
 fn expected<'a>(
@@ -73,7 +99,7 @@ pub(super) fn request(
         folder
     };
     let parts = components(path, op == "list")?;
-    let mut plan = json!({"op":"files","method":op,"parts":parts,"limit":LIMIT});
+    let mut plan = json!({"method":op});
     match op {
         "list" => {
             if let Some(after) = req.get("after") {
@@ -100,8 +126,8 @@ pub(super) fn request(
         }
         _ => return Err(Error::Invalid),
     }
-    // No transparent retries: the remote process may already have committed.
-    let mut reply = settings.send(account, &plan)?;
+    // No transparent retries: the server may already have committed.
+    let mut reply = sftp::request(settings, account, &parts, &plan)?;
     if reply["status"] != "ok" {
         return Ok(reply);
     }
@@ -170,6 +196,10 @@ mod tests {
 
     #[test]
     fn remote_writes_are_bound_to_the_open_file_and_server() {
+        assert_eq!(root("./").as_deref(), Some(""));
+        assert_eq!(root("~//project").as_deref(), Some("project"));
+        assert_eq!(root("/srv/./data/").as_deref(), Some("/srv/data"));
+        assert!(root("../escape").is_none());
         for path in [
             "",
             "/a",
@@ -182,7 +212,9 @@ mod tests {
             assert!(components(path, false).is_err());
         }
         let mut account = Account {
+            profile: None,
             name: String::new(),
+            root: String::new(),
             user: "me".into(),
             host: "server".into(),
             port: 22,
@@ -209,6 +241,9 @@ mod tests {
         );
         assert!(expected(&editor, &account, path, &json!(8)).is_err());
         assert!(expected(&editor, &account, "other", &json!(9)).is_err());
+        account.root = "/elsewhere".into();
+        assert!(expected(&editor, &account, path, &json!(9)).is_err());
+        account.root.clear();
         account.pin = "second".into();
         assert!(expected(&editor, &account, path, &json!(9)).is_err());
     }

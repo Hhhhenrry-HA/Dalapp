@@ -140,12 +140,6 @@ pub struct Preset {
 }
 
 impl Preset {
-    // With an inherited switch DeepSeek may stream reasoning even when a
-    // manually configured preset does not advertise a thinking control.
-    pub(super) fn accepts_reasoning(&self) -> bool {
-        self.reasoning || is_deepseek(&self.name)
-    }
-
     const BYTES: usize = 335;
     const TOKENS: usize = 100;
 

@@ -39,6 +39,8 @@ internal fun GroupProfileDialog(
     onSave: (GroupProfile) -> Unit,
     onDelete: (() -> Unit)? = null,
     editable: Boolean = true,
+    remoteSelected: Boolean = false,
+    remoteChoices: @Composable () -> Unit = {},
 ) {
     var title by rememberSaveable { mutableStateOf(initial?.title.orEmpty()) }
     var announcement by rememberSaveable { mutableStateOf(initial?.announcement.orEmpty()) }
@@ -73,11 +75,14 @@ internal fun GroupProfileDialog(
                     label = { Text(stringResource(R.string.group_announcement)) }
                 )
                 Text(stringResource(R.string.group_members), style = MaterialTheme.typography.titleSmall)
-                if (choices.isEmpty()) Text(stringResource(R.string.group_no_members), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (choices.isEmpty() && !remoteSelected) Text(
+                    stringResource(R.string.remote_members_no_local), color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 GroupCandidateChoices(choices, selected, editable) { id, next ->
                     selected = ArrayList(selected.toSet().let { if (next) it + id else it - id })
                 }
+                remoteChoices()
                 if (onDelete != null) TextButton(onClick = onDelete, enabled = editable) {
                     Text(stringResource(R.string.group_delete), color = MaterialTheme.colorScheme.error)
                 }
@@ -85,7 +90,7 @@ internal fun GroupProfileDialog(
         },
         confirmButton = {
             val members = choices.map { it.member }.filter { it.id in selected }
-            TextButton(enabled = editable && title.isNotBlank() && members.isNotEmpty(), onClick = {
+            TextButton(enabled = editable && title.isNotBlank() && (members.isNotEmpty() || remoteSelected), onClick = {
                 onSave(GroupProfile(title.trim(), members, announcement.trim()))
             }) { Text(stringResource(if (initial == null) R.string.group_create_action else R.string.group_save)) }
         },

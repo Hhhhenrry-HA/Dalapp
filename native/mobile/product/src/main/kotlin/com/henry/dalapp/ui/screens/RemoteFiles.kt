@@ -85,7 +85,13 @@ internal fun RemoteFiles(devices: DeviceList, account: JsonObject, close: () -> 
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding().padding(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(account.string("id"), style = MaterialTheme.typography.titleSmall)
-            Text((file?.path ?: folder).ifEmpty { stringResource(if (file == null) R.string.remote_files_home else R.string.remote_files_new) })
+            val root = account.string("root").ifBlank { stringResource(R.string.remote_files_home) }
+            val path = file?.path ?: folder
+            Text(when {
+                path.isNotEmpty() -> root.trimEnd('/') + "/" + path
+                file == null -> root
+                else -> stringResource(R.string.remote_files_new)
+            })
             devices.Status()
             if (file != null) {
                 Row {

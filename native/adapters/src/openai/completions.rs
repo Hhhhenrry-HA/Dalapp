@@ -1,8 +1,8 @@
 //! Chat Completions has two distinct end signals: the choice closes its content,
 //! then [DONE] closes the stream (optionally after one usage-only chunk).
 use super::{
-    Invalid, Limit, MAX_CALLS, MAX_NAME, Protocol, REPLY, Reply, Result, charge, encode,
-    identifier, json, reply::RawCall, service, sse::Events,
+    Incomplete, Invalid, Limit, MAX_CALLS, MAX_NAME, Protocol, REPLY, Reply, Result, charge,
+    encode, identifier, json, reply::RawCall, service, sse::Events,
 };
 use dalapp_kernel::chat::{Delta, Request};
 use serde_json::Value;
@@ -34,23 +34,30 @@ pub(super) fn read(
     progress: &mut dyn FnMut(Delta) -> bool,
 ) -> Result<Reply> {
     let mut events = Events::new(input);
+    let mut document = events.document()?;
     let mut reply = Reply::default();
     let mut calls = BTreeMap::new();
     let mut left = REPLY;
     let mut finished = false;
     let mut role = false;
     loop {
-        let event = events.next()?;
-        if event.name.as_deref().is_some_and(|name| name != "message") {
-            return Err(Invalid);
-        }
-        if event.data == "[DONE]" {
-            if !finished || calls.keys().copied().ne(0..calls.len()) {
+        let whole = document.is_some();
+        let chunk = if let Some(mut body) = document.take() {
+            normalize_message(&mut body)?;
+            body
+        } else {
+            let event = events.next()?;
+            if event.name.as_deref().is_some_and(|name| name != "message") {
                 return Err(Invalid);
             }
-            return reply.finish(request, calls.into_values().collect());
-        }
-        let chunk = json::event(&event.data)?;
+            if event.data.trim() == "[DONE]" {
+                if !finished || calls.keys().copied().ne(0..calls.len()) {
+                    return Err(Invalid);
+                }
+                return reply.finish(request, calls.into_values().collect());
+            }
+            json::event(&event.data)?
+        };
         if !chunk["error"].is_null() || !chunk["refusal"].is_null() {
             return Err(Invalid);
         }
@@ -89,6 +96,7 @@ pub(super) fn read(
                 "role",
                 "content",
                 "reasoning_content",
+                "reasoning",
                 "tool_calls",
                 "refusal",
                 "function_call",
@@ -103,7 +111,13 @@ pub(super) fn read(
             }
             role = true;
         }
-        let reasoning = json::optional(&delta["reasoning_content"])?;
+        let mut reasoning = json::optional(&delta["reasoning_content"])?;
+        if let Some(other) = json::optional(&delta["reasoning"])? {
+            if reasoning.is_some_and(|value| value != other) {
+                return Err(Invalid);
+            }
+            reasoning = Some(other);
+        }
         let text = json::optional(&delta["content"])?;
         if reasoning.is_some() && request.is_none() {
             return Err(Invalid);
@@ -121,7 +135,49 @@ pub(super) fn read(
             _ => return Err(Invalid),
         };
         reply.emit(reasoning, text, &mut left, progress)?;
+        if whole {
+            if !finished {
+                return Err(Incomplete);
+            }
+            return reply.finish(request, calls.into_values().collect());
+        }
     }
+}
+
+// A non-streaming completion has a single assistant message, not partial
+// deltas. Tool identity comes from the ordered array, never from a guessed id.
+fn normalize_message(body: &mut Value) -> Result<()> {
+    let [choice] = body["choices"]
+        .as_array_mut()
+        .ok_or(Invalid)?
+        .as_mut_slice()
+    else {
+        return Err(Invalid);
+    };
+    if !choice["delta"].is_null() || choice["message"]["role"] != "assistant" {
+        return Err(Invalid);
+    }
+    let mut message = choice["message"].take();
+    for key in ["annotations", "tool_calls"] {
+        if message[key].as_array().is_some_and(Vec::is_empty) {
+            message.as_object_mut().ok_or(Invalid)?.remove(key);
+        }
+    }
+    if let Some(calls) = message["tool_calls"].as_array_mut() {
+        for (index, call) in calls.iter_mut().enumerate() {
+            if call["type"] != "function"
+                || call
+                    .get("index")
+                    .is_some_and(|v| v.as_u64() != Some(index as u64))
+                || !call["function"]["arguments"].is_string()
+            {
+                return Err(Invalid);
+            }
+            call["index"] = index.into();
+        }
+    }
+    choice["delta"] = message;
+    Ok(())
 }
 
 fn fragments(value: &Value, calls: &mut BTreeMap<usize, RawCall>, left: &mut usize) -> Result<()> {

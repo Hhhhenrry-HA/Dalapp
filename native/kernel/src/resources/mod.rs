@@ -15,13 +15,13 @@ mod references;
 mod shell;
 mod skills;
 // 0.0.37 → 0.0.38 only. Remove this module and its platform callers in 0.0.39.
-pub mod upgrade37;
 mod tools;
+pub mod upgrade37;
 mod web;
 pub(crate) mod workspace;
 pub use workspace::{
-    DocumentAction, EntryKey, PREVIEW_BYTES, Workspace, WorkspaceAction, WorkspaceFile,
-    WorkspaceRead,
+    DocumentAction, EntryKey, PREVIEW_BYTES, TerminalBase, Workspace, WorkspaceAction,
+    WorkspaceFile, WorkspaceRead,
 };
 
 use crate::{Credential, Error, Grant, Home, Phase, Result, Target};
@@ -45,8 +45,8 @@ pub use host::{
     ResourceHost, Review, VoiceGenerator,
 };
 pub use memory::{MemoryBook, MemoryCursor, MemoryDoc, MemoryEdit, MemoryKey, MemoryPage};
-pub use skills::{MAX_SKILL_BYTES, Skill, SkillDraft, SkillLibrary, SkillSource};
 pub use shell::RemoteShell;
+pub use skills::{MAX_SKILL_BYTES, Skill, SkillDraft, SkillLibrary, SkillSource};
 pub use tools::WriteSide;
 pub(crate) use tools::encode_image;
 pub(crate) use tools::vision_evidence;

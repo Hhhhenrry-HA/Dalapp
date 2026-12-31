@@ -521,7 +521,7 @@ function guestControls(ctx) {
     dialog = {id, ...result};
     modal(pc.openGuest, lines.join('') + button('guest-chat', pc.visitorRefresh, id) +
       (result.next != null ? button('guest-more', pc.visitorMore, id) : '') +
-      (result.send && result.ready && result.writable
+      (result.send && result.ready
         ? field(pc.visitorText,'pcGuestText',8000) + primary('guest-send',pc.visitorSend)
         : note(pc.readOnly)));
   }

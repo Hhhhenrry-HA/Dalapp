@@ -139,7 +139,7 @@ internal fun ContextUsageButton(
     val label = description ?: contextUsageLabel(contextUsage, limit, processing)
     IconButton(onClick = onClick, modifier = modifier.semantics { contentDescription = label }) {
         val ring = Modifier.size(22.dp).clearAndSetSemantics {}
-        if (processing || (contextUsage == ContextUsage.Pending && limit > 0)) {
+        if (processing) {
             CircularProgressIndicator(ring, strokeWidth = 3.dp, trackColor = contextTrackColor())
         } else if (showUnavailable && (contextUsage !is ContextUsage.Ready || limit <= 0)) {
             Icon(Icons.AutoMirrored.Rounded.HelpOutline, null, ring, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -244,13 +244,7 @@ internal fun ContextSheetContent(
         AlertDialog(
             onDismissRequest = { confirm = false },
             title = { Text(stringResource(R.string.context_confirm_title)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.context_confirm_model, compactModel))
-                    Text(stringResource(R.string.context_confirm_history))
-                    Text(stringResource(R.string.context_automatic_memory))
-                }
-            },
+            text = { Text(stringResource(R.string.context_confirm_model, compactModel)) },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.context_cancel)) } },
             confirmButton = {
                 Button(enabled = canCompact && !busy, onClick = {

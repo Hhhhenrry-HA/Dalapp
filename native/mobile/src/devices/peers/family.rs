@@ -29,7 +29,10 @@ pub(super) fn manage(link: &mut Link<'_, '_, '_, '_>, editor: &mut Editor, data:
     let Destination::Ssh(account) = &link.destination else {
         return Err(Error::Denied.into());
     };
-    let public = account.public();
+    // Only a transport endpoint belongs in an invitation. Never share a
+    // local account label, workspace path or credential availability.
+    let mut public = Account::new("", &account.host, account.port, &account.user)?.public();
+    public["pin"] = json!(account.pin);
     match field(data, "op")? {
         "members" => link.route("family", &json!({"op":"list"}), true),
         "remove" => link.route("family", &json!({"op":"remove","id":data["id"]}), false),
@@ -140,7 +143,9 @@ pub(super) fn guest(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn()
                 return Err(Error::Invalid.into());
             }
             let mut account = Account {
+                profile: None,
                 name: String::new(),
+                root: String::new(),
                 host: field(endpoint, "host")?.to_owned(),
                 user: field(endpoint, "user")?.to_owned(),
                 pin: field(endpoint, "pin")?.to_owned(),

@@ -164,13 +164,26 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
         if (Thread.currentThread().isInterrupted) return status("connection")
         if (account["verify_only"]?.jsonPrimitive?.boolean == true) return status("ok")
         val loopback = account["loopback"]?.jsonPrimitive?.int
-        val stream: Channel = if (loopback != null) {
+        val sftp = account["sftp"]?.jsonPrimitive?.boolean == true
+        val shellStart = account["shell_start"]?.jsonPrimitive?.content
+        val stream: Channel = if (sftp) {
+            (link.openChannel("subsystem") as ChannelSubsystem).apply {
+                setSubsystem("sftp")
+                setWantReply(true)
+            }
+        } else if (loopback != null) {
             require(command == null && loopback in 49152..65535)
             (link.openChannel("direct-tcpip") as com.jcraft.jsch.ChannelDirectTCPIP).apply {
                 setHost("127.0.0.1")
                 setPort(loopback)
                 setOrgIPAddress("127.0.0.1")
                 setOrgPort(0)
+            }
+        } else if (shellStart != null) {
+            (link.openChannel("exec") as ChannelExec).apply {
+                setPty(true)
+                setPtyType("xterm-256color", 80, 24, 0, 0)
+                setCommand(shellStart)
             }
         } else if (command == null) {
             (link.openChannel("shell") as ChannelShell).apply {
@@ -182,7 +195,9 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
         input = stream.inputStream
         output = stream.outputStream
         try { stream.connect(15000) }
-        catch (_: JSchException) { return status(if (command == null) "no_shell" else "connection") }
+        catch (_: JSchException) {
+            return status(if (sftp) "no_sftp" else if (command == null) "no_shell" else "connection")
+        }
         return status("connected")
     }
 

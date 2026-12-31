@@ -1,7 +1,7 @@
 //! A submit-only port. This is not an owner envelope with a different role.
 //! Platform authentication and transport framing stay outside the JSON body.
 use crate::{Code, PROTOCOL, Resident, Response};
-use dalapp_kernel::{Credential, Error, Grant, Result, Scope, Submission, Target};
+use dalapp_kernel::{Credential, Error, Grant, Result, Scope, Submission, Target, chat::Seen};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -33,10 +33,19 @@ impl Resident {
     /// Grant identity, target, idempotency and model availability are checked
     /// together by the same writer that accepts ordinary private messages.
     pub fn forward(&self, credential: &Credential, message: &[u8]) -> Vec<u8> {
-        self.accept_forward(credential, message).encode()
+        self.accept_forward(credential, message, None).encode()
     }
 
-    fn accept_forward(&self, credential: &Credential, bytes: &[u8]) -> Response {
+    pub fn forward_seen(&self, credential: &Credential, message: &[u8], seen: Seen) -> Response {
+        self.accept_forward(credential, message, Some(seen))
+    }
+
+    fn accept_forward(
+        &self,
+        credential: &Credential,
+        bytes: &[u8],
+        seen: Option<Seen>,
+    ) -> Response {
         if bytes.len() > FORWARD_LIMIT {
             return Response::Error(Code::Budget);
         }
@@ -61,10 +70,10 @@ impl Resident {
         let Ok(models) = self.core.models() else {
             return Response::Error(Code::Storage);
         };
-        if let Err(error) = self
-            .core
-            .home
-            .forward_chat(credential, &input, &models.installed())
+        if let Err(error) =
+            self.core
+                .home
+                .forward_chat(credential, &input, &models.installed(), seen)
         {
             return Response::Error(error.into());
         }

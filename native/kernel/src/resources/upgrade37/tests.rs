@@ -25,7 +25,9 @@ const B: &str = "10112233-4455-4677-8899-aabbccddeeff";
 fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<()> {
     let tmp = Temp::new()?;
     let root = &tmp.0;
-    let target = root.join("home");
+    let install = root.join("dalapp-mobile");
+    snapshot::private_dir(&install)?;
+    let target = install.join("home");
     let owner = Credential::issue()?;
     let old = Connection::open(root.join("dalapp.db"))?;
     old.execute_batch("PRAGMA user_version=17;
@@ -62,8 +64,10 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
         "INSERT INTO conversations VALUES(?,'旧群',NULL,NULL,103)",
         [format!("group:{B}")],
     )?;
-    let roster = serde_json::json!({"id":"roster","profile":{"title":"旧群","members":[{"id":A,"name":"同名"},{"id":"other:1","name":"同名"}]}});
-    let post = serde_json::json!({"id":"open","text":"历史提问","mentions":[A]});
+    let remote = format!("host:{B}:{A}");
+    let roster = serde_json::json!({"id":"roster","profile":{"title":"旧群","members":[{"id":A,"name":"同名"},
+        {"id":"other:1","name":"同名"},{"id":remote,"name":"同名","device":"旧服务器"}]}});
+    let post = serde_json::json!({"id":"open","text":"历史提问","mentions":[A,remote]});
     for (at, body) in [roster, post].into_iter().enumerate() {
         old.execute(
             "INSERT INTO messages VALUES('e',?,?, 'NOTICE',?,106,'[]','[]',0,0)",
@@ -93,6 +97,39 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
         "INSERT INTO messages VALUES('5',?,4,'CHECKPOINT','失败',104,
         '[]','[]',0,0,?)",
         params![A, r#"{"archivedThrough":2,"skipped":true}"#],
+    )?;
+    old.execute_batch(
+        "ALTER TABLE messages ADD COLUMN toolCallsJson TEXT NOT NULL DEFAULT '[]';
+         ALTER TABLE messages ADD COLUMN toolCallId TEXT;
+         ALTER TABLE messages ADD COLUMN toolName TEXT;
+         ALTER TABLE messages ADD COLUMN toolStatus TEXT;
+         ALTER TABLE messages ADD COLUMN translation TEXT;",
+    )?;
+    old.execute(
+        "UPDATE messages SET translation='old question' WHERE id=?",
+        [A],
+    )?;
+    old.execute("UPDATE messages SET translation='done' WHERE id='3'", [])?;
+    for (position, calls) in [
+        (2, r#"[{"id":"0","name":"read_file","argumentsJson":"{}"}]"#),
+        (
+            4,
+            r#"[{"id":"0","name":"write_file","argumentsJson":"{}"}]"#,
+        ),
+    ] {
+        old.execute(
+            "INSERT INTO messages(id,conversationId,position,role,content,createdAt,attachmentsJson,thoughtsJson,isError,requiresReview,toolCallsJson)
+             VALUES(?,?,?,'ASSISTANT','',105,'[]','[]',0,0,?)",
+            params![format!("step-{position}"),B,position,calls],
+        )?;
+    }
+    old.execute(
+        "INSERT INTO messages(id,conversationId,position,role,content,createdAt,attachmentsJson,thoughtsJson,isError,requiresReview,toolCallId,toolName,toolStatus)
+         VALUES('receipt',?,3,'TOOL','result',106,'[]','[]',0,0,'0','read_file','SUCCEEDED')", [B],
+    )?;
+    old.execute(
+        "INSERT INTO messages(id,conversationId,position,role,content,createdAt,attachmentsJson,thoughtsJson,isError,requiresReview)
+         VALUES('check',?,5,'NOTICE','verify the files',107,'[]','[]',1,1)", [B],
     )?;
     drop(old);
     let db = fs::read(root.join("dalapp.db"))?;
@@ -124,10 +161,87 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
         (2, 2, 2, 1)
     );
     assert!(matches!(convert(), Err(Error::Conflict)));
-    repair_phone(&target, &owner, root, root, |_, _| Err(Error::Denied))?;
-    repair_phone(&target, &owner, root, root, |_, _| Err(Error::Denied))?;
+    // Exercise a direct conversion, then simulate the records omitted by 38.
+    {
+        let fresh = Home::open(&target, &owner)?;
+        let state = fresh.state()?;
+        for table in [
+            "chat_group_history",
+            "chat_history_details",
+            "chat_translations",
+        ] {
+            assert!(
+                state
+                    .db
+                    .prepare(&format!("SELECT 1 FROM {table}"))?
+                    .exists([])?
+            );
+        }
+        state.db.execute_batch(
+            "DELETE FROM chat_group_history;
+             DELETE FROM chat_history_details;
+             DELETE FROM chat_translations WHERE line='answer';
+             UPDATE chat_translations SET translated='new question' WHERE line='question';",
+        )?;
+    }
+    let ui = Connection::open(root.join("chat-presentation.db"))?;
+    ui.execute_batch(
+        "PRAGMA user_version=1;
+        CREATE TABLE chat_presentation(key TEXT PRIMARY KEY,pinned,muted,nickname,avatar);
+        INSERT INTO chat_presentation VALUES('self',0,0,'Me',NULL);",
+    )?;
+    ui.execute(
+        "INSERT INTO chat_presentation VALUES(?1,1,0,'',?2)",
+        params![B, format!("{A}.png")],
+    )?;
+    drop(ui);
+    fs::create_dir(root.join("chat-avatars"))?;
+    let photo = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
+    fs::write(root.join("chat-avatars").join(format!("{A}.png")), photo)?;
+    fs::create_dir(root.join("datastore"))?;
+    let prefs=b"\x0a\x14\x0a\x0atheme_mode\x12\x06\x2a\x04DARK\x0a\x1a\x0a\x14auto_compact_percent\x12\x02\x18\x50\x0a\x13\x0a\x0afont_scale\x12\x05\x15\x00\x00\xa0\x3f";
+    fs::write(
+        root.join("datastore/dalapp_preferences.preferences_pb"),
+        prefs,
+    )?;
+    // A locked speech profile must not delay the other channels. Clearing a
+    // restored nickname before the next launch must be a lasting edit.
+    fs::write(root.join("speech-config-v1"), "sealed")?;
+    let pending = repair_phone(&target, &owner, root, root, |_, _, _, service| {
+        if service.speech.is_some() {
+            Err(Error::Denied)
+        } else {
+            Ok(())
+        }
+    })?;
+    assert_eq!(pending.get("speech"), Some(&"locked"));
+    {
+        let first = Home::open(&target, &owner)?;
+        assert_eq!(first.appearance(&owner)?.nickname, "Me");
+        first.set_nickname(&owner, "")?;
+    }
+    let mut restored_speech = false;
+    let remaining = repair_phone(&target, &owner, root, root, |_, _, _, service| {
+        assert_eq!(service.speech.as_deref(), Some("sealed"));
+        restored_speech = true;
+        Ok(())
+    })?;
+    assert!(
+        remaining.is_empty()
+            && restored_speech
+            && !install.join("handover-phone-progress").exists()
+    );
+    assert!(repair_phone(&target, &owner, root, root, |_, _, _, _| Err(Error::Denied))?.is_empty());
     assert_eq!(db, fs::read(root.join("dalapp.db"))?);
     let home = Home::open(&target, &owner)?;
+    let display = home.appearance(&owner)?;
+    assert!(display.nickname.is_empty());
+    assert_eq!(display.avatars[&records::local_id(B)], A);
+    assert!(!display.avatars.contains_key(&records::local_id(A)));
+    assert_eq!(home.compression_preference(&owner)?.percent, 80);
+    let ui = serde_json::to_value(home.display_settings(&owner)?).unwrap();
+    assert_eq!(ui["themeMode"], "DARK");
+    assert_eq!(ui["fontScale"], 1.25);
     assert_eq!(
         (report.groups, report.posts, report.drafts, report.tasks),
         (1, 1, 1, 1)
@@ -141,6 +255,26 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
     );
     let group = home.groups(&owner, 0, 1)?.pop().ok_or(Error::Missing)?;
     assert_eq!(group.members, vec![records::local_id(A)]);
+    assert_eq!(group.former.len(), 1);
+    assert_eq!(group.former[0].server, records::local_id(B));
+    assert_eq!(group.former[0].assistant, records::local_id(A));
+    let target_for = |assistant| crate::Target {
+        home: group.home.clone(),
+        assistant,
+    };
+    let timeline = home.timeline(&owner, &target_for(records::local_id(B)), "", None, 8)?;
+    let details = timeline.turns[0]
+        .history_details
+        .as_ref()
+        .ok_or(Error::Missing)?;
+    assert_eq!(details[0]["result"], "result");
+    assert_eq!(details[0]["outcome"], "confirmed");
+    assert_eq!(details[1]["outcome"], "unknown");
+    assert_eq!(details[2]["review"], true);
+    let timeline = home.timeline(&owner, &target_for(records::local_id(A)), "", None, 8)?;
+    let lines = serde_json::json!(timeline.turns[0].lines);
+    assert_eq!(lines[0]["translation"]["text"], "new question");
+    assert_eq!(lines[1]["translation"]["text"], "done");
     assert_eq!(
         home.draft(&owner, &records::local_id(B), None)?
             .ok_or(Error::Missing)?
@@ -148,6 +282,14 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
         "未发送"
     );
     let state = home.state()?;
+    for table in ["chat_batches", "chat_operations"] {
+        assert!(
+            !state
+                .db
+                .prepare(&format!("SELECT 1 FROM {table}"))?
+                .exists([])?
+        );
+    }
     assert!(
         !state
             .db

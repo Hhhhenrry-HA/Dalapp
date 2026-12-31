@@ -179,6 +179,94 @@ fn inventory(root: &Path) -> Result<Index> {
     Ok(copy)
 }
 
+// Kept outside the v37 index: deployed 38/39 backups are sealed under the
+// original hash. Read Android's remaining private state once, without ever
+// opening Room/DataStore or starting an old writer.
+pub(super) fn phone_extras(parent: &Path, files: &Path, scratch: &Path) -> Result<PathBuf> {
+    let private = parent.parent().ok_or(Error::Invalid)?;
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("phone-backup-v37-")
+        {
+            backups.push(entry.path());
+        }
+    }
+    let sealed = |index: &Index| parent.join(format!("phone-{}", backup_name(index)));
+    let snapshot = |out: Option<&Path>| -> Result<Index> {
+        let mut index = Index::new();
+        let mut include = |file: PathBuf, name: &str| -> Result<()> {
+            if present(&file)? {
+                visit(&file, Path::new(name), out, &mut index)?;
+            }
+            Ok(())
+        };
+        let datastore = files.join("datastore");
+        if present(&datastore)? {
+            include(
+                datastore.join("dalapp_preferences.preferences_pb"),
+                "preferences.pb",
+            )?;
+        }
+        for (file, name) in [
+            ("speech-config-v1", "speech"),
+            ("mcp-ssh-installations", "mcp-installations"),
+        ] {
+            let bak = private.join(format!("{file}.bak"));
+            include(
+                if present(&bak)? {
+                    bak
+                } else {
+                    private.join(file)
+                },
+                name,
+            )?;
+        }
+        for suffix in ["", "-wal", "-journal"] {
+            let name = format!("chat-presentation.db{suffix}");
+            include(private.join(&name), &name)?;
+        }
+        include(private.join("chat-avatars"), "chat-avatars")?;
+        Ok(index)
+    };
+    let (backup, index) = if backups.is_empty() {
+        let copy = scratch.join("phone-extras");
+        private_dir(&copy)?;
+        let index = snapshot(Some(&copy))?;
+        if snapshot(None)? != index {
+            return Err(Error::Stale);
+        }
+        verify(&copy, &index)?;
+        sync_dir(&copy)?;
+        let backup = sealed(&index);
+        fs::rename(&copy, &backup)?;
+        sync_dir(parent)?;
+        (backup, index)
+    } else if let [backup] = backups.as_slice() {
+        let index = inventory(backup)?;
+        if *backup != sealed(&index) {
+            return Err(Error::Storage);
+        }
+        (backup.clone(), index)
+    } else {
+        return Err(Error::Conflict);
+    };
+    let mut copied = Index::new();
+    for name in index
+        .keys()
+        .filter(|n| n.components().count() == 1 && !n.starts_with("chat-avatars"))
+    {
+        visit(&backup.join(name), name, Some(scratch), &mut copied)?;
+        if copied.get(name) != index.get(name) {
+            return Err(Error::Stale);
+        }
+    }
+    Ok(backup)
+}
+
 pub(super) fn verify(root: &Path, index: &Index) -> Result<()> {
     if inventory(root)? != *index {
         return Err(Error::Storage);

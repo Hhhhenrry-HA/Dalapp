@@ -58,10 +58,6 @@ internal class AssistantTopBarActions(
 )
 
 internal class ChatQuickSettings(
-    /** Current chat model name; null before one is chosen. */
-    val model: String?,
-    /** Opens the chat panel that owns model, reasoning and context. */
-    val onModel: (() -> Unit)?,
     val approvalMode: ApprovalMode,
     val onApproval: ((ApprovalMode) -> Unit)?,
     val leaveEditing: () -> Unit,
@@ -154,17 +150,6 @@ internal fun AssistantTopBarRight(
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             val dismiss = { open = false }
-            if (settings != null) {
-                val model = settings.model
-                MenuEntry(
-                    if (model == null) stringResource(R.string.composer_choose_model) else
-                        stringResource(R.string.chat_menu_model_value, model),
-                    settings.onModel,
-                    dismiss,
-                    reason
-                )
-                HorizontalDivider()
-            }
             actions.onProfile?.let { MenuEntry(stringResource(R.string.chat_profile), it, dismiss) }
             MenuEntry(stringResource(R.string.assistant_menu_files), onWorkspace, dismiss, reason)
             actions.onOpenActivity?.let { MenuEntry(stringResource(R.string.local_tasks_open_result), it, dismiss) }

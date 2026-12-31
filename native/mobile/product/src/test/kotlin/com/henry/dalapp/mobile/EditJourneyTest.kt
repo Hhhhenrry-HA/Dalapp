@@ -117,6 +117,13 @@ internal class EditJourneyTest : OriginalScreenJourney() {
                 await { has(revised) && has(addition) && has(partial) }
                 assertFalse(has(original) || has(oldAnswer))
                 assertTrue(nodes().any { it.config.getOrNull(SemanticsProperties.EditableText)?.text == draft })
+                button(getString(R.string.resident_end_unconfirmed))
+                button(getString(R.string.resident_end_keep_record))
+                await {
+                    !has(getString(R.string.resident_check_receipt)) &&
+                        runBlocking { resident.chat.page(who).turns.first().phase == "Stopped" }
+                }
+                assertTrue(nodes().any { it.config.getOrNull(SemanticsProperties.EditableText)?.text == draft })
             }
             runBlocking {
                 assertTrue(resident.mail.pending(who).isEmpty())

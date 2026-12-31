@@ -37,7 +37,16 @@ fn empty() -> Result<Connection> {
     Ok(db)
 }
 
-fn schema(db: &Connection) -> Result<String> {
+// Deployed v22 archives have no device-only rules, translations or history annotations.
+// Check their exact schema locally without changing the archive fingerprint.
+const CHAT_LOCAL: [&str; 4] = [
+    "chat_media_rules",
+    "chat_translations",
+    "chat_history_details",
+    "chat_group_history",
+];
+
+fn schema(db: &Connection, portable: bool) -> Result<String> {
     let mut sql = db.prepare(
         "SELECT type,name,sql FROM main.sqlite_schema
         WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
@@ -59,6 +68,7 @@ fn schema(db: &Connection) -> Result<String> {
     // Before-images are local undo, not portable memories. Never export
     // a superseded version through a backup or an assistant-only export.
     allowed.extend(LOCAL_TABLES);
+    allowed.extend(CHAT_LOCAL);
     for (kind, name, _) in &entries {
         if kind == "table" && !allowed.remove(name.as_str()) {
             return Err(Error::Storage);
@@ -67,23 +77,26 @@ fn schema(db: &Connection) -> Result<String> {
     if !allowed.is_empty() {
         return Err(Error::Storage);
     }
+    if portable {
+        entries.retain(|(_, name, _)| !CHAT_LOCAL.contains(&name.as_str()));
+    }
     Ok(digest(
         &serde_json::to_vec(&entries).map_err(|_| Error::Storage)?,
     ))
 }
 
 pub(crate) fn check_live(db: &Connection, id: &str) -> Result<String> {
-    let fingerprint = schema(db)?;
+    let fingerprint = schema(db, false)?;
     if !super::validate::hex(id, 32)
         || db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != home::SCHEMA
         || !db
             .prepare("SELECT 1 FROM home WHERE singleton=1 AND identity=?")?
             .exists([id])?
-        || fingerprint != schema(&empty()?)?
+        || fingerprint != schema(&empty()?, false)?
     {
         return Err(Error::Storage);
     }
-    Ok(fingerprint)
+    schema(db, true)
 }
 
 pub(super) fn check_integrity(db: &Connection) -> Result<()> {
@@ -405,7 +418,7 @@ fn rebuild_unlocked(
     files: &Files,
 ) -> Result<Connection> {
     let mut db = empty()?;
-    if schema(&db)? != fingerprint || records.tables.len() != tables().count() {
+    if schema(&db, true)? != fingerprint || records.tables.len() != tables().count() {
         return Err(Error::Storage);
     }
     let tx = db.transaction()?;

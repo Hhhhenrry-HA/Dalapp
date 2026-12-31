@@ -116,7 +116,12 @@
     <string name="ext_ssh_shell_allow">确认授权</string>
     <string name="ext_ssh_shell_revoke">撤销授权</string>
     <string name="ext_ssh_check_host">连接服务器</string>
-    <string name="ext_ssh_reset">更换登录凭据会撤销该账号的命令授权。已安装的工具也需要重新测试和授权。</string>
+    <string name="ext_ssh_reset">保存后，原连接的命令授权会撤销。已安装的工具也需要重新测试和授权。</string>
+    <string name="ssh_root">起始目录（选填）</string>
+    <string name="ssh_root_missing">无法进入起始目录。请返回编辑连接，检查目录和访问权限。</string>
+    <string name="ssh_root_help">文件、终端和已授权的命令从这里开始。例如 /srv/app，留空使用登录账号的主目录。</string>
+    <string name="ssh_root_invalid">请填写服务器上的完整目录或主目录下的相对路径，不要包含 ..、反斜杠或换行。</string>
+    <string name="ssh_move_paired">新登录需要重新配对。若不再管理原服务器，请先返回原连接撤销授权。</string>
     <string name="ext_ssh_login">登录失败，请检查账号和凭据。</string>
     <string name="ext_ssh_changed">主机指纹已变化，连接已停止。请通过服务器控制台核实身份。</string>
     <string name="ext_ssh_connection">无法连接服务器，请检查地址、网络和代理设置。</string>
@@ -149,6 +154,10 @@
     <string name="ext_ssh_place">将下载此包及依赖到账号目录下的 .dalapp-mcp。安装时禁用安装脚本，不会启动工具或授权好友。</string>
     <string name="ext_ssh_confirm">安装</string>
     <string name="ext_ssh_stop">停用</string>
+    <string name="ext_ssh_verify_pending">已找到旧安装记录，核验后才能测试启动。</string>
+    <string name="ext_ssh_verify">核验安装</string>
+    <string name="ext_ssh_verify_title">连接设备核验安装？</string>
+    <string name="ext_ssh_verify_note">将在这台设备上查询 npm 官方仓库，核对安装目录、版本、入口和安装时记录的校验值。不会安装或启动工具，也不会授权好友。</string>
     <string name="ext_ssh_start">测试启动</string>
     <string name="ext_ssh_start_title">启动并读取工具？</string>
     <string name="ext_ssh_warning">第三方程序将以该账号的权限运行，可读写文件和联网。请先确认来源可信。</string>

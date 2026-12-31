@@ -99,7 +99,8 @@ data class Unresolved(
     val question: String,
     val call: String?,
     val summary: Boolean,
-    val forwarded: Boolean
+    val forwarded: Boolean,
+    val canEnd: Boolean,
 ) {
     internal suspend fun record(resident: AndroidResident, receipt: String, focused: () -> Boolean) {
         resident.chat.reconcile(ref.owner, ref.run, id, receipt, focused)
@@ -114,7 +115,8 @@ internal fun JsonObject.unresolved(ref: TurnRef): Unresolved {
         string("question"),
         getValue("call").jsonPrimitive.contentOrNull,
         flag("summary"),
-        flag("forwarded")
+        flag("forwarded"),
+        flag("can_end"),
     )
 }
 

@@ -50,6 +50,18 @@ pub fn document_text(bytes: &[u8]) -> Result<String> {
     }
 }
 
+/// Android's read-only, local view. Nothing from this projection is included
+/// in the text passed to a model.
+pub fn document_preview(bytes: &[u8]) -> Result<Value> {
+    if bytes.starts_with(b"PK\x03\x04") {
+        let mut pages = Vec::new();
+        let text = office_text::read(bytes, Some(&mut pages))?;
+        Ok(json!({"text":text, "pages":pages}))
+    } else {
+        Ok(json!({"text":document_text(bytes)?, "pages":[]}))
+    }
+}
+
 /// `docx`: paragraphs of text; `xlsx`: rows of scalar cells; `pptx`: slides
 /// with title and body. Supplying a source appends to that same format. Media
 /// (`image`, `audio`, `video`) requires an empty object and exact source bytes.

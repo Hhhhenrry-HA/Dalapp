@@ -1,6 +1,8 @@
 //! Device-local input and playback settings. Only the encrypted device vault holds secrets.
 mod protocol;
+mod upgrade37;
 mod voice;
+pub(crate) use upgrade37::restore as restore37;
 pub(super) use voice::Voice;
 
 use super::{

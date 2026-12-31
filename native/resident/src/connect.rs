@@ -698,6 +698,10 @@ mod tests {
                 "data: {\"error\":{\"message\":\"invalid signature\"}}\n\n",
             ),
             (400, ""),
+            (
+                200,
+                "data: {\"id\":\"partial\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n",
+            ),
         ]));
         let mut ports = Ports::default();
         ports
@@ -727,6 +731,12 @@ mod tests {
                 assert!(detail.is_none());
             }
         }
+        assert!(matches!(
+            model.generate("op", &request, &mut |_| true),
+            Err(Error::Unconfirmed)
+        ));
+        assert_eq!(model.response_status(), Some(200));
+        assert!(model.response_error().is_some_and(|s| !s.trim().is_empty()));
     }
 
     #[test]

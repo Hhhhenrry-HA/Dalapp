@@ -1,4 +1,18 @@
 <resources>
+    <string name="terminal_local">本机终端</string>
+    <string name="terminal_local_title">打开 %1$s 的本机终端？</string>
+    <string name="terminal_local_open">打开终端</string>
+    <string name="terminal_local_info">这里由你手动操作，命令拥有应用的访问权限，能读取工作区以外的应用资料。只运行你信任的命令。\n\n从这位好友的工作区开始，关闭终端时将文件改动写回。不会给好友命令权限。</string>
+    <string name="terminal_local_recovered">已接回上次未保存的文件。原命令不会重发。</string>
+    <string name="terminal_local_close">终端会停止当前会话，将文件改动和删除写回工作区。若工作区同时发生变化，保留工作区原件，把有改动的文件另存为副本。</string>
+    <string name="terminal_local_failed">本机终端无法继续。请检查手机存储空间和这位好友的工作区，再重新连接。</string>
+    <string name="terminal_local_pending">工作区写回未确认。请先查看工作区，再重新打开终端核对原文件。</string>
+    <string name="terminal_local_copy">工作区同时有变化，保留了原件。请查看工作区中的“%1$s”。</string>
+    <string name="terminal_local_entry">有链接、特殊文件或不支持的名称，改动留在终端。请重新连接，移走这些项目后再关闭。</string>
+    <string name="terminal_local_large">文件超过工作区上限，改动留在终端。请重新连接，将大文件拆分或移走后再关闭。</string>
+    <string name="terminal_local_busy">工作区或终端正忙，请稍后重新连接。</string>
+    <string name="terminal_local_save_busy">工作区正忙，改动留在终端。请稍后重新连接再关闭，完成保存。</string>
+    <string name="terminal_check_root">终端已关闭。请核对输出，若无法进入起始目录，请返回编辑连接。</string>
     <string name="terminal_connecting">连接中…</string>
     <string name="terminal_connected">已连接</string>
     <string name="terminal_closing">正在断开…</string>
@@ -12,7 +26,7 @@
     <string name="terminal_disconnect_note">断开连接后，服务器上的命令可能仍在运行。重新连接不会重发命令。</string>
     <string name="terminal_discard">离开将丢弃未发送的输入。</string>
     <string name="terminal_lost">连接已中断。请重新连接，先核对服务器上的执行结果。</string>
-    <string name="terminal_unsure">发送中断，服务器可能已收到输入。请在重新发送前核对结果。</string>
+    <string name="terminal_unsure">发送中断，终端可能已收到输入。请在重新发送前核对结果。</string>
     <string name="terminal_busy">另一个连接还在使用中，请稍后再连接。</string>
     <string name="terminal_route">线路已变化，请重新连接。</string>
     <string name="terminal_stale">账号已变化，请返回服务器列表重新选择。</string>

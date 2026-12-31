@@ -2,8 +2,9 @@ use super::{
     Audience, File, FileVersion, Kind, Part, Resources, Review,
     access::{self, Permit},
     catalog::{self, Remote},
-    delivery, shell,
+    delivery,
     files::{self, Destination, Replace},
+    shell,
 };
 use crate::chat::attachments::reader;
 use crate::{
@@ -207,6 +208,33 @@ pub(super) enum Work {
 }
 
 impl Work {
+    // Denial applies also to forged calls omitted from the catalog. Explicit
+    // consent only covers generating new routine media; publication, replacing
+    // files, previews, and sending photos or group portraits remain separate.
+    pub(super) fn media_consent(&self, db: &Connection, view: &Review) -> Result<bool> {
+        let who = &view.target.assistant;
+        let automatic = match self {
+            Work::Speech(_) => crate::chat::media::current(db, who)?
+                .1
+                .speech
+                .automatic(db, who)?,
+            Work::Generate(Kind::Image, _) => crate::chat::media::current(db, who)?
+                .1
+                .image
+                .automatic(db, who)?,
+            _ => return Ok(false),
+        };
+        Ok(automatic
+            && matches!(
+                view.audience,
+                Some(Audience::Private | Audience::Work(_) | Audience::Group(_))
+            )
+            && view.previous.is_none()
+            && view.scene.is_none()
+            && view.references.is_empty()
+            && !matches!(self, Work::Generate(_, g) if g.preview))
+    }
+
     pub fn external(&self) -> bool {
         matches!(
             self,
@@ -252,6 +280,7 @@ impl Work {
 }
 
 pub(super) struct Plan {
+    pub automatic_media: bool,
     pub standalone: bool,
     pub work: Work,
     pub preview: Review,
@@ -1324,7 +1353,7 @@ impl Resources<'_> {
             if !scope.write || self.host.shell(&grants[0].item).is_none() {
                 return Err(Error::Denied);
             }
-            action.prepare(&tx,run,&grants[0])?;
+            action.prepare(&tx, run, &grants[0])?;
         }
         match &work {
             Work::CreateMemory(input) => access::validate(Kind::Memory, &input.name, &input.body)?,
@@ -1469,7 +1498,6 @@ impl Resources<'_> {
         let issued = tx.query_row("SELECT max(id) FROM grants", [], |r| r.get(0))?;
         tx.execute("INSERT INTO res_actions(operation,run,call_id,tool,fingerprint,project,state) VALUES (?,?,?,?,?,?,'waiting')",
             params![operation,run,call.id,call.name,fingerprint,work.project()])?;
-        tx.commit()?;
         let preview = Review {
             voice,
             browser_stamp,
@@ -1491,7 +1519,10 @@ impl Resources<'_> {
             resources: grants.iter().map(|p| p.item.clone()).collect(),
             source: source.as_ref().map(|f| f.version.clone()),
         };
+        let automatic_media = work.media_consent(&tx, &preview)?;
+        tx.commit()?;
         Ok(Plan {
+            automatic_media,
             standalone,
             work,
             preview,
@@ -1724,7 +1755,8 @@ impl Tools for Resources<'_> {
     fn concurrent(&self, call: &ToolCall) -> Option<&(dyn Tools + Sync)> {
         matches!(
             call.name.as_str(),
-            shell::OUTPUT | reader::READ
+            shell::OUTPUT
+                | reader::READ
                 | "web_read_more"
                 | "history_search"
                 | catalog::READ_RECORD

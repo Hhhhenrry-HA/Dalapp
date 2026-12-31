@@ -7,6 +7,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.agent.MessageTranslation
+import com.henry.dalapp.feature.chat.TaskPlanBar
+import com.henry.dalapp.feature.chat.TranslationState
+import com.henry.dalapp.storage.PrivateChat
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.serialization.json.*
@@ -53,27 +57,38 @@ internal fun Vps.Checked(receipt: JsonElement, remote: Boolean, input: JsonObjec
     }
 }
 
-internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = null, after: JsonObject? = null) {
+internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = null, after: JsonObject? = null, focus: JsonObject? = null) {
     val target = contact.obj("target")
+    val latest = after == null && focus == null
     val key = submission("send", target)
     open(R.string.peer_dialog, {
-        val seen = if (after == null) receipt(remote, key, member) else JsonNull
+        val extended = member == null && (!remote || hasPhoneActions())
+        if (focus != null && !extended) throw HomeFailure("PHONE_ACTIONS")
+        val seen = if (latest) receipt(remote, key, member) else JsonNull
         val page = if (member != null) guest("read", member) {
             putJsonObject("input") { after?.let { put("after", it) } }
         } else readAt(remote, "peer_dialog") {
+            if (extended) put("owner_notes", true)
             put("target", target); after?.let { put("after", it) }
+            if (focus != null) putJsonArray("focus") {
+                add(focus.number("seq")); add(focus.number("revision"))
+            }
         }
-        buildJsonObject { put("chat", page); put("receipt", seen) }
+        buildJsonObject { put("chat", page); put("receipt", seen); put("extended", extended) }
     }) { result ->
         val chat = result.jsonObject.obj("chat")
         val name = contact.string("name")
-        if (after == null) Reconnect()
+        if (latest) Reconnect()
         Text(contact.summary(), style = MaterialTheme.typography.titleMedium)
         if (member == null) {
+            val extended = result.jsonObject.on("extended")
+            if (!extended) Text(stringResource(connectionIssue("PHONE_ACTIONS")))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (remote && extended) Action(R.string.remote_search) { searchPeer(contact) }
+                if (!latest) Action(R.string.remote_search_latest) { dialog(remote, contact) }
                 Action(R.string.peer_work) { work(remote, contact) }
                 Action(R.string.peer_delegate) { composeAt(remote, contact, "", true) }
-                if (remote && windows && after == null) {
+                if (remote && windows && latest) {
                     val assistant = target.string("assistant")
                     val last = chat.rows("records").firstOrNull()
                     Action(R.string.pc_approvals) { computerApprovals(assistant) }
@@ -90,6 +105,7 @@ internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = 
         chat.rows("records").asReversed().forEach { record ->
             SectionCard(stringResource(R.string.peer_you)) {
                 SelectionContainer { Text(record.string("question")) }
+                if (member == null) PeerTranslation(remote, target, chat, record, "question")
                 record.rows("additions").forEach { line ->
                     if (line.text("fragment").isNotBlank()) Text(line.text("fragment"))
                     Text(line.string("text"))
@@ -97,7 +113,10 @@ internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = 
             }
             val answer = record.text("answer")
             SectionCard(name) {
-                if (answer.isNotBlank()) SelectionContainer { Text(answer) }
+                if (answer.isNotBlank()) {
+                    SelectionContainer { Text(answer) }
+                    if (member == null) PeerTranslation(remote, target, chat, record, "answer")
+                }
                 else Text(stringResource(when (record.text("phase")) {
                     "AwaitingApproval" -> R.string.peer_approval
                     "Failed", "Stopped", "Rejected", "Interrupted", "Suspended", "Changed" -> R.string.peer_stopped
@@ -112,9 +131,39 @@ internal fun Vps.dialog(remote: Boolean, contact: JsonObject, member: String? = 
                 }
             }
         }
-        if (after == null && (member == null || chat.on("send"))) {
+        if (latest && (member == null || chat.on("send"))) {
+            if (member == null) chat.rows("records").firstOrNull()?.let { last ->
+                val notes = last["notes"] as? JsonObject
+                val plan = notes?.get("plan") as? JsonObject
+                if (last.text("phase") != "AwaitingApproval" && plan != null) {
+                    TaskPlanBar(last.number("run"), plan.toString())
+                }
+            }
             Checked(result.jsonObject.getValue("receipt"), remote, key, member) {
                 ComposeAt(remote, key, chat, "", member)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Vps.PeerTranslation(remote: Boolean, target: JsonObject, chat: JsonObject, record: JsonObject, key: String) {
+    val notes = record["notes"] as? JsonObject ?: return
+    val saved = notes[key]?.let { Json.decodeFromJsonElement<MessageTranslation>(it) }
+    TranslationState(saved, false)
+    if (record.text(key).isBlank() || !chat.on("ready") || (saved != null && saved.outcome != "failed")) return
+    Action(R.string.message_translate) {
+        change {
+            peer("translate") {
+                put("remote", remote)
+                putJsonObject("input") {
+                    put("action", PrivateChat.TRANSLATE)
+                    put("target", target)
+                    putJsonObject("input") {
+                        put("seq", record.number("seq")); put("version", record.getValue("run"))
+                        put("selection", chat.number("selection")); put("line", key)
+                    }
+                }
             }
         }
     }

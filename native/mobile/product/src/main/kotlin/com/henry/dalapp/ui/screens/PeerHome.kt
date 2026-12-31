@@ -45,6 +45,7 @@ internal fun FamilyScreen(resident: AndroidResident, pair: () -> Unit, exit: () 
     val ui = remember(host, devices) {
         val first = if (host == null) VpsPage(R.string.peer_title, { guest("list") }) { result ->
             val directory = result.jsonObject
+            PhoneGuestEntry(resident)
             SectionCard(stringResource(R.string.peer_mine), stringResource(R.string.peer_pair_tip)) {
                 directory.rows("hosts").forEach { item ->
                     OutlinedButton(onClick = { selected = item }, enabled = ready, modifier = Modifier.fillMaxWidth()) {

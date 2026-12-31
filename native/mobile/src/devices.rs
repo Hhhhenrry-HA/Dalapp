@@ -4,6 +4,7 @@ pub(super) mod dsh;
 mod files;
 mod pc;
 mod peers;
+mod phone_link;
 mod ssh;
 mod terminal;
 pub(super) mod upgrade37;
@@ -69,13 +70,26 @@ pub(super) fn reset_grants(resources: &Resources<'_>, items: &[Item]) -> Result<
     Ok(())
 }
 
+// The profile key identifies a saved login even when several keys share the
+// same endpoint. The number only disambiguates its human-readable scope.
+// Keep the first scope unchanged so 39 grants, terminals and routes still bind.
+#[derive(Clone, Serialize, Deserialize)]
+struct Profile {
+    key: String,
+    number: u32,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<Profile>,
     #[serde(default)]
     name: String,
     host: String,
     port: u16,
     user: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    root: String,
     pin: String,
     password: String,
     key: String,
@@ -113,10 +127,12 @@ impl Account {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            profile: None,
             name: name.trim().to_owned(),
             host,
             port,
             user: user.to_owned(),
+            root: String::new(),
             pin: String::new(),
             key: String::new(),
             password: String::new(),
@@ -126,8 +142,68 @@ impl Account {
     fn url(&self) -> String {
         format!("ssh://{}:{}", self.host, self.port)
     }
-    fn id(&self) -> String {
+    fn login_id(&self) -> String {
         format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+    fn id(&self) -> String {
+        let mut id = self.login_id();
+        if let Some(profile) = &self.profile
+            && profile.number > 1
+        {
+            id.push_str(&format!(" #{}", profile.number));
+        }
+        if !self.root.is_empty() {
+            id.push_str(" · ");
+            id.push_str(&self.root);
+        }
+        id
+    }
+    fn profile_key(&self) -> Option<&str> {
+        self.profile.as_ref().map(|p| p.key.as_str())
+    }
+    fn assign_profile(
+        &mut self,
+        accounts: &Accounts,
+        previous: Option<&str>,
+        origin: Option<String>,
+    ) -> Result<()> {
+        self.profile = match previous {
+            Some(id) => accounts.get(id).ok_or(Error::Stale)?.profile.clone(),
+            None => Some(Profile {
+                key: match origin {
+                    Some(id) => id,
+                    None => peers::id()?,
+                },
+                number: 1,
+            }),
+        };
+        let id = self.id();
+        if previous != Some(id.as_str()) && accounts.contains_key(&id) {
+            let number = accounts
+                .values()
+                .filter(|a| a.login_id() == self.login_id() && a.root == self.root)
+                .filter_map(|a| a.profile.as_ref().map(|p| p.number))
+                .fold(1, u32::max)
+                .checked_add(1)
+                .ok_or(Error::Budget)?;
+            match self.profile.as_mut() {
+                Some(profile) => profile.number = number,
+                None => {
+                    self.profile = Some(Profile {
+                        key: peers::id()?,
+                        number,
+                    })
+                }
+            }
+        }
+        Ok(())
+    }
+    fn matches_plan(&self, plan: &Value) -> bool {
+        plan["account"] == self.id()
+            && (plan["profile"].is_null()
+                || self
+                    .profile_key()
+                    .is_some_and(|key| plan["profile"] == fingerprint(key)))
     }
     fn public(&self) -> Value {
         json!({"id":self.id(),"name":self.name,"ready":self.verified(&self.id()),"stored":self.has_secret(),"pin":self.pin,"host":self.host,"port":self.port,"user":self.user})
@@ -177,6 +253,7 @@ struct Editor {
     nonce: u64,
     shell_epoch: u64,
     probe: Option<Account>,
+    editing: Option<String>,
     plan: Option<Value>,
     document: Option<files::Opened>,
 }
@@ -184,6 +261,7 @@ struct Editor {
 #[derive(Clone)]
 pub(super) struct Devices(Arc<State>);
 struct State {
+    phones: phone_link::Links,
     network: Arc<Network>,
     editor: Mutex<Editor>,
     terminal: Mutex<Option<terminal::Terminal>>,
@@ -195,6 +273,7 @@ struct State {
 impl Devices {
     pub(super) fn new(network: Arc<Network>) -> Self {
         Self(Arc::new(State {
+            phones: phone_link::Links::default(),
             network,
             editor: Mutex::default(),
             terminal: Mutex::default(),
@@ -394,7 +473,7 @@ fn local_permission(host: &str) -> Option<Value> {
 fn installed_account<'a>(accounts: &'a Accounts, plan: &Value) -> Option<&'a Account> {
     accounts
         .get(plan["account"].as_str()?)
-        .filter(|a| plan["pin"] == a.pin && a.verified(&a.id()))
+        .filter(|a| plan["pin"] == a.pin && a.matches_plan(plan) && a.verified(&a.id()))
 }
 
 fn save(env: &mut JNIEnv, vault: &JObject, key: &str, data: &impl Serialize) -> Result<()> {
@@ -428,10 +507,21 @@ pub(super) fn request(
         }
         slot.devices.clone().ok_or(Code::Denied)?
     };
+    if req["op"] == "phone_link" {
+        return devices
+            .0
+            .phones
+            .command(env, handle, home, vault, req)
+            .map_err(Code::from);
+    }
     if req["op"] == "terminal" {
         return terminal::exchange(&devices, req).map_err(Code::from);
     }
     let mut editor = devices.0.editor.try_lock().map_err(|_| Code::Busy)?;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if req["op"] == "terminal_open" && req["assistant"].is_string() {
+        return terminal::phone(&devices, handle, home, req).map_err(Code::from);
+    }
     let key = accounts_key(home);
     let accounts = load_accounts(env, vault, &key).map_err(Code::from)?;
     Settings {
@@ -538,6 +628,8 @@ impl Settings<'_, '_, '_> {
             let mut accounts = Vec::with_capacity(self.accounts.len());
             for account in self.accounts.values() {
                 let mut row = account.public();
+                row["root"] = json!(account.root);
+                row["invalid_root"] = json!(files::root(&account.root).is_none());
                 row["paired"] = json!(account.management.is_some());
                 row["shell"] = self
                     .shell_state(res, &items, account, editor.shell_epoch)?
@@ -560,6 +652,7 @@ impl Settings<'_, '_, '_> {
                     .as_ref()
                     .and_then(|p| installed_account(&self.accounts, p))
                     .is_some();
+                let check = plan.as_ref().is_some_and(|p| !p["integrity"].is_string());
                 let running = active.is_some();
                 let status = if !available {
                     ToolStatus::DeviceMissing
@@ -570,7 +663,7 @@ impl Settings<'_, '_, '_> {
                 };
                 let log = devices.0.log.lock().map_err(|_| Error::Poisoned)?;
                 rows.push(json!({"item":item,"plan":plan,"tools":tools,"grant":grants,"log":log.get(&item.id),
-                    "authorized":grants.len(),"status":status,"available":available,"running":running}));
+                    "authorized":grants.len(),"status":status,"available":available,"running":running,"needs_check":check}));
             }
             Ok(json!({"accounts":accounts,"services":rows}))
         })
@@ -593,6 +686,7 @@ impl Settings<'_, '_, '_> {
             op,
             "probe"
                 | "inspect"
+                | "verify"
                 | "install"
                 | "login"
                 | "start"
@@ -654,7 +748,21 @@ impl Settings<'_, '_, '_> {
                 field(req, "user")?,
             )?;
             editor.probe = None;
+            editor.editing = None;
             editor.plan = None;
+            let Some(root) = files::root(req["root"].as_str().unwrap_or_default()) else {
+                return Ok(json!({"status":"invalid_root"}));
+            };
+            account.root = root;
+            let edit = req["previous"].as_str();
+            if let Some(prior) = edit {
+                let previous = self.accounts.get(prior).ok_or(Error::Stale)?;
+                if req["previous_pin"] != previous.pin {
+                    return Err(Error::Stale);
+                }
+            }
+            account.assign_profile(&self.accounts, edit, None)?;
+            let id = account.id();
             let reply = Pipe::authenticate(&self.devices.0.network, &account)?;
             if reply["status"] != "probe" {
                 return Ok(reply);
@@ -669,7 +777,12 @@ impl Settings<'_, '_, '_> {
                 return Ok(json!({"status":"changed"}));
             }
             editor.nonce += 1;
-            let result = json!({"status":"probe","nonce":editor.nonce,"account":account.public(),"replace":self.accounts.contains_key(&account.id())});
+            let old = edit.and_then(|prior| self.accounts.get(prior));
+            let moved = old.is_some_and(|v| v.login_id() != account.login_id());
+            let result = json!({"status":"probe","nonce":editor.nonce,"account":account.public(),
+                "replace":old.is_some(),"moved":moved,"scope_changed":edit.is_some_and(|key|key!=id),
+                "paired":old.is_some_and(|v|v.management.is_some())});
+            editor.editing = edit.map(str::to_owned);
             editor.probe = Some(account);
             return Ok(result);
         }
@@ -678,12 +791,23 @@ impl Settings<'_, '_, '_> {
                 return Err(Error::Stale);
             }
             let mut account = editor.probe.clone().ok_or(Error::Stale)?;
+            let id = account.id();
+            let previous_id = editor.editing.clone().unwrap_or_else(|| id.clone());
+            let previous = editor
+                .editing
+                .as_ref()
+                .and_then(|prior| self.accounts.get(prior));
+            if (editor.editing.is_some() && previous.is_none())
+                || (editor.editing.as_deref() != Some(id.as_str())
+                    && self.accounts.contains_key(&id))
+            {
+                return Err(Error::Stale);
+            }
+            let same_login = previous.filter(|a| {
+                a.login_id() == account.login_id() && (a.pin.is_empty() || a.pin == account.pin)
+            });
             if req["reuse"] == true {
-                let previous = self
-                    .accounts
-                    .get(&account.id())
-                    .filter(|a| a.pin.is_empty())
-                    .ok_or(Error::Stale)?;
+                let previous = same_login.ok_or(Error::Stale)?;
                 account.key.clone_from(&previous.key);
                 account.password.clone_from(&previous.password);
             } else {
@@ -699,13 +823,22 @@ impl Settings<'_, '_, '_> {
             if reply["status"] != "ok" {
                 return Ok(reply);
             }
-            let id = account.id();
+            // A root is a separate shell and file scope. A VPS pairing is
+            // tied to the verified login and may never follow a new host.
+            account.management = same_login.and_then(|a| a.management.clone());
+            let rename_only = previous_id == id
+                && req["reuse"] == true
+                && same_login.is_some_and(|a| a.pin == account.pin);
             let active = &self.devices.0.active;
             local(self.handle, self.home, |res| {
+                if rename_only || editor.editing.is_none() {
+                    self.accounts.insert(id.clone(), account);
+                    return save(self.env, self.vault, &self.key, &self.accounts);
+                }
                 let all = res.service_items()?;
                 // Revoke before writing the new secret. An interrupted save
                 // must never make a prior grant apply to the new login.
-                let old = self.accounts.get(&id).unwrap_or(&account);
+                let old = self.accounts.get(&previous_id).ok_or(Error::Stale)?;
                 for item in all.iter().filter(|item| old.matches_shell(self.home, item)) {
                     self.devices.remove_shell(res, item)?;
                 }
@@ -714,18 +847,21 @@ impl Settings<'_, '_, '_> {
                     .filter(|item| {
                         self.devices
                             .lookup(item)
-                            .is_some_and(|a| a.account.id() == id)
+                            .is_some_and(|a| a.account.id() == previous_id)
                     })
                     .collect::<Vec<_>>();
                 reset_grants(res, &items)?;
                 active
                     .write()
                     .map_err(|_| Error::Poisoned)?
-                    .retain(|_, a| a.account.id() != id);
+                    .retain(|_, a| a.account.id() != previous_id);
+                self.accounts.remove(&previous_id);
                 self.accounts.insert(id.clone(), account);
                 save(self.env, self.vault, &self.key, &self.accounts)
             })?;
-            terminal::retire(self.devices, &id)?;
+            if !rename_only && editor.editing.is_some() {
+                terminal::retire(self.devices, &previous_id)?;
+            }
             editor.shell_epoch += 1;
             editor.probe = None;
             editor.plan = None;
@@ -741,7 +877,7 @@ impl Settings<'_, '_, '_> {
             local(self.handle, self.home, |res| {
                 let items = res.service_items()?;
                 for item in items.iter().filter(|item| managed(item)) {
-                    if installation(self.env, self.vault, &item.id)?["account"] == id {
+                    if account.matches_plan(&installation(self.env, self.vault, &item.id)?) {
                         return Err(Error::Busy);
                     }
                 }
@@ -814,6 +950,9 @@ impl Settings<'_, '_, '_> {
             plan["version"] = json!(version);
             plan["integrity"] = details["integrity"].clone();
             plan["account"] = json!(id);
+            if let Some(key) = account.profile_key() {
+                plan["profile"] = json!(fingerprint(key));
+            }
             plan["pin"] = json!(account.pin);
             plan["entries"] = json!(entries);
             editor.nonce += 1;
@@ -894,9 +1033,40 @@ impl Settings<'_, '_, '_> {
         if devices.available(&item) {
             return Err(Error::Busy);
         }
-        if op == "start" || op == "uninstall" {
+        if matches!(op, "start" | "uninstall" | "verify") {
             let mut plan = installation(self.env, self.vault, id)?;
             let account = installed_account(&self.accounts, &plan).ok_or(Error::Stale)?;
+            // A registration without a package digest can only be checked
+            // or removed. Verification never sends the start/install action.
+            if op == "verify" {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                if plan["integrity"].is_string() {
+                    return Err(Error::Stale);
+                }
+                let mut check = plan.clone();
+                check["op"] = json!("verify");
+                let reply = self.send(account, &check)?;
+                if reply["status"] != "ok" {
+                    return Ok(reply);
+                }
+                let integrity = field(&reply, "integrity")?;
+                let valid = integrity
+                    .strip_prefix("sha512-")
+                    .and_then(|s| STANDARD.decode(s).ok())
+                    .is_some_and(|bytes| bytes.len() == 64);
+                if !valid {
+                    return Err(Error::Content);
+                }
+                plan["integrity"] = json!(integrity);
+                save(self.env, self.vault, id, &plan)?;
+                if installation(self.env, self.vault, id)? != plan {
+                    return Err(Error::Storage);
+                }
+                return Ok(json!({"status":"ok"}));
+            }
+            if op == "start" && !plan["integrity"].is_string() {
+                return Err(Error::Stale);
+            }
             if op == "uninstall" {
                 plan["op"] = json!("remove");
             }
@@ -955,7 +1125,9 @@ mod tests {
     fn shell_grants_do_not_follow_another_server_or_revision() {
         let pin = |byte: u8| format!("SHA256:{}", STANDARD_NO_PAD.encode([byte; 32]));
         let account = Account {
+            profile: None,
             name: String::new(),
+            root: String::new(),
             host: "server.example".into(),
             port: 22,
             user: "me".into(),

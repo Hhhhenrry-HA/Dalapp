@@ -108,6 +108,83 @@ impl Read for NoMore {
 }
 
 #[test]
+fn complete_replies_finish_without_waiting_for_http_teardown() {
+    let answer = "雪 } \\\" {";
+    let check = |model: &dyn ChatModel| {
+        let (turn, _, usage) = model
+            .generate_reported("op", &request(), &[None], &mut |_| true)
+            .unwrap();
+        assert_eq!(turn.receipt, "r");
+        assert_eq!(turn.text, answer);
+        assert_eq!(usage.unwrap().output, Some(7));
+    };
+    let wire = format!(
+        "\u{feff}\n {}",
+        json!({"id":"r","choices":[{"index":0,"message":{
+        "role":"assistant","content":answer,"tool_calls":[],"annotations":[]
+    },"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":7}})
+    );
+    check(&ChatCompletions::new(|_, _| {
+        Ok(BufReader::with_capacity(1, wire.as_bytes().chain(NoMore)))
+    }));
+    let wire = json!({"id":"r","status":"completed","output":[message(answer)],
+        "usage":{"input_tokens":9,"output_tokens":7}})
+    .to_string();
+    check(&Responses::new(|_, _| {
+        Ok(BufReader::with_capacity(1, wire.as_bytes().chain(NoMore)))
+    }));
+    let wire = json!({"type":"message","role":"assistant","id":"r",
+        "content":[{"type":"text","text":answer}],"stop_reason":"end_turn",
+        "usage":{"input_tokens":9,"output_tokens":7}})
+    .to_string();
+    check(&dalapp_probe::anthropic::Messages::new(|_, _| {
+        Ok(BufReader::with_capacity(1, wire.as_bytes().chain(NoMore)))
+    }));
+    #[cfg(feature = "gemini")]
+    {
+        let body = json!({"responseId":"r","candidates":[{"content":{"role":"model","parts":[{"text":answer}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":7,"totalTokenCount":16}});
+        for wire in [body.to_string(), format!("data: {body}\n\n")] {
+            check(&dalapp_probe::gemini::Gemini::new(|_, _| {
+                Ok(BufReader::with_capacity(1, wire.as_bytes().chain(NoMore)))
+            }));
+        }
+    }
+}
+
+#[test]
+fn full_json_tool_identity_is_verified_before_any_call_is_returned() {
+    let mut body = json!({"id":"r","choices":[{"index":0,"message":{
+        "role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"first","arguments":"{\"n\":2}"}}]
+    },"finish_reason":"tool_calls"}]});
+    let wire = body.to_string();
+    let turn = chat(&tools(), &wire).unwrap();
+    assert_eq!(
+        turn.calls,
+        [ToolCall {
+            id: "a".into(),
+            name: "first".into(),
+            arguments: json!({"n":2})
+        }]
+    );
+    assert!(matches!(
+        chat(&tools(), &wire[..wire.len() - 1]),
+        Err(Error::Unconfirmed)
+    ));
+    body["id"] = Value::Null;
+    assert!(matches!(
+        chat(&tools(), &body.to_string()),
+        Err(Error::Unconfirmed)
+    ));
+    body["id"] = "r".into();
+    body["choices"][0]["message"]["tool_calls"][0]["index"] = 1.into();
+    assert!(matches!(
+        chat(&tools(), &body.to_string()),
+        Err(Error::Invalid)
+    ));
+}
+
+#[test]
 fn split_records_separate_explicit_reasoning_and_keep_the_remote_receipt() {
     let wire = concat!(
         ": heartbeat\r\n\r\nid: not-a-receipt\r\nevent: message\r\n",

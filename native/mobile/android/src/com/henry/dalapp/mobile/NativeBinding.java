@@ -21,7 +21,7 @@ final class NativeBinding {
     static native long start(byte[] home, byte[] owner, boolean create, ServiceConnections connections);
     static native byte[] upgrade37(byte[] home, byte[] owner, byte[] databases, byte[] files,
             ServiceConnections connections, ServiceConnections.Writer writer);
-    static native void repair37(byte[] home, byte[] owner, byte[] databases, byte[] files,
+    static native byte[] repair37(byte[] home, byte[] owner, byte[] databases, byte[] files,
             ServiceConnections.Editable resources, ServiceConnections unlock);
     static native long startWith(byte[] home, byte[] owner, boolean create, ServiceConnections connections,
             ServiceConnections resources, HttpChannel httpChannel);
@@ -48,7 +48,8 @@ final class NativeBinding {
     static native byte[] forward(long handle, long origin, Object token, byte[] message);
     static native void destroyForwarder(long handle, long origin, Object token);
     static native byte[] importDocument(long handle, byte[] choice, byte[] data);
-    static native byte[] documentText(byte[] data);
+    static native byte[] documentPreview(byte[] data);
+    static native byte[] releaseInfo(byte[] installed, byte[] location);
     static native byte[] workspaceDocument(long handle, byte[] read);
     static native void close(long handle);
     static native void wake(long handle);

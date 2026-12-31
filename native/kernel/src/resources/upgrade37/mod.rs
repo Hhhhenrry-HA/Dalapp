@@ -1,17 +1,21 @@
 //! Local, single-use v0.0.37 reader. This module has no RPC, network or
-//! scheduling entry. Remove after the owner's 0.0.38 handover is confirmed.
+//! scheduling entry. Remove after the owner confirms the 37–39 handover.
 mod groups;
 mod history;
 mod library;
 mod models;
+mod preferences;
+mod presentation;
 mod records;
 mod repair;
+mod services;
 mod snapshot;
 mod tasks;
 #[cfg(test)]
 mod tests;
 pub use models::Stage;
-pub use repair::{Ssh37, repair_phone};
+pub use repair::{Ssh37, SshBatch, repair_phone};
+pub use services::{Mcp37, Services37};
 
 use crate::{Credential, Error, Home, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -230,6 +234,9 @@ fn receipt(db: &Connection) -> Result<[u8; 32]> {
         "messages",
         "chat_turns",
         "chat_answers",
+        "chat_translations",
+        "chat_history_details",
+        "chat_group_history",
         "chat_attachments",
         "ch_groups",
         "ch_members",

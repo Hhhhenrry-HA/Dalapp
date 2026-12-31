@@ -66,6 +66,7 @@ internal sealed interface Material {
         val name = file.string("path").checkedLabel()
     }
     class Plain(val text: String) : Material
+    class Comparison(val rows: List<ChangeLine>) : Material
     class Picture(val bitmap: android.graphics.Bitmap) : Material
     class Recording(val bytes: ByteArray) : Material
 
@@ -80,6 +81,7 @@ internal sealed interface Material {
             )
 
             is Plain -> SelectionContainer { Text(text) }
+            is Comparison -> DiffView(rows)
 
             is Picture -> Image(bitmap.asImageBitmap(), null, Modifier.fillMaxWidth())
             is Recording -> {

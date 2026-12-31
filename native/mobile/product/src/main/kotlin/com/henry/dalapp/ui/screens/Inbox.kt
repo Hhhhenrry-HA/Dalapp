@@ -28,6 +28,14 @@ internal class Inbox(val rows: List<InboxRow>, val actions: InboxActions, val lo
 }
 
 internal class InboxActions(private val resident: AndroidResident, private val submit: (suspend () -> Unit) -> Unit) {
+    suspend fun linkedMembers(): Map<Long, Int> {
+        val reply = resident.deviceMcp("vps") {
+            put("method", "collaborate")
+            putJsonObject("data") { put("op", "room_counts") }
+        }
+        return Json.decodeFromJsonElement(reply.getValue("value"))
+    }
+
     suspend fun avatar(context: android.content.Context, key: String, uri: android.net.Uri?) {
         resident.avatar(context, key, uri, resident.appearance().avatarEdge)
     }

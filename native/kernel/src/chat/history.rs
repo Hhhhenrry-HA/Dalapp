@@ -255,6 +255,24 @@ pub(crate) fn batch_messages(db: &Connection, run: i64) -> Result<Vec<Message>> 
 }
 
 impl Home {
+    /// A paired owner follows a search hit back to this exact private turn.
+    /// Reject a changed history or a deleted hit instead of displaying its neighbour.
+    pub fn history_at(
+        &self,
+        owner: &Credential,
+        target: &Target,
+        seq: i64,
+        revision: i64,
+    ) -> Result<Page> {
+        let before = seq.checked_add(1).ok_or(Error::Invalid)?;
+        let cursor = Cursor::before(target, revision, before, "");
+        let page = self.history(owner, target, "", Some(&cursor), 1)?;
+        if page.records.first().is_none_or(|record| record.seq != seq) {
+            return Err(Error::Stale);
+        }
+        Ok(page)
+    }
+
     /// Newest questions first. Cursors are bound to home, assistant, query and
     /// revision. Search only covers committed questions, additions and answers.
     pub fn history(

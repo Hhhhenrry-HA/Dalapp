@@ -69,11 +69,28 @@ internal fun GroupPage(
     }
     val local = rememberCoroutineScope()
     if (room == null) {
+        val peers = rememberGroupPeers(resident, room)
+        var invitation by remember { mutableStateOf<RoomInvitation?>(null) }
+        val request = rememberSaveable {
+            List(2) { java.util.UUID.randomUUID().toString().replace("-", "") }.joinToString("")
+        }
         GroupProfileDialog(candidates, null, back, { profile ->
+            val selected = invitation
             busy = true
             local.launch {
                 try {
-                    created(binding.save(null, profile).room)
+                    val group = binding.save(null, profile, request.takeIf { selected != null })
+                    if (selected != null) {
+                        try {
+                            peers.invite(group, selected)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // The local room is already durable. Return to it, never create a second one.
+                            warn(R.string.remote_members_partial)
+                        }
+                    }
+                    created(group.room)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -82,7 +99,15 @@ internal fun GroupPage(
                     busy = false
                 }
             }
-        }, editable = !busy)
+        }, editable = !busy, remoteSelected = invitation != null, remoteChoices = {
+            invitation?.let { chosen ->
+                Text(chosen.host.string("id"), style = MaterialTheme.typography.titleSmall)
+                chosen.members.forEach { Text(it.string("name")) }
+                Text(stringResource(R.string.remote_members_share))
+                TextButton({ invitation = null }, enabled = !busy) { Text(stringResource(R.string.remote_members_reset)) }
+            }
+            InviteVpsFriends(peers, !busy, invitation) { invitation = it }
+        })
         return
     }
     val row = inbox.groups.firstOrNull { it.room == room }
@@ -101,6 +126,7 @@ internal fun GroupPage(
         draft,
         candidates,
         back,
+        warn,
         speechSettings,
         hit,
         { stamp -> inbox.actions.viewed(row.key, stamp) }

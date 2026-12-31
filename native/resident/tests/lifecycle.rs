@@ -409,6 +409,25 @@ fn forwarded_work_is_reconciled_and_collected_only_in_its_original_chat() -> Res
     };
     let owner = Credential::restore(key);
     assert_eq!(submit(&owner, &msg), json!({"error":"denied"}));
+    let page = ok(&s, json!({"action":"peer_dialog","target":t}));
+    let old_view = dalapp_kernel::chat::Seen {
+        selection: page["selection"].as_i64().unwrap(),
+        history: page["history"].as_i64().unwrap(),
+        policy: page["policy"].as_i64().unwrap() + 1,
+        compaction: None,
+    };
+    let rejected = s.forward_seen(&grant.credential, msg.to_string().as_bytes(), old_view);
+    assert_eq!(
+        serde_json::to_value(rejected).unwrap(),
+        json!({"error":"stale"})
+    );
+    assert_eq!(
+        call(
+            &s,
+            json!({"action":"lookup","target":t,"origin":grant.id,"request":"one"})
+        )["error"],
+        "missing"
+    );
     let mut wrong = msg.clone();
     wrong["target"] = other.clone();
     assert_eq!(submit(&grant.credential, &wrong), json!({"error":"denied"}));
@@ -1804,6 +1823,158 @@ fn old_model_card_and_mixed_stale_batch_never_authorize_a_reply() -> Result<()> 
         "stale"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    s.close()
+}
+
+/// The owner client and the VPS share this gate; misclassifying a write as a
+/// reconnectable read could repeat a billed turn or create a second schedule.
+#[track_caller]
+fn paired(s: &Resident, input: Value, read: bool) -> Value {
+    let intent: dalapp_resident::Intent = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(intent.phone_read(), Some(read));
+    ok(s, input)
+}
+
+#[test]
+fn paired_search_opens_only_the_original_assistants_turn() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, _) = start(dir.path(), &calls)?;
+    let (a, b) = (choose(&s), choose(&s));
+    for (target, key, body) in [
+        (&a, "first", "visible-needle"),
+        (&b, "other", "private-needle"),
+        (&a, "second", "more-needle"),
+    ] {
+        let run = admitted(&s, &send_live(&s, target, key, body));
+        status(&s, target, run, "Answered");
+    }
+    let mut search = json!({"action":"find_messages","scope":{"kind":"private","target":a},
+        "query":"needle","limit":1});
+    let first = paired(&s, search.clone(), true);
+    assert_eq!(first["hits"][0]["text"], "more-needle");
+    search["after"] = first["next"].clone();
+    let next = paired(&s, search, true);
+    assert!(next["next"].is_null());
+    let hit = &next["hits"][0];
+    let mut focus = json!({"action":"peer_dialog","target":a,"focus":[hit["seq"],hit["revision"]]});
+    let page = paired(&s, focus.clone(), true);
+    assert_eq!(page["records"][0]["question"], "visible-needle");
+    focus["target"] = b;
+    assert_eq!(call(&s, focus)["error"], "stale");
+    let global: dalapp_resident::Intent = serde_json::from_value(
+        json!({"action":"find_messages","scope":{"kind":"all"},"query":"needle","limit":1}),
+    )
+    .unwrap();
+    assert_eq!(global.phone_read(), None);
+    s.close()
+}
+
+#[test]
+fn paired_group_retries_keep_one_roster_and_one_billed_mention() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, _) = start(dir.path(), &calls)?;
+    let mirror = paired(
+        &s,
+        json!({"action":"paired_group","request":"b".repeat(64),
+            "title":"Remote only","announcement":"","members":[]}),
+        false,
+    );
+    assert_eq!(mirror["members"], json!([]));
+    paired(
+        &s,
+        json!({"action":"send_group","room":mirror["id"],"revision":mirror["revision"],
+            "input":{"request":"local","mentions":[],"body":"hello","files":[]}}),
+        false,
+    );
+    paired(
+        &s,
+        json!({"action":"post","room":mirror["id"],"revision":mirror["revision"],
+            "request":"bridge:answer","body":"reply","mentions":[]}),
+        false,
+    );
+    let posts = paired(
+        &s,
+        json!({"action":"posts","room":mirror["id"],"limit":8}),
+        true,
+    );
+    assert_eq!(posts[2]["mirrored"], true);
+    let outbound = paired(
+        &s,
+        json!({"action":"public_feed","room":mirror["id"],"revision":mirror["revision"],"after":0}),
+        true,
+    );
+    assert_eq!(outbound.as_array().unwrap().len(), 1);
+    assert_eq!(outbound[0]["body"], "hello");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let (a, b) = (choose(&s), choose(&s));
+    let create = json!({"action":"paired_group","request":"a".repeat(64),
+        "title":"Shared","announcement":"","members":[a]});
+    let group = paired(&s, create.clone(), false);
+    assert_eq!(paired(&s, create.clone(), false), group);
+    let room = &group["id"];
+    let input = json!({"action":"send_group","room":room,"revision":group["revision"],
+        "input":{"request":"bridge:post","mentions":[a],"body":"hello","files":[]}});
+    let accepted = paired(&s, input.clone(), false);
+    let receipt = paired(
+        &s,
+        json!({"action":"post_receipt","room":room,"request":"bridge:post"}),
+        true,
+    );
+    assert_eq!(receipt, accepted);
+    assert_eq!(paired(&s, input.clone(), false), accepted);
+    let work = ok(
+        &s,
+        json!({"action":"group_work","room":room,"revision":group["revision"],"member":a}),
+    );
+    assert_eq!(work.as_array().unwrap().len(), 1);
+    status(&s, &a, work[0]["run"].as_i64().unwrap(), "Answered");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    paired(
+        &s,
+        json!({"action":"update_group","room":room,"revision":group["revision"],
+        "members":[b],"title":"Shared","moderated":false}),
+        false,
+    );
+    assert_eq!(call(&s, create)["error"], "stale");
+    assert_eq!(call(&s, input)["error"], "stale");
+    s.close()
+}
+
+#[test]
+fn paired_task_creation_uses_the_remote_workspace_and_delete_checks_the_revision() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let calls = Arc::default();
+    let (s, _) = start(dir.path(), &calls)?;
+    let a = choose(&s);
+    paired(
+        &s,
+        json!({"action":"project","target":a,"name":"Work"}),
+        false,
+    );
+    let options = paired(&s, json!({"action":"task_options"}), true);
+    let person = &options["people"][0];
+    let create = json!({"action":"save_plan","edit":{"title":"Brief","instruction":"Prepare a brief",
+        "notice":"All","timing":{"start":"2099-01-01T10:00","zone":"UTC","repeat":"once"},
+        "assignment":{"Assistant":{"target":a,"policy":person["policy"],"workspace":person["personal"],
+        "service":"test","service_revision":1,"model":"local","mode":"Ask","kind":"Work"}}}});
+    let id = paired(&s, create, false);
+    let list = json!({"action":"plans","limit":10});
+    let plans = paired(&s, list.clone(), true);
+    assert_eq!(plans[0]["id"], id);
+    assert_eq!(plans[0]["workspace"], person["personal"]);
+    let mut delete = json!({"action":"delete_plan","id":id,"revision":plans[0]["revision"]});
+    let paused = paired(
+        &s,
+        json!({"action":"pause","id":id,"revision":delete["revision"]}),
+        false,
+    );
+    assert_eq!(call(&s, delete.clone())["error"], "stale");
+    delete["revision"] = paused["revision"].clone();
+    paired(&s, delete, false);
+    assert_eq!(paired(&s, list, true), json!([]));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     s.close()
 }
 

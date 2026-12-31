@@ -74,9 +74,11 @@ internal fun BoxScope.Transcript(
     val written = remember(chat.turns) { chat.turns.filter { it.wroteFiles }.associateBy { it.lines.first().id } }
     val exports = remember(chat.turns) { chat.turns.filter { it.exports.isNotEmpty() }.associateBy { it.lines.last().id } }
     val commissions = remember(chat.turns) { chat.turns.filter { it.hasHandoffs }.associateBy { it.lines.first().id } }
+    val records = remember(chat.turns) { chat.turns.filter { it.historyDetails != null }.associateBy { it.lines.first().id } }
     val receipts = remember(chat.turns) { chat.turns.filter { it.audience != null }.associateBy { it.lines.last().id } }
     val owned = remember(chat.turns) { chat.turns.filter { it.root != null }.flatMap { it.lines }.map { it.id }.toSet() }
     val current = remember(question) { question?.lines.orEmpty().map { it.id }.toSet() }
+    val repeatAt = remember(rows, current) { rows.lastOrNull { it.message.id in current }?.message?.id }
     LaunchedEffect(focused, chat.focusRequest) {
         if (focused != null) {
             reading = true
@@ -111,10 +113,16 @@ internal fun BoxScope.Transcript(
             val msg = row.message
             val tail = row.batches.lastOrNull()?.outputs?.lastOrNull() ?: msg
             val deletable = canDelete && msg.id in owned
+            val translating = chat.translating == msg.id
+            if (!translating && msg.translation?.outcome == "sent") {
+                LaunchedEffect(chat, msg.id, msg.content) { chat.followTranslation(msg) }
+            }
+            val canTranslate = msg.translateKey != null && chat.preset != null && chat.translating == null &&
+                (msg.translation == null || msg.translation.outcome == "failed")
             when (msg.role) {
                 MessageRole.USER -> ConversationIdentity(!msg.forwarded, null, "", msg.content, msg.attachments.isNotEmpty()) {
                     Column {
-                        UserBubble(msg, actions, deletable, false, false, {}, chat)
+                        UserBubble(msg, actions, deletable, canTranslate, translating, { chat.translate(msg) }, chat)
                         written[msg.id]?.version?.let { WrittenVersions(chat, it) }
                         commissions[msg.id]?.version?.let { DelegationCards(chat, it, names, openWork) }
                     }
@@ -131,8 +139,8 @@ internal fun BoxScope.Transcript(
                         AssistantBlock(
                             msg, null, row.batches.isNotEmpty(), { menu ->
                                 if (row.batches.isNotEmpty()) ToolHistory(row, menu)
-                            }, actions, msg.id in current, deletable, false, false, speech.player.active == msg.id,
-                            { speech.play(msg, chat.owner, receipts[msg.id]?.speechDelivery()) }, {}
+                            }, actions, msg.id in current, deletable, canTranslate, translating, speech.player.active == msg.id,
+                            { speech.play(msg, chat.owner, receipts[msg.id]?.speechDelivery()) }, { chat.translate(msg) }
                         )
                         receipts[msg.id]?.let { turn ->
                             ReleasedParts(chat.resident, TurnRef(chat.owner, checkNotNull(turn.version)), checkNotNull(turn.audience),
@@ -152,6 +160,18 @@ internal fun BoxScope.Transcript(
             }
             exports[tail.id]?.let { turn ->
                 ConversationAttachments(turn.exports, false, chat.resident, chat.owner, emptyMap(), load = chat::attachment)
+            }
+            records[msg.id]?.let { turn -> HistoryDetails(turn.seq, checkNotNull(turn.historyDetails)) }
+            if (msg.id == repeatAt && actions.canRepeat && !actions.modal && actions.expandedId?.let(current::contains) != true) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    actions.recovery?.let { recovery ->
+                        TextButton(onClick = { actions.repeat(resume = true) }) { Text(stringResource(recovery.actionLabel)) }
+                    }
+                    TextButton(onClick = { actions.repeat() }) {
+                        Icon(Icons.Rounded.Refresh, null)
+                        Text(stringResource(R.string.message_repeat))
+                    }
+                }
             }
         }
         if (stream != null) item(stream.id) {

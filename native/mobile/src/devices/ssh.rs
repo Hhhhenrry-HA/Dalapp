@@ -196,6 +196,9 @@ impl RemoteShell for Devices {
                 query["wait_ms"] = json!(wait);
             } else if query["op"] == "shell" {
                 wait = query["wait_ms"].as_u64().unwrap_or(0);
+                if !account.root.is_empty() {
+                    query["directory"] = json!(account.root);
+                }
             }
             pipe.timeout = Instant::now() + Duration::from_millis(wait + 12_000);
             match pipe.request(&query, &cancel) {
@@ -289,11 +292,15 @@ impl Pipe {
         program: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
-        Self::channel(network, account, program, None, false, cancel)
+        Self::channel(network, account, program, None, false, false, cancel)
     }
 
     pub(super) fn authenticate(network: &Arc<Network>, account: &Account) -> Result<Value> {
-        Self::channel(network, account, None, None, true, &|| false).map(|(_, reply)| reply)
+        Self::channel(network, account, None, None, true, false, &|| false).map(|(_, reply)| reply)
+    }
+
+    pub(super) fn sftp(network: &Arc<Network>, account: &Account) -> Result<(Self, Value)> {
+        Self::channel(network, account, None, None, false, true, &|| false)
     }
 
     pub(super) fn tunnel(
@@ -305,7 +312,7 @@ impl Pipe {
         if port < 49152 {
             return Err(Error::Denied);
         }
-        Self::channel(network, account, None, Some(port), false, cancel)
+        Self::channel(network, account, None, Some(port), false, false, cancel)
     }
 
     fn channel(
@@ -314,6 +321,7 @@ impl Pipe {
         program: Option<&str>,
         tunnel: Option<u16>,
         verify_only: bool,
+        sftp: bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
         let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
@@ -354,6 +362,26 @@ impl Pipe {
         }
         let mut login = account.public();
         login["verify_only"] = json!(verify_only);
+        if sftp {
+            login["sftp"] = json!(true);
+        }
+        if !sftp
+            && program.is_none()
+            && tunnel.is_none()
+            && !verify_only
+            && !account.root.is_empty()
+        {
+            // An interactive shell is only started after changing directory.
+            // Do not type a cd into the PTY: a failed cd would leave a shell
+            // running in an unexpected location.
+            let root = account.root.replace('\'', "'\\''");
+            let path = if root.starts_with('/') {
+                format!("'{root}'")
+            } else {
+                format!("\"$HOME\"/'{root}'")
+            };
+            login["shell_start"] = json!(format!("cd {path} && exec \"${{SHELL:-/bin/sh}}\" -i"));
+        }
         if let Some(port) = tunnel {
             login["loopback"] = json!(port);
         }
@@ -441,6 +469,21 @@ impl Pipe {
             }
             env.convert_byte_array(JByteArray::from(data)).map(Some)
         })
+    }
+
+    pub(super) fn sftp_bytes(&mut self, count: usize) -> Result<Vec<u8>> {
+        while self.pending.len() < count {
+            if self.retired() || Instant::now() >= self.timeout {
+                return Err(Error::Unconfirmed);
+            }
+            let bytes = self.poll()?.ok_or(Error::Unconfirmed)?;
+            if bytes.is_empty() {
+                std::thread::sleep(Duration::from_millis(8));
+            } else {
+                self.pending.extend(bytes);
+            }
+        }
+        Ok(self.pending.drain(..count).collect())
     }
 
     pub(super) fn line(&mut self, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {

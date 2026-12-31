@@ -9,6 +9,16 @@ mod context;
 pub use context::{GroupMeterDraft, GroupStamp};
 pub(crate) use context::{checkpoint_marker, history, save_checkpoint};
 
+/// Owner-only contact snapshot. Never a routing key, member or invitation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct FormerMember {
+    pub id: String,
+    pub name: String,
+    pub device: String,
+    pub server: String,
+    pub assistant: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Group {
     pub home: String,
@@ -17,6 +27,8 @@ pub struct Group {
     pub title: String,
     pub announcement: String,
     pub members: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub former: Vec<FormerMember>,
     pub moderated: bool,
 }
 
@@ -29,6 +41,10 @@ pub struct Post {
     pub has_parts: bool,
     pub author: Option<String>,
     pub author_name: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub former: Vec<FormerMember>,
     pub profile: bool,
     pub body: String,
     pub mentions: Vec<String>,
@@ -72,6 +88,17 @@ fn load(db: &Connection, home: &str, room: i64) -> Result<Group> {
         .prepare("SELECT assistant FROM ch_members WHERE room=? ORDER BY assistant")?
         .query_map([room], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let former = db
+        .prepare_cached(
+            "SELECT h.members FROM ch_posts p JOIN chat_group_history h ON h.post=p.id
+         WHERE p.room=? AND p.profile=1 ORDER BY p.revision DESC LIMIT 1",
+        )?
+        .query_row([room], |row| row.get::<_, String>(0))
+        .optional()?
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
     Ok(Group {
         home: home.into(),
         id: room,
@@ -79,6 +106,7 @@ fn load(db: &Connection, home: &str, room: i64) -> Result<Group> {
         title,
         announcement,
         members,
+        former,
         moderated,
     })
 }
@@ -199,7 +227,11 @@ const POST_FIELDS: &str = "p.id,p.author,p.author_name,p.body,p.mentions,p.reply
         CASE WHEN p.author IS NOT NULL AND p.anchor IS NOT NULL AND p.mentions<>'[]' THEN
           (SELECT json_group_array(j.value) FROM json_each(p.mentions) j WHERE NOT EXISTS(
             SELECT 1 FROM ch_group_work w WHERE w.trigger_post=p.id AND w.assistant=j.value AND w.reply_to IS NOT NULL))
-          ELSE '[]' END";
+          ELSE '[]' END,coalesce(p.request,'') LIKE 'bridge:%',
+        CASE WHEN p.profile=1 OR p.author IS NOT NULL OR p.mentions<>'[]' THEN
+          (SELECT h.members FROM ch_posts a JOIN chat_group_history h ON h.post=a.id
+           WHERE a.room=p.room AND a.revision=p.revision AND a.profile=1 LIMIT 1)
+        END";
 
 fn posts(db: &Connection, room: i64, start: i64, end: i64) -> Result<Vec<Post>> {
     let mut statement = db.prepare_cached(&format!(
@@ -228,6 +260,13 @@ fn read_posts(db: &Connection, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Post>
                 .transpose()?,
             has_parts: row.get(10)?,
             unavailable: decode(&row.get::<_, String>(11)?)?,
+            mirrored: row.get(12)?,
+            former: row
+                .get::<_, Option<String>>(13)?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default(),
             files: attachments::list_at(db, None, None, Some(row.get(0)?))?,
         });
     }
@@ -329,19 +368,95 @@ impl Home {
         roster: &[Target],
         moderated: bool,
     ) -> Result<Group> {
+        self.save_group(
+            owner,
+            previous,
+            (title, announcement),
+            roster,
+            moderated,
+            None,
+        )
+    }
+
+    /// An owner may have lost the acknowledgement of a new paired room.
+    /// Keep the receipt on its original roster post so removing the room
+    /// also removes the receipt. Never reconnect a different roster.
+    pub fn paired_group(
+        &self,
+        owner: &Credential,
+        request: &str,
+        title: &str,
+        announcement: &str,
+        roster: &[Target],
+    ) -> Result<Group> {
+        if request.len() != 64 || !request.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid);
+        }
+        self.save_group(
+            owner,
+            None,
+            (title, announcement),
+            roster,
+            false,
+            Some(&format!("paired:{request}")),
+        )
+    }
+
+    fn save_group(
+        &self,
+        owner: &Credential,
+        previous: Option<&Group>,
+        (title, announcement): (&str, &str),
+        roster: &[Target],
+        moderated: bool,
+        receipt: Option<&str>,
+    ) -> Result<Group> {
         let mut state = self.state()?;
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
-        if !valid(title, 512) || roster.is_empty() || announcement.len() > 65536 {
+        // A paired phone-side journal can have only VPS members. Do not
+        // invent a local assistant or grant it visibility just to open it.
+        if !valid(title, 512)
+            || (roster.is_empty()
+                && receipt.is_none()
+                && !previous.is_some_and(|g| g.members.is_empty()))
+            || announcement.len() > 65536
+        {
             return Err(Error::Invalid);
         }
         let ids = members(self, &tx, roster)?;
         let Some(previous) = previous else {
+            if let Some(request) = receipt
+                && let Some(room) = tx
+                    .query_row(
+                        "SELECT room FROM ch_posts WHERE profile=1 AND request=?",
+                        [request],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+            {
+                let existing = load(&tx, &self.id, room)?;
+                if existing.revision != 1
+                    || existing.title != title
+                    || existing.announcement != announcement
+                    || existing.members != ids
+                    || existing.moderated != moderated
+                {
+                    return Err(Error::Stale);
+                }
+                return Ok(existing);
+            }
             tx.execute(
                 "INSERT INTO ch_groups(revision,title,moderated,announcement) VALUES(1,?,?,?)",
                 params![title, moderated, announcement],
             )?;
             let group = profile(&tx, &self.id, tx.last_insert_rowid(), &ids)?;
+            if let Some(request) = receipt {
+                tx.execute(
+                    "UPDATE ch_posts SET request=? WHERE room=? AND profile=1 AND revision=1",
+                    params![request, group.id],
+                )?;
+            }
             tx.commit()?;
             return Ok(group);
         };

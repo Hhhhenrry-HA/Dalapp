@@ -28,7 +28,7 @@
     <string name="resident_not_open">这项功能暂不可用。</string>
     <string name="resident_voice_error">无法朗读这条消息，请检查系统语音设置。</string>
     <string name="resident_attached">打开附件</string>
-    <string name="document_read_text">预览文字</string>
+    <string name="document_read_text">预览文档</string>
     <string name="document_read_error">无法提取这份文档的文字，请打开原文件查看。</string>
     <string name="resident_released">查看交付</string>
     <string name="resident_save_file">另存到本机</string>
@@ -50,6 +50,9 @@
     <string name="resident_family">跨设备协作</string>
     <string name="resident_services">模型服务</string>
     <string name="resident_check_receipt">核对这次操作</string>
+    <string name="resident_end_unconfirmed">结束这一次</string>
+    <string name="resident_end_unconfirmed_detail">结束后可以继续聊天。已收到的内容和未确认记录会保留，应用不会重发这次请求。是否已扣费，请向模型服务商核对。</string>
+    <string name="resident_end_keep_record">保留记录并结束</string>
     <string name="resident_summary_receipt">请先向压缩模型的服务商核实这次请求。登记后不会再次压缩。</string>
     <string name="resident_tool_receipt">请先核实工具是否已执行。登记后不会再次执行。</string>
     <string name="resident_model_receipt">请先向模型服务商核实这次请求。登记后不会重发。</string>

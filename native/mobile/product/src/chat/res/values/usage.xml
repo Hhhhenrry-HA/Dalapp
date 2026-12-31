@@ -8,6 +8,8 @@
     <string name="usage_upstream">服务返回的错误</string>
     <string name="usage_http_code">HTTP %1$d</string>
     <string name="usage_no_detail">服务没有返回可显示的错误说明。</string>
+    <string name="usage_incomplete_reply">已连接到服务，但这次回复没有完整的结束记录。已停止自动重发，请在请求日志核对。</string>
+    <string name="chat_dismiss_issue">关闭提示</string>
     <string name="usage_no_status">没有收到 HTTP 状态码。</string>
     <string name="usage_summary_empty">服务返回了空摘要，已保留原文。</string>
     <string name="usage_summary_large">摘要超出了可用上下文，已保留原文。</string>

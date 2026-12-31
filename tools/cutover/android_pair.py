@@ -60,6 +60,7 @@ def labels():
     # Use the UI's own accessible names for navigation, not a copy contract.
     base = Path("app/src/main/res/values")
     resources = (base / "home.xml", base / "assistant_drawer.xml",
+                 Path("native/mobile/product/src/main/res/values/phone_updates.xml"),
                  Path("native/mobile/product/src/main/res/values/archive.xml"),
                  Path("native/mobile/product/src/main/res/values/external_tools.xml"),
                  Path("native/mobile/product/src/main/res/values/upgrade37.xml"))
@@ -352,7 +353,7 @@ def guest_recovery(package, root, revision):
     return {"archive_sha256": expected, "reopened": True, "readable": result}
 
 
-def handover(package, root, old, *, via38=False):
+def handover(package, root, old, *, via=None):
     """Only this disposable, previously measured API-35 guest. Re-sign both inputs with its temporary key."""
     import shlex
     import uuid
@@ -388,6 +389,7 @@ def handover(package, root, old, *, via38=False):
             attachmentsJson,thoughtsJson,toolCallsJson,compactionJson) VALUES
         ('{uuid.uuid4()}','{key}',2,'CHECKPOINT','Notes-37',1735689600002,0,
             '[]','[]','[]','{{"before":5000,"after":200,"archivedThrough":2}}');
+        UPDATE messages SET translation='Translated-37' WHERE conversationId='{key}' AND position=1;
         COMMIT;
         PRAGMA wal_checkpoint(TRUNCATE);"""
     shell("sqlite3", prior, shlex.quote(seed))
@@ -402,12 +404,12 @@ def handover(package, root, old, *, via38=False):
     def update(path):
         require("Success" in adb("install", "--no-incremental", "-r", str(path), timeout=150),
                 "in-place update failed")
-    update(root / "bridge.apk.guest.apk" if via38 else apk)
+    update(root / f"bridge-{via}.apk.guest.apk" if via else apk)
     launch(package)
     control(package, navigation["upgrade37_done"])
     tap(package, navigation["upgrade37_continue"])
     control(package, navigation["home_me"])
-    if via38:
+    if via:
         shell("am", "force-stop", package)
         update(apk)
         launch(package)
@@ -417,6 +419,15 @@ def handover(package, root, old, *, via38=False):
         tap(package, navigation[name], scroll=True)
     control(package, server, scroll=True)
     control(package, "ubuntu@guest.invalid:2222", scroll=True)
+    # An external install -r never exercises the in-app updater. Both paths
+    # must reach the current product's own button and recover from offline.
+    launch(package)
+    for name in ("home_me", "home_about", "apk_check"):
+        tap(package, navigation[name], scroll=True)
+    control(package, navigation["apk_check_failed"], scroll=True)
+    control(package, navigation["apk_check"], scroll=True)
+    require("android.permission.REQUEST_INSTALL_PACKAGES" in shell("dumpsys", "package", package),
+            "installed app cannot request an update")
     shell("am", "force-stop", package)
     for path, fingerprint in originals.items():
         for source in (path, base + "/backup-v37-*/" + Path(path).name):
@@ -429,7 +440,12 @@ def handover(package, root, old, *, via38=False):
                 USING(assistant,through_seq) WHERE c.assistant='{key.replace('-', '')}' AND p.lane=0"""
     require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(notes)) == "Notes-37|1",
             "lost checkpoint or queued duplicate memory")
-    return {"upgrade": True, "original": True, "backup": True, "reopened": True, "ssh": True, "notes": True}
+    translated = f"""SELECT t.translated FROM chat_translations t JOIN messages m ON t.question=m.seq
+                     WHERE m.assistant='{key.replace('-', '')}' AND t.line='answer' AND t.outcome='confirmed'"""
+    require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(translated)) == "Translated-37",
+            "translation missing or attached to the wrong reply")
+    return {"upgrade": True, "original": True, "backup": True, "reopened": True,
+            "ssh": True, "notes": True, "translation": True, "updater_offline": True}
 
 
 def accept():
@@ -477,7 +493,8 @@ def accept():
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     if "upgrade_apk" in json.loads(os.environ["DALAPP_MOBILE_REPORT"]):
         result["handover"] = handover(previous_package, root, old)
-        result["repair38"] = handover(previous_package, root, old, via38=True)
+        for via in (38, 39):
+            result[f"repair{via}"] = handover(previous_package, root, old, via=via)
         (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 

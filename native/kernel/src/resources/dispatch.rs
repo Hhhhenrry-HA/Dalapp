@@ -84,6 +84,11 @@ impl Resources<'_> {
         {
             return Err(Error::Stale);
         }
+        if expected == Effect::Waiting
+            && plan.automatic_media != plan.work.media_consent(db, view)?
+        {
+            return Err(Error::Stale);
+        }
         plan.recheck(db)
     }
 
@@ -383,7 +388,11 @@ impl Resources<'_> {
         if halted() {
             return Err(Error::Denied);
         }
-        let answer = self.host.review(view, &halted)?;
+        let answer = if plan.automatic_media {
+            Decision::Approve(self.owner)
+        } else {
+            self.host.review(view, &halted)?
+        };
         let (credential, approve) = match answer {
             Decision::Approve(c) => (c, true),
             Decision::Reject(c) => (c, false),

@@ -895,11 +895,38 @@ fn read(
     let mut events = Events::new(input);
     let mut reply = Reply::new();
     let deepseek = dalapp_kernel::chat::is_deepseek(&request.model);
+    if let Some(mut message) = events.document()? {
+        if message["type"] != "message" || !message["error"].is_null() {
+            return Err(Error::Invalid);
+        }
+        // A full message has the same ordered, signed content blocks. Reuse
+        // the streaming checks and retain those blocks for tool continuation.
+        let Value::Array(blocks) = std::mem::replace(&mut message["content"], Value::Array(vec![]))
+        else {
+            return Err(Error::Invalid);
+        };
+        let stop = message["stop_reason"].take();
+        let sequence = message["stop_sequence"].take();
+        reply.start(&message)?;
+        for (index, block) in blocks.into_iter().enumerate() {
+            let frame = serde_json::json!({"index":index,"content_block":block});
+            reply.start_block(&frame, progress)?;
+            reply.stop_block(&frame, deepseek)?;
+        }
+        reply.message_delta(
+            &serde_json::json!({"delta":{"stop_reason":stop,"stop_sequence":sequence}}),
+        )?;
+        return reply.finish(request);
+    }
     loop {
         let event = events.next()?;
         let value = json::event(&event.data)?;
         let kind = field(&value, "type")?;
-        if event.name.as_deref().is_some_and(|name| name != kind) {
+        if event
+            .name
+            .as_deref()
+            .is_some_and(|name| name != kind && name != "message")
+        {
             return Err(Error::Invalid);
         }
         match kind {
@@ -915,7 +942,8 @@ fn read(
                 let detail = &value["error"];
                 field(detail, "message")?;
                 return Err(match nonempty(detail, "type")? {
-                    "overloaded_error" | "rate_limit_error" => Error::Retryable,
+                    "overloaded_error" | "rate_limit_error" if !reply.started => Error::Retryable,
+                    "overloaded_error" | "rate_limit_error" => Error::Unconfirmed,
                     _ => Error::Invalid,
                 });
             }

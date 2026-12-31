@@ -92,7 +92,7 @@ if ($Cloud) {
 }
 $toolsDir = (Resolve-Path -LiteralPath (Join-Path $Sdk "build-tools/$Tools")).Path
 $expectedSymbols = 'upgrade37','start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
-$expectedSymbols += 'speech','portraits','documentText','repair37'
+$expectedSymbols += 'speech','portraits','documentPreview','repair37','releaseInfo'
 $abis = $platform.Targets
 
 function Assert-AndroidElf($headers, $target, [string]$label) {
@@ -314,6 +314,7 @@ function Publish-AndroidImage([string]$version, [string]$code) {
             'feature/chat/GroupChatScreenKt','feature/chat/GroupBinding','feature/chat/GroupDetailsScreenKt',
             'feature/chat/TaskEditorScreenKt','feature/chat/TaskBinding','TaskWakeJob','TaskSystem',
             'MaintenanceWorker','feature/chat/TaskCenterScreenKt','feature/providers/PresetsScreenKt','feature/providers/ProviderDetailScreenKt',
+            'mobile/AndroidUpdates','integration/SelectedTextActivity',
             'feature/chat/SendingBubbleKt','feature/chat/WorkPickerKt',
             'storage/DeviceMail','storage/PrivateChat','storage/TurnRef','storage/ReplyFrame','storage/WorkPage',
             'feature/providers/ProvidersViewModel','mobile/AndroidResident','mobile/AndroidHttp','mobile/AssistantModels','mobile/NativeBinding'
@@ -350,7 +351,7 @@ function Publish-AndroidImage([string]$version, [string]$code) {
         if (!($badging -match ("^package: name='" + [regex]::Escape($identity) + "'")) -or
             !($badging -match "^launchable-activity: name='com\.henry\.dalapp\.MainActivity'") -or
             ([bool]($permissions -match "'android\.permission\.ACCESS_LOCAL_NETWORK'") -ne [bool]$WithNetwork) -or
-            ($permissions -match "'android\.permission\.REQUEST_INSTALL_PACKAGES'")) {
+            ([bool]($permissions -match "'android\.permission\.REQUEST_INSTALL_PACKAGES'") -ne [bool]$WithNetwork)) {
             throw 'Unexpected Android product manifest'
         }
         (Get-FileHash -LiteralPath $apk).Hash

@@ -1,0 +1,36 @@
+<resources>
+    <string name="remote_search_choose">搜索 VPS 好友的聊天</string>
+    <string name="remote_upgrade_server">这台 VPS 上的 Dalapp 版本较旧。请到「我 → 设备管理 → SSH 服务器」，打开这台服务器并升级，再回来继续。</string>
+    <string name="remote_upgrade_computer">请将这台电脑上的 Dalapp 更新到与手机配套的版本，再回来继续。</string>
+    <string name="remote_search">搜索聊天记录</string>
+    <string name="remote_search_latest">回到最新消息</string>
+    <string name="remote_search_scope">点击搜索后，只把关键词发给这台服务器，用于查找这位好友的私聊记录。</string>
+    <string name="remote_search_send">搜索</string>
+    <string name="remote_search_empty">这段私聊里没找到匹配的消息。</string>
+    <string name="remote_no_hosts">请先到「我 → 设备管理 → SSH 服务器」连接并授权管理 VPS。</string>
+    <string name="remote_no_people">这台服务器上还没有好友。可以在服务器的「助手」中添加。</string>
+    <string name="remote_task_on">任务保存在 %1$s，由该设备独立运行。时间按下方时区设置。</string>
+    <string name="remote_task_delete">同时删除这台设备上该任务的执行记录。已完成的操作不会撤销。</string>
+    <string name="remote_space_saved">已建好工作区，暂时无法刷新列表。请返回并再打开新建任务，无需重复创建工作区。</string>
+    <string name="remote_members">VPS 好友</string>
+    <string name="remote_members_historical">以下是原来的 VPS 群成员，当前没有同步消息。请核对设备和好友后重新邀请。</string>
+    <string name="remote_members_reconnect">原群有 %1$d 位 VPS 好友尚未连接，点此查看并重新邀请。</string>
+    <string name="remote_members_original">原群成员：%1$s · %2$s</string>
+    <string name="remote_members_message">来自其他设备</string>
+    <string name="remote_members_model">VPS 好友暂时没有可用模型。请在 VPS 上设置好模型后点此继续，原来的点名会保留。</string>
+    <string name="remote_members_no_local">手机上还没有好友，也可以直接邀请 VPS 好友建群。</string>
+    <string name="remote_members_retry_count">暂时读不到群人数，点此重试。</string>
+    <string name="remote_members_cleanup">本机群已删除，群关联清理失败。请在设备协作的群聊列表中解除关联。</string>
+    <string name="remote_members_invite">邀请 VPS 好友</string>
+    <string name="remote_members_edit">管理 VPS 好友</string>
+    <string name="remote_members_choose">选择其他服务器</string>
+    <string name="remote_members_share">保存后，本群名称、公告及当前成员名单下的公开文字会与所选 VPS 同步，包括已发出的文字。附件不随群聊同步。点名才会请好友回答。</string>
+    <string name="remote_members_reset">取消本次邀请</string>
+    <string name="remote_members_partial">群已保存在手机。VPS 邀请没有确认，请在群资料中重新选择原来的好友。</string>
+    <string name="remote_members_unlink">停止同步，取消尚未转交的点名。已发送的消息和 VPS 上的群会保留。</string>
+    <string name="remote_members_stale">有好友已离开或暂时无法确认身份。点此移除这些点名。</string>
+    <string name="remote_members_all_changed">点名时的全体成员与当前名单不一致。点此清除点名，再重新选择。</string>
+    <string name="remote_members_changed">群成员或群资料有变化，已暂停同步。点此到群资料重新确认 VPS 好友。</string>
+    <string name="remote_members_waiting">点名已保存在手机，等待 VPS 确认。点此重新核对。</string>
+    <string name="remote_members_text">点名 VPS 好友时请发送文字，附件请通过跨设备文件传输单独交付。</string>
+</resources>

@@ -56,7 +56,33 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
         Column(Modifier.verticalScroll(rememberScrollState())) {
             when {
                 problem -> Text(stringResource(failure))
-                gate.repairFailed -> Text(stringResource(R.string.upgrade39_retry))
+                gate.repairFailed -> {
+                    data?.forEach { (key, cause) ->
+                        val section = when (key) {
+                            "history" -> R.string.upgrade_part_history
+                            "groups" -> R.string.upgrade_part_groups
+                            "display" -> R.string.upgrade_part_display
+                            "preferences" -> R.string.upgrade_part_preferences
+                            "avatar" -> R.string.upgrade_part_avatar
+                            "nickname" -> R.string.upgrade_part_nickname
+                            "services" -> R.string.upgrade_part_services
+                            "ssh" -> R.string.upgrade_part_ssh
+                            "mcp" -> R.string.upgrade_part_mcp
+                            "installations" -> R.string.upgrade_part_installations
+                            "speech" -> R.string.upgrade_part_speech
+                            "image" -> R.string.upgrade_part_image
+                            "web" -> R.string.upgrade_part_web
+                            else -> R.string.upgrade_part_other
+                        }
+                        val reason = when (cause.jsonPrimitive.content) {
+                            "content" -> R.string.upgrade_cannot_read
+                            "locked" -> R.string.upgrade_locked
+                            else -> R.string.upgrade_storage
+                        }
+                        Text(stringResource(reason, stringResource(section)))
+                    }
+                    Text(stringResource(R.string.upgrade39_retry))
+                }
                 data != null -> {
                     data["summary"]?.jsonObject?.let { summary ->
                         Text(stringResource(R.string.upgrade37_count, summary.number("assistants"),

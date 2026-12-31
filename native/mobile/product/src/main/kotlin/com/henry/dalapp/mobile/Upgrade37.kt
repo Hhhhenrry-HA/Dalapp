@@ -33,13 +33,17 @@ internal class Upgrade37(private val app: Application) {
 
     private fun legacy(): Boolean = !OwnerVault.absent(database) ||
         !OwnerVault.absent(app.getDatabasePath("dalapp-services.db")) ||
-        listOf("assistants", "skills", "attachments").any { !OwnerVault.absent(File(app.filesDir, it)) }
+        listOf("assistants", "skills", "attachments", "datastore/dalapp_preferences.preferences_pb")
+            .any { !OwnerVault.absent(File(app.filesDir, it)) } ||
+        listOf("chat-presentation.db", "speech-config-v1", "speech-config-v1.bak",
+            "mcp-ssh-installations", "mcp-ssh-installations.bak")
+            .any { !OwnerVault.absent(File(app.noBackupFilesDir, it)) }
 
-    @Volatile var repairFailed = false
-        private set
+    @Volatile private var incomplete: JsonObject? = null
+    val repairFailed get() = incomplete != null
 
     private fun repairNeeded() = !OwnerVault.absent(File(base, "handover-v37.lock")) &&
-        OwnerVault.absent(File(base, "handover-39")) && !OwnerVault.absent(active)
+        OwnerVault.absent(File(base, "handover-phone-details")) && !OwnerVault.absent(active)
 
     fun pending(): Boolean = !OwnerVault.absent(notice) || (OwnerVault.absent(active) && legacy()) || repairNeeded()
 
@@ -92,7 +96,7 @@ internal class Upgrade37(private val app: Application) {
             val resources = ConnectionVault(base, "resources", "dalapp.mobile.resources.v1")
             if (repairNeeded()) {
                 try {
-                    NativeBinding.repair37(
+                    val pending = NativeBinding.repair37(
                         NativeBinding.path(active), key, NativeBinding.path(checkNotNull(database.parentFile)),
                         NativeBinding.path(app.filesDir), resources,
                     ) { encrypted ->
@@ -104,10 +108,10 @@ internal class Upgrade37(private val app: Application) {
                             null
                         } finally { encrypted.fill(0) }
                     }
-                    repairFailed = false
+                    incomplete = pending.json().jsonObject.takeIf { it.isNotEmpty() }
                 } catch (_: NativeBinding.Failure) {
                     // Keep the current home usable; no completion marker means retry next launch.
-                    repairFailed = true
+                    incomplete = buildJsonObject {}
                 }
             }
             return PhoneHome(active, key, first && !migrate, slots, resources,
@@ -119,7 +123,7 @@ internal class Upgrade37(private val app: Application) {
     }
 
     fun result(): JsonObject? = when {
-        repairFailed -> buildJsonObject {}
+        repairFailed -> incomplete
         OwnerVault.absent(notice) -> null
         else -> android.util.AtomicFile(notice).readFully().json().jsonObject
     }

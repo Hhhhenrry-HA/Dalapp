@@ -151,6 +151,7 @@ impl Home {
             [who],
         )?;
         tx.execute("DELETE FROM ch_modes WHERE assistant=?", [who])?;
+        tx.execute("DELETE FROM chat_media_rules WHERE assistant=?", [who])?;
         tx.execute("DELETE FROM res_portraits WHERE assistant=?", [who])?;
         tx.execute("DELETE FROM chat_selection WHERE assistant=?", [who])?;
         tx.execute("UPDATE grants SET verifier=NULL WHERE assistant=?", [who])?;

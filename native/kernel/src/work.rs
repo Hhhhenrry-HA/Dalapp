@@ -464,8 +464,12 @@ impl Home {
         credential: &Credential,
         input: &Submission,
         installed: &[(&str, i64)],
+        seen: Option<crate::chat::Seen>,
     ) -> Result<()> {
-        self.submit_checked(credential, input, Some(installed), Entry::Forward, None)?;
+        if seen.as_ref().is_some_and(|s| s.compaction.is_some()) {
+            return Err(Error::Denied);
+        }
+        self.submit_checked(credential, input, Some(installed), Entry::Forward, seen)?;
         Ok(())
     }
 

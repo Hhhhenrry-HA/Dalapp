@@ -1,0 +1,36 @@
+<resources>
+    <string name="review_file_edit">修改文件</string>
+    <string name="review_file_remove">删除文件</string>
+    <string name="review_file_inspect">检查文件</string>
+    <string name="review_render_office">制作办公文档</string>
+    <string name="review_memory_save">更新记忆</string>
+    <string name="review_memory_delete">删除记忆</string>
+    <string name="review_skill_search">搜索技能</string>
+    <string name="review_skill_remove">删除技能</string>
+    <string name="review_retrieve">检索资料</string>
+    <string name="review_generate_audio">生成音频</string>
+    <string name="review_generate_video">生成视频</string>
+    <string name="review_task_report">报告任务结果</string>
+    <string name="review_group_reply">指定群聊回复对象</string>
+    <string name="review_delegate_remote">委托远程好友</string>
+    <string name="review_delegate_cancel">取消委托跟进</string>
+    <string name="review_shortened">这条旧记录只保留了结果的开头和结尾。</string>
+    <string name="review_view_excerpt">查看参数和保留的片段</string>
+    <string name="review_not_sent">请求未发出，请核对连接与权限。</string>
+    <string name="review_failed">操作未完成，可展开记录查看原因。</string>
+    <string name="review_files_count">共 %1$d 个文件</string>
+    <string name="review_matches">找到 %1$d 处匹配，跳过 %2$d 个文件</string>
+    <string name="review_items">本次返回 %1$d 条记录</string>
+    <string name="review_record">聊天记录编号：%1$d</string>
+    <string name="review_pages">本次读取 %1$d 个网页</string>
+    <string name="review_parts">本次交付包含 %1$d 项内容</string>
+    <string name="review_exit">命令退出码：%1$d</string>
+    <string name="review_edits">本次请求修改 %1$d 处</string>
+    <string name="review_view_diff">查看逐行对比</string>
+    <string name="review_view_write">查看写入内容</string>
+    <string name="review_previous_missing">这条记录未保存覆盖前的内容，无法逐行对比。</string>
+    <string name="review_more_changes">另有 %1$d 处改动，请展开原始记录查看。</string>
+    <string name="review_private_details">记录可能包含隐私信息，已折叠。</string>
+    <string name="review_shell_details">查看命令和输出</string>
+    <string name="review_tool_original">查看完整参数与结果</string>
+</resources>

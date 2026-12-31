@@ -1,0 +1,9 @@
+<resources>
+    <string name="history_check">有操作的结果需要核对。请先确认原设备上的实际结果，避免重复执行。</string>
+    <string name="history_more">查看原有记录</string>
+    <string name="history_less">收起原有记录</string>
+    <string name="history_review">需要核对的原始提示</string>
+    <string name="history_error">当时的错误提示</string>
+    <string name="history_workspace">工作区：%1$s</string>
+    <string name="history_call_id">调用编号：%1$s</string>
+</resources>

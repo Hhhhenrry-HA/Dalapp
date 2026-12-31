@@ -36,6 +36,7 @@ internal fun Vps.assistants(after: String? = null) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Action(R.string.peer_dialog) { dialog(true, contact) }
                     Action(R.string.vps_profile) { profile(contact) }
+                    Action(R.string.friend_media) { mediaRules(contact) }
                     Action(R.string.vps_choose_model) { models(target) }
                     Action(R.string.vps_tools) { tools(target) }
                     Action(R.string.vps_spaces) { spaces(target) }

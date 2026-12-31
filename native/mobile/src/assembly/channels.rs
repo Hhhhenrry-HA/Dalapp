@@ -9,12 +9,12 @@ use dalapp_resident::{SavedTool, ToolBinding, ToolConfig, ToolHost};
 use jni::{JNIEnv, objects::JObject};
 use serde_json::{Value, json};
 
-struct Channel {
+pub(crate) struct Channel {
     key: String,
-    provider: String,
+    pub(crate) provider: String,
     item: Option<Item>,
     grants: Vec<String>,
-    config: Value,
+    pub(crate) config: Value,
     ready: bool,
 }
 
@@ -39,7 +39,7 @@ impl Channel {
     }
 }
 
-fn provider(config: &Value) -> Result<&str> {
+pub(crate) fn provider(config: &Value) -> Result<&str> {
     match config["type"].as_str() {
         Some("web_search") => Ok(if config["exa"] == true {
             "exa"
@@ -55,7 +55,7 @@ fn provider(config: &Value) -> Result<&str> {
 const NOVEL_ADDRESS: &str = "https://image.novelai.net/ai/generate-image-stream";
 
 // The order and initial values are those of the phone settings page.
-fn defaults(kind: Kind) -> Result<Vec<Channel>> {
+pub(crate) fn defaults(kind: Kind) -> Result<Vec<Channel>> {
     let templates = match kind {
         Kind::Web => json!([
             {"type":"web_search","credential":"","exa":false,"endpoint":"https://api.tavily.com/search","max_results":5},

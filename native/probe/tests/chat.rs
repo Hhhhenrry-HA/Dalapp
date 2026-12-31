@@ -148,6 +148,93 @@ fn revision_change_during_dispatch_retires_the_old_answer_but_keeps_its_receipt(
 }
 
 #[test]
+fn ending_a_private_wait_preserves_unknown_billing_without_replaying_the_request() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), &[], 8192)?;
+    let run = submit(&h, &k, &t, "once")?;
+    let sends = Cell::new(0);
+    let lost = ChatCompletions::new(|_, _| {
+        sends.set(sends.get() + 1);
+        Ok(b"data: {\"id\":\"remote\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n".as_slice())
+    });
+    assert!(matches!(
+        h.converse(run, &Runtime::new("local", &lost)),
+        Err(Error::Unconfirmed)
+    ));
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    let pending = json!(h.pending_receipt(&k, run, None)?);
+    assert_eq!(pending["can_end"], true);
+    let id = pending["id"].as_str().ok_or(Error::Missing)?;
+    assert!(h.end_unconfirmed_model(&k, run, "wrong").is_err());
+    let forward = h.bind(&k, &t, Scope::Forward)?;
+    assert!(
+        h.end_unconfirmed_model(&forward.credential, run, id)
+            .is_err()
+    );
+    assert_eq!(h.status(&k, run)?.phase, Phase::Unconfirmed);
+    let operations = h.operations(&k, run)?;
+    assert_eq!(operations[0].outcome, Outcome::Unknown);
+    assert!(operations[0].receipt.is_none());
+    h.end_unconfirmed_model(&k, run, id)?;
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    assert_eq!(h.status(&k, run)?.phase, Phase::Stopped);
+    assert!(h.status(&k, run)?.model_receipt.is_none());
+    assert_eq!(h.operations(&k, run)?, operations);
+    assert_eq!(h.diagnostics(&k)?["logs"][0]["outcome"], "unknown");
+    assert!(h.pending_receipt(&k, run, None)?.is_none());
+    let page = h.timeline(&k, &t, "", None, 1)?;
+    assert!(page.replaceable.is_none());
+    assert!(
+        matches!(&page.turns[0].lines[1].message, Message::Assistant { text, .. } if text == "partial")
+    );
+    assert!(h.ready(&k, 1)?.is_empty());
+    assert!(resume(&h, &k, &t, run).is_err());
+    assert!(h.replace_question(&k, &t, run, "again", None).is_err());
+    assert_eq!(submit(&h, &k, &t, "once")?, run);
+    assert!(h.converse(run, &Runtime::new("local", &lost)).is_err());
+    assert_eq!(sends.get(), 1);
+    let sample = dir.path().join("sample");
+    let seal = h.recovery_sample(&k, &sample)?;
+    let copy = dalapp_kernel::portable::restore(&sample, &seal, &dir.path().join("copy"))?;
+    assert_eq!(copy.records("runs")?[0]["phase"], Phase::Stopped as i64);
+    assert_eq!(copy.records("chat_turns")?[0]["partial"], "partial");
+    let saved = &copy.records("chat_operations")?[0];
+    assert_eq!(saved["id"], id);
+    assert_eq!(saved["outcome"], "unknown");
+    assert!(saved["receipt"].is_null());
+    let next = submit(&h, &k, &t, "next")?;
+    assert!(h.end_unconfirmed_model(&k, run, id).is_err());
+    let model = Model(|req: &Request| {
+        assert_eq!(req.messages, [Message::User("next".into())]);
+        Ok(answer("done"))
+    });
+    assert_eq!(
+        h.converse(next, &Runtime::new("local", &model))?,
+        Phase::Answered
+    );
+    assert_eq!(h.operations(&k, run)?, operations);
+    assert!(matches!(
+        h.submit(&forward.credential, &input(&t, "forwarded"))?,
+        Receipt::Accepted
+    ));
+    let other = h.ready(&k, 1)?[0].run;
+    assert!(matches!(
+        h.converse(other, &Runtime::new("local", &lost)),
+        Err(Error::Unconfirmed)
+    ));
+    let forwarded = json!(h.pending_receipt(&k, other, None)?);
+    assert_eq!(forwarded["can_end"], false);
+    assert!(
+        h.end_unconfirmed_model(&k, other, forwarded["id"].as_str().ok_or(Error::Missing)?)
+            .is_err()
+    );
+    assert_eq!(h.status(&k, other)?.phase, Phase::Unconfirmed);
+    Ok(())
+}
+
+#[test]
 fn edit_survives_unknown_generation_and_cannot_bypass_reconciliation() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let (h, k, t) = setup(dir.path(), &["earlier".into()], 8192)?;
@@ -356,15 +443,13 @@ fn full_protocol_format_retry_keeps_paired_tools_and_does_not_repeat_effects() -
     );
     let next = submit(&h, &k, &t, "q2")?;
     let verify = Model(|req: &Request| {
-        assert!(
-            matches!(&req.messages[..],[
+        assert!(matches!(&req.messages[..],[
                 Message::User(_),
                 Message::Assistant{reasoning:None,calls:batch,..},
                 Message::Tool{id,..},
                 Message::Assistant{text,reasoning:None,calls},
                 Message::User(_)
-            ] if batch.len()==1 && batch[0].id=="x" && id=="x" && text=="answer" && calls.is_empty())
-        );
+            ] if batch.len()==1 && batch[0].id=="x" && id=="x" && text=="answer" && calls.is_empty()));
         Ok(answer("ok"))
     });
     h.converse(next, &Runtime::new("local", &verify))?;
@@ -751,9 +836,13 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
     }
     assert_eq!(count, initial.len());
     let observed = || -> Result<Seen> {
-        let page = h.timeline(&k,&t,"",None,1)?;
-        Ok(Seen { selection:page.selection, policy:page.policy, history:page.revision,
-                  compaction:Some(h.compression_preference(&k)?) })
+        let page = h.timeline(&k, &t, "", None, 1)?;
+        Ok(Seen {
+            selection: page.selection,
+            policy: page.policy,
+            history: page.revision,
+            compaction: Some(h.compression_preference(&k)?),
+        })
     };
     let obsolete = observed()?;
     let first = h.history(&k, &t, "row-00000", None, 1)?.records[0].seq;
@@ -778,17 +867,20 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
         Err(Error::Stale)
     ));
     assert!(matches!(
-        h.compact_private(&k,&t,"obsolete",&obsolete,&[("local",1)], false),
+        h.compact_private(&k, &t, "obsolete", &obsolete, &[("local", 1)], false),
         Err(Error::Stale)
     ));
-    let compact = h.compact_private(&k,&t,"manual",&observed()?,&[("local",1)], false)?;
-    let writer = Model(|req:&Request| {
+    let compact = h.compact_private(&k, &t, "manual", &observed()?, &[("local", 1)], false)?;
+    let writer = Model(|req: &Request| {
         let raw = serde_json::to_string(req).unwrap();
         assert!(!raw.contains(&initial[0]) && !raw.contains(initial.last().unwrap()));
         assert!(!raw.contains("separate"));
         Ok(answer("stored"))
     });
-    assert_eq!(h.converse(compact,&Runtime::new("local",&writer))?,Phase::Compacted);
+    assert_eq!(
+        h.converse(compact, &Runtime::new("local", &writer))?,
+        Phase::Compacted
+    );
     let id = submit(&h, &k, &t, "current")?;
     let inspect = Model(|req: &Request| {
         assert!(matches!(&req.messages[0],Message::Summary(s) if s.contains("stored")));
@@ -796,7 +888,7 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
             assert!(req.messages.contains(&Message::User(initial[i].clone())));
         }
         assert_eq!(req.messages.last(), Some(&Message::User("current".into())));
-        assert!(serde_json::to_vec(req).unwrap().len() <= window-128);
+        assert!(serde_json::to_vec(req).unwrap().len() <= window - 128);
         Ok(answer("ok"))
     });
     h.converse(id, &Runtime::new("local", &inspect))?;
@@ -807,7 +899,7 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
     let huge = submit(&h, &k, &t, &"z".repeat(120))?;
     h.stop(&k, huge)?;
     let mut request = input(&t, "too-large");
-    request.text = "雪".repeat(window/3+1);
+    request.text = "雪".repeat(window / 3 + 1);
     let Receipt::Admitted { run } = h.submit(&k, &request)? else {
         panic!()
     };

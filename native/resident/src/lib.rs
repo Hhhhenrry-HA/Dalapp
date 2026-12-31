@@ -20,7 +20,7 @@ mod transfer;
 mod zones;
 pub use api::{Code, Envelope, Intent, PROTOCOL, Response};
 use approvals::Inbox;
-pub use dalapp_adapters::formats::document_text;
+pub use dalapp_adapters::formats::{document_preview, document_text};
 pub use dalapp_adapters::image::Profile as ImageProfile;
 pub use dalapp_adapters::mcp::{Exchange as McpExchange, Mcp};
 pub use dalapp_adapters::search::extract_text as web_text;

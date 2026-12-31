@@ -41,7 +41,7 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
         runInterruptible {
             if (request["method"] == JsonPrimitive("collaborate") &&
                 (request["data"] as? JsonObject)?.get("op")?.jsonPrimitive?.content in
-                    setOf("submit", "create_room", "transfer", "room", "sync", "resolve")) {
+                setOf("submit", "create_room", "transfer", "room", "room_post", "sync", "resolve")) {
                 changed { vps(assets, request) }
             } else home.vps(assets, request)
         }
@@ -94,7 +94,7 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
                 fields()
             }
         }
-        if (action == PrivateChat.POST_LOCAL) withContext(Dispatchers.IO) { home.request() }
+        if (action == PrivateChat.POST_LOCAL || action == PrivateChat.TRANSLATE) withContext(Dispatchers.IO) { home.request() }
         else read(request)
     }
     private val lock = Mutex()

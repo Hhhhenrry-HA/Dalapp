@@ -231,7 +231,12 @@ internal fun AssistantBlock(
 
 @Composable
 private fun TranslationState(message: AgentMessage, isTranslating: Boolean) {
-    if (isTranslating) {
+    TranslationState(message.translation, isTranslating)
+}
+
+@Composable
+internal fun TranslationState(translation: MessageTranslation?, isTranslating: Boolean) {
+    if (isTranslating || translation?.outcome == "sent") {
         Row(modifier = Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
             Spacer(Modifier.width(6.dp))
@@ -241,8 +246,14 @@ private fun TranslationState(message: AgentMessage, isTranslating: Boolean) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+    } else if (translation != null && translation.text == null) {
+        val reason = if (translation.outcome == "unknown") R.string.translation_unknown else R.string.translation_failed
+        SelectionContainer {
+            Text(listOfNotNull(stringResource(reason), translation.status?.let { stringResource(R.string.translation_status, it) },
+                translation.detail).joinToString("\n"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
     }
-    message.translation?.takeIf { it.isNotBlank() }?.let {
+    translation?.text?.takeIf { it.isNotBlank() }?.let {
         Spacer(Modifier.height(6.dp))
         TranslationCard(text = it)
     }

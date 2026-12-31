@@ -13,7 +13,9 @@ internal fun RequestFailure.explanation(): String {
         "Empty" -> R.string.usage_summary_empty
         "NoSavings" -> R.string.usage_summary_no_savings
         "Budget" -> R.string.usage_summary_large
-        else -> if (status == null) R.string.usage_no_status else R.string.usage_no_detail
+        else -> status?.let { code ->
+            if (code in 200..299) R.string.usage_incomplete_reply else R.string.usage_no_detail
+        } ?: R.string.usage_no_status
     })
     return "$heading\n$reason"
 }

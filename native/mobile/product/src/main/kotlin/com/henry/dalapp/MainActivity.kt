@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val entry = incoming.head
             UpgradeGate(app) {
+                UpdateNotice(app.updates)
                 Dalapp(app.resident, entry = entry) { if (entry != null) incoming.finish(entry) }
             }
         }
@@ -371,7 +372,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
                     Route.DeliverResponse -> com.henry.dalapp.feature.settings.DeliveryPage(resident, back)
                     Route.Appearance -> if (display != null) SettingsScreen(display, changeDisplay, back)
                     Route.BrowserSettings -> com.henry.dalapp.network.BrowserSettingsScreen(resident, back, names)
-                    Route.Environments -> DevicesScreen(inbox, ::navigate, back)
+                    Route.Environments -> DevicesScreen(resident, inbox, ::navigate, back)
                     Route.Ssh -> SshAccountsScreen(resident, inbox, back)
                     Route.Family -> FamilyScreen(resident, { navigate(Route.Ssh) }, back)
                     Route.Dsh -> DshDevices(resident, back)

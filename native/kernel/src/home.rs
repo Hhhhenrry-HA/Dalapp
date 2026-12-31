@@ -137,6 +137,7 @@ pub(crate) fn install_schema(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("chat/schema.sql"))?;
     db.execute_batch(include_str!("resources/schema.sql"))?;
     db.execute_batch(include_str!("channels/schema.sql"))?;
+    db.execute_batch(include_str!("chat/local.sql"))?;
     Ok(())
 }
 
@@ -252,7 +253,17 @@ impl Home {
         // Opening a decade-old journal must not walk the archive. Verify the
         // current layout here. Full integrity and FK checks run on maintenance,
         // exports and imports; FK enforcement stays on for every write.
-        crate::portable::check_live(&db, &id)?;
+        // 38/39 homes predate the local-only tables. Install them together
+        // on first open; a partially present or malformed layout fails closed.
+        let tx = db.transaction()?;
+        if !tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='chat_media_rules'")?
+            .exists([])?
+        {
+            tx.execute_batch(include_str!("chat/local.sql"))?;
+        }
+        crate::portable::check_live(&tx, &id)?;
+        tx.commit()?;
         Self::recover(&mut db, &root)?;
         Ok(Self::assemble(root, id, writer, db))
     }
@@ -268,6 +279,10 @@ impl Home {
             }
         }
         interrupt_runs(&tx)?;
+        tx.execute(
+            "UPDATE chat_translations SET outcome='unknown' WHERE outcome='sent'",
+            [],
+        )?;
         crate::resources::recover(&tx)?;
         crate::channels::recover(&tx)?;
         tx.commit()?;

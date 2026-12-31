@@ -187,9 +187,17 @@ impl Link<'_, '_, '_, '_> {
                 }
                 self.call(remote, input.clone())
             }
-            "rooms" | "pair_room" | "unpair_room" | "room" | "create_room" => {
-                rooms::manage(self, data)
+            "translate" => {
+                let input = &data["input"];
+                let intent: Intent =
+                    serde_json::from_value(input.clone()).map_err(|_| Error::Invalid)?;
+                if !matches!(intent, Intent::TranslateMessage { .. }) {
+                    return Err(Error::Denied.into());
+                }
+                self.call(remote, input.clone())
             }
+            "rooms" | "pair_room" | "unpair_room" | "room" | "create_room" | "invite_room"
+            | "room_post" => rooms::manage(self, data),
             "transfer" => transfer::copy(self, data),
             "invite" | "members" | "accept" | "remove" | "inspect_reply" => {
                 family::manage(self, editor, data)
@@ -284,6 +292,16 @@ pub(super) fn request(
     editor: &mut Editor,
     req: &Value,
 ) -> Result<Value> {
+    let data = &req["data"];
+    if data["op"] == "room_counts" {
+        return Ok(ok(rooms::local_counts(s)?));
+    }
+    if data["op"] == "room_link" {
+        return Ok(match rooms::local_link(s, data) {
+            Ok(value) => ok(value),
+            Err(Fault(reply)) => reply,
+        });
+    }
     let network = s.devices.0.network.clone();
     let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
     let vm = s.env.get_java_vm().map_err(|_| Error::Storage)?;
@@ -303,7 +321,6 @@ pub(super) fn request(
     if req["windows"] == true && req["method"] != "collaborate" {
         return pc::request(s, req, &cancel);
     }
-    let data = &req["data"];
     let result = if data["op"] == "guest" {
         family::guest(s, req, &cancel)
     } else {

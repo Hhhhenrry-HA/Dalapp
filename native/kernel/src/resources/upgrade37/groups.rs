@@ -1,7 +1,8 @@
 //! Replay only the phone's public ledger. Closed posts carry no queue
 //! intent. A remote or departed speaker is historical, never a new grant.
 use super::{Connection, Error, Report, Result, history, parse};
-use rusqlite::params;
+use crate::channels::FormerMember;
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashMap, path::Path};
@@ -10,6 +11,8 @@ use std::{collections::HashMap, path::Path};
 struct Member {
     id: String,
     name: String,
+    #[serde(default)]
+    device: String,
 }
 #[derive(Deserialize)]
 struct Profile {
@@ -39,6 +42,113 @@ fn key(id: &str) -> String {
     }
 }
 
+impl Profile {
+    fn public(&self) -> serde_json::Value {
+        let members = self
+            .members
+            .iter()
+            .map(|m| json!({"id":key(&m.id),"name":m.name}))
+            .collect::<Vec<_>>();
+        json!({"title":self.title,"announcement":self.announcement,"members":members})
+    }
+
+    // Only a canonical HostedId carries an address. A display name must
+    // never match a current contact, SSH server or restored authority.
+    fn remember(&self, db: &Connection, post: i64) -> Result<()> {
+        let members = self
+            .members
+            .iter()
+            .filter_map(|m| {
+                let (server, assistant) = m.id.strip_prefix("host:")?.split_once(':')?;
+                if !crate::chat::attachments::valid_id(server)
+                    || !crate::chat::attachments::valid_id(assistant)
+                    || m.device.trim().is_empty()
+                {
+                    return None;
+                }
+                Some(FormerMember {
+                    id: key(&m.id),
+                    name: m.name.clone(),
+                    device: m.device.clone(),
+                    server: super::records::local_id(server),
+                    assistant: super::records::local_id(assistant),
+                })
+            })
+            .collect::<Vec<_>>();
+        // A final empty roster supersedes earlier remote membership too.
+        // Groups that were always local need no additional history.
+        if members.is_empty()
+            && !db
+                .prepare_cached(
+                    "SELECT 1 FROM ch_posts p JOIN chat_group_history h ON h.post=p.id
+             WHERE p.room=(SELECT room FROM ch_posts WHERE id=?) AND p.profile=1",
+                )?
+                .exists([post])?
+        {
+            return Ok(());
+        }
+        db.execute(
+            "INSERT INTO chat_group_history(post,members) VALUES(?,?)
+             ON CONFLICT(post) DO NOTHING",
+            params![post, json!(members).to_string()],
+        )?;
+        Ok(())
+    }
+}
+
+fn journals(old: &Connection) -> Result<Vec<String>> {
+    let mut ids = old.prepare("SELECT id FROM conversations WHERE id GLOB 'group:*' AND journalHomeKey IS NULL ORDER BY createdAt,id")?;
+    Ok(ids
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// 38/39 assigned the previously empty AUTOINCREMENT room sequence in this
+/// order. Check the exact frozen profile and time before attaching anything.
+/// A deleted/cleared group or a later roster is never recreated or rewritten.
+pub(super) fn supplement(old: &Connection, db: &Connection) -> Result<HashMap<String, i64>> {
+    let mut rooms = HashMap::new();
+    let mut events = old.prepare(
+        "SELECT content,createdAt FROM messages WHERE conversationId=? ORDER BY position",
+    )?;
+    let mut roster = db.prepare(
+        "SELECT id,body,created_ms FROM ch_posts WHERE room=? AND revision=? AND profile=1 AND closed=1"
+    )?;
+    for (index, journal) in journals(old)?.into_iter().enumerate() {
+        let room = index as i64 + 1;
+        let mut revision = 0i64;
+        let mut rows = events.query([&journal])?;
+        while let Some(row) = rows.next()? {
+            let event: Event = parse(&row.get::<_, String>(0)?)?;
+            let Some(profile) = event.profile else {
+                continue;
+            };
+            revision += 1;
+            let Some((post, body, at)) = roster
+                .query_row(params![room, revision], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()?
+            else {
+                break;
+            };
+            if at != row.get::<_, i64>(1)? || parse::<serde_json::Value>(&body)? != profile.public()
+            {
+                break;
+            }
+            if revision == 1 {
+                rooms.insert(journal.clone(), room);
+            }
+            profile.remember(db, post)?;
+        }
+    }
+    Ok(rooms)
+}
+
 pub(super) fn import(
     old: &Connection,
     db: &Connection,
@@ -46,10 +156,8 @@ pub(super) fn import(
     report: &mut Report,
 ) -> Result<HashMap<String, i64>> {
     let mut rooms = HashMap::new();
-    let mut ids = old.prepare("SELECT id FROM conversations WHERE id GLOB 'group:*' AND journalHomeKey IS NULL ORDER BY createdAt,id")?;
     let mut events = old.prepare("SELECT content,createdAt,attachmentsJson FROM messages WHERE conversationId=? ORDER BY position")?;
-    for row in ids.query_map([], |row| row.get::<_, String>(0))? {
-        let journal = row?;
+    for journal in journals(old)? {
         let mut posts = HashMap::<String, i64>::new();
         let mut rows = events.query([&journal])?;
         let mut revision = 0i64;
@@ -69,15 +177,11 @@ pub(super) fn import(
                         params![profile.title, profile.announcement, revision, room],
                     )?;
                 }
-                let members = profile
-                    .members
-                    .iter()
-                    .map(|m| json!({"id":key(&m.id),"name":m.name}))
-                    .collect::<Vec<_>>();
-                let body = json!({"title":profile.title,"announcement":profile.announcement,"members":members});
+                let body = profile.public();
                 db.execute("INSERT INTO ch_posts(room,revision,body,mentions,profile,closed,created_ms) VALUES(?,?,?,'[]',1,1,?)",
                     params![room,revision,body.to_string(),at])?;
                 let post = db.last_insert_rowid();
+                profile.remember(db, post)?;
                 db.execute("DELETE FROM ch_members WHERE room=? AND assistant NOT IN (SELECT value->>'id' FROM json_each(?,'$.members'))",
                     params![room,body.to_string()])?;
                 for member in profile.members {

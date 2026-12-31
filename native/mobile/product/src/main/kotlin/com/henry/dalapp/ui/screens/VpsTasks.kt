@@ -7,6 +7,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.feature.chat.TaskEditorScreen
+import com.henry.dalapp.feature.chat.taskOptions
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.serialization.json.*
@@ -20,6 +22,7 @@ internal fun Vps.tasks(after: Long? = null) {
         intent("plans") { put("after", after); put("limit", PLAN_PAGE) }
     }) { result ->
         val rows = result.jsonArray.map { it.jsonObject }
+        Action(R.string.local_tasks_add) { createRemoteTask() }
         if (rows.isEmpty()) Text(stringResource(R.string.vps_empty))
         rows.forEach { plan ->
             val paused = plan.on("paused")
@@ -35,6 +38,17 @@ internal fun Vps.tasks(after: Long? = null) {
                 Text(plan.string("service") + " · " + plan.string("model"), style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Action(R.string.vps_history) { runs(plan.number("id")) }
+                    Action(R.string.local_tasks_delete) {
+                        confirm(R.string.local_tasks_delete, R.string.remote_task_delete, plan.string("title")) {
+                            change {
+                                requirePhoneActions()
+                                intent("delete_plan") {
+                                    put("id", plan.number("id"))
+                                    put("revision", plan.number("revision"))
+                                }
+                            }
+                        }
+                    }
                     if (paused || due != null) {
                         val label = if (paused) R.string.vps_resume else R.string.vps_pause
                         Action(label) {
@@ -52,6 +66,31 @@ internal fun Vps.tasks(after: Long? = null) {
             }
         }
         if (rows.size == PLAN_PAGE) Action(R.string.vps_next) { tasks(rows.last().number("id")) }
+    }
+}
+
+private fun Vps.createRemoteTask() {
+    open(R.string.local_tasks_add, { requirePhoneActions(); intent("task_options") }, fullScreen = true) { result ->
+        var options by remember(result) { mutableStateOf(result.jsonObject.taskOptions()) }
+        TaskEditorScreen(
+            original = null, options = options, assistant = options.people.singleOrNull()?.id,
+            saving = !ready, failed = issue.takeIf { it != 0 },
+            remoteDevice = label, onBack = { if (!busy) back {} },
+            onCreateWorkspace = { target, name ->
+                launch {
+                    intent("project") { put("target", target); put("name", name) }
+                    try {
+                        options = intent("task_options").jsonObject.taskOptions()
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (failure: Exception) {
+                        throw HomeFailure("SPACE_SAVED")
+                    }
+                }
+            }
+        ) { edit ->
+            change(up = true) { intent("save_plan") { put("edit", edit) } }
+        }
     }
 }
 

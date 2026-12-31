@@ -58,6 +58,7 @@ private data class RequestLogEntry(
     val id: String, val service: String, val model: String, val outcome: String, val summary: Boolean,
     val createdAt: Long, val statusCode: Int?, val durationMs: Long?, val usage: Counts?,
     val error: String? = null, val rejection: String? = null, val memory: Boolean = false,
+    val translation: Boolean = false,
 )
 
 @Serializable
@@ -167,6 +168,7 @@ private fun DiagnosticsScreen(
                     val service = names[log.service] ?: stringResource(R.string.usage_removed_service)
                     val label = when {
                         log.memory -> stringResource(R.string.usage_memory, log.model)
+                        log.translation -> stringResource(R.string.usage_translation, log.model)
                         log.summary -> stringResource(R.string.usage_summary, log.model)
                         else -> log.model
                     }

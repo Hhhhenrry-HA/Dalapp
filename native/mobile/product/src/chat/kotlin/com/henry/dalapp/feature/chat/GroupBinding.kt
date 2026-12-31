@@ -8,8 +8,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 internal data class GroupMember(val id: String, val name: String, val device: String)
+internal data class FormerMember(val member: GroupMember, val server: String, val assistant: String)
 internal data class GroupProfile(val title: String, val members: List<GroupMember>, val announcement: String)
-internal data class GroupHeader(val room: Long, val revision: Long, val profile: GroupProfile, val moderated: Boolean)
+internal data class GroupHeader(
+    val room: Long, val revision: Long, val profile: GroupProfile, val moderated: Boolean,
+    val former: List<FormerMember>,
+)
 @kotlinx.serialization.Serializable
 internal data class GroupActivity(
     val running: Boolean,
@@ -29,6 +33,7 @@ internal data class GroupEvent(
     val replyTo: Long?,
     val delivery: Long?,
     val attachments: List<MessageAttachment>,
+    val mirrored: Boolean,
 )
 
 /** A display tag is never a routing key or the recipient's position in a sorted list. */
@@ -54,6 +59,14 @@ internal class GroupBinding(
     val device: String,
     val names: Map<String, String>,
 ) {
+    private fun JsonObject.formerMembers() = get("former")?.jsonArray.orEmpty().map { entry ->
+        val item = entry.jsonObject
+        FormerMember(
+            GroupMember(item.string("id"), item.string("name"), item.string("device")),
+            item.string("server"), item.string("assistant")
+        )
+    }
+
     private fun JsonObject.header(): GroupHeader {
         val members = getValue("members").jsonArray.map { entry ->
             val id = entry.jsonPrimitive.content
@@ -63,7 +76,8 @@ internal class GroupBinding(
             number("id"),
             number("revision"),
             GroupProfile(string("title"), members, string("announcement")),
-            flag("moderated")
+            flag("moderated"),
+            formerMembers(),
         )
     }
 
@@ -76,12 +90,17 @@ internal class GroupBinding(
         put("revision", shown.revision)
     }
 
-    suspend fun save(shown: GroupHeader?, profile: GroupProfile): GroupHeader = resident.change {
-        command(if (shown == null) "create_group" else "update_group") {
+    suspend fun save(shown: GroupHeader?, profile: GroupProfile, pairedRequest: String? = null): GroupHeader = resident.change {
+        val action = when {
+            shown != null -> "update_group"
+            pairedRequest != null -> "paired_group"
+            else -> "create_group"
+        }
+        command(action) {
             if (shown != null) reference(shown)
             put("title", profile.title)
             put("announcement", profile.announcement)
-            put("moderated", shown?.moderated ?: false)
+            if (pairedRequest != null) put("request", pairedRequest) else put("moderated", shown?.moderated ?: false)
             putJsonArray("members") { profile.members.forEach { add(target(it.id)) } }
         }.jsonObject.header()
     }
@@ -90,11 +109,12 @@ internal class GroupBinding(
         resident.change { command(action) { reference(shown) } }
     }
 
-    private fun JsonObject.roster() = getValue("members").jsonArray.map {
-        GroupMember(it.jsonObject.string("id"), it.jsonObject.string("name"), device)
-    }
-
     private fun event(entry: JsonObject): GroupEvent = with(entry) {
+        val former = formerMembers().associate { it.member.id to it.member }
+        fun member(id: String, name: String) = former[id] ?: GroupMember(id, name, device)
+        fun JsonObject.roster() = getValue("members").jsonArray.map {
+            member(it.jsonObject.string("id"), it.jsonObject.string("name"))
+        }
         val body = string("body")
         val profile = if (!flag("profile")) null else Json.parseToJsonElement(body).jsonObject.run {
             GroupProfile(string("title"), roster(), string("announcement"))
@@ -102,13 +122,14 @@ internal class GroupBinding(
         val author = getValue("author").jsonPrimitive.contentOrNull
         GroupEvent(
             number("id"), profile,
-            author?.let { GroupMember(it, string("author_name"), device) }, body,
+            author?.let { member(it, string("author_name")) }, body,
             getValue("mentions").jsonArray.map { it.jsonPrimitive.content },
             get("unavailable")?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty(),
             (get("roster") as? JsonObject)?.roster().orEmpty(),
             getValue("reply_to").jsonPrimitive.longOrNull,
             getValue("delivery_run").jsonPrimitive.longOrNull?.takeIf { flag("has_parts") },
-            get("files")?.let { Json.decodeFromJsonElement<List<MessageAttachment>>(it) }.orEmpty()
+            get("files")?.let { Json.decodeFromJsonElement<List<MessageAttachment>>(it) }.orEmpty(),
+            get("mirrored") == JsonPrimitive(true)
         )
     }
 
@@ -179,20 +200,25 @@ internal class GroupBinding(
         }
     }
 
-    suspend fun send(shown: GroupHeader, draft: EditorDraft, request: String, recipients: List<String>) {
+    suspend fun send(shown: GroupHeader, draft: EditorDraft, request: String, recipients: List<String>,
+                     peers: GroupPeers, remote: List<String>) {
         draft.sending()
         val text = draft.text
         val files = ResidentJson.encodeToJsonElement(draft.files)
         withContext(NonCancellable) {
-            resident.change {
+            val input = resident.read {
+                buildJsonObject {
+                    put("request", request)
+                    put("body", text)
+                    put("files", files)
+                    putJsonArray("mentions") { recipients.forEach { add(target(it)) } }
+                }
+            }
+            if (remote.isNotEmpty()) peers.post(shown, input, remote)
+            else resident.change {
                 command("send_group") {
                     reference(shown)
-                    putJsonObject("input") {
-                        put("request", request)
-                        put("body", text)
-                        put("files", files)
-                        putJsonArray("mentions") { recipients.forEach { add(target(it)) } }
-                    }
+                    put("input", input)
                 }
             }
             if (draft.group?.string("request") == request) draft.detach()

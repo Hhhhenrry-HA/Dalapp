@@ -365,11 +365,14 @@ jobs:
           [[ "$pin" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "PREVIOUS_SHA=${pin#sha256:}" >> "$GITHUB_ENV"
           if [[ "$SUFFIX" == ".apk" && -d "$RUNNER_TEMP/upgrade" ]]; then
-            bridge=dalapp-v0.0.38.apk
-            gh release download v0.0.38 --pattern "$bridge" --repo "$GITHUB_REPOSITORY" --output "$RUNNER_TEMP/bridge.apk"
-            pin=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.0.38" | jq -er --arg name "$bridge" '.assets[] | select(.name == $name) | .digest')
-            [[ "$pin" =~ ^sha256:[0-9a-f]{64}$ ]]
-            echo "${pin#sha256:}  $RUNNER_TEMP/bridge.apk" | sha256sum --check
+            for version in 38 39; do
+              tag="v0.0.$version"
+              bridge="dalapp-$tag.apk"
+              gh release download "$tag" --pattern "$bridge" --repo "$GITHUB_REPOSITORY" --output "$RUNNER_TEMP/bridge-$version.apk"
+              pin=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" | jq -er --arg name "$bridge" '.assets[] | select(.name == $name) | .digest')
+              [[ "$pin" =~ ^sha256:[0-9a-f]{64}$ ]]
+              echo "${pin#sha256:}  $RUNNER_TEMP/bridge-$version.apk" | sha256sum --check
+            done
           fi
       - name: Prepare disposable Android x64 and sign a private copy for this VM
         run: |
@@ -403,8 +406,9 @@ jobs:
             expected=$(jq -er .upgrade_apk <<< "$DALAPP_MOBILE_REPORT")
             [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
             echo "$expected  ${upgrades[0]}" | sha256sum --check
-            "$signer" verify "$RUNNER_TEMP/bridge.apk"
-            for source in "$RUNNER_TEMP/previous.apk" "$RUNNER_TEMP/bridge.apk" "${upgrades[0]}"; do
+            "$signer" verify "$RUNNER_TEMP/bridge-38.apk"
+            "$signer" verify "$RUNNER_TEMP/bridge-39.apk"
+            for source in "$RUNNER_TEMP/previous.apk" "$RUNNER_TEMP/bridge-38.apk" "$RUNNER_TEMP/bridge-39.apk" "${upgrades[0]}"; do
               "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$source.guest.apk" "$source"
               "$signer" verify "$source.guest.apk"
             done

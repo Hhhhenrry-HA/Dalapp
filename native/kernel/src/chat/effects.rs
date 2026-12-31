@@ -37,6 +37,7 @@ pub struct PendingReceipt {
     summary: bool,
     question: String,
     forwarded: bool,
+    can_end: bool,
 }
 
 pub(super) fn dispatch(home: &Home, active: &Active, call: Option<&str>) -> Result<Option<String>> {
@@ -60,7 +61,7 @@ pub(super) fn dispatch(home: &Home, active: &Active, call: Option<&str>) -> Resu
         params![op, active.run, kind, call],
     )?;
     if call.is_none() {
-        super::diagnostics::begin(&tx,&op,&active.chosen)?;
+        super::diagnostics::begin(&tx, &op, &active.chosen)?;
     }
     tx.commit()?;
     if call.is_none()
@@ -71,16 +72,23 @@ pub(super) fn dispatch(home: &Home, active: &Active, call: Option<&str>) -> Resu
     Ok(Some(op))
 }
 
-pub(super) fn supersede(home: &Home, active: &Active, op: &str, report:super::diagnostics::Report) -> Result<()> {
+pub(super) fn supersede(
+    home: &Home,
+    active: &Active,
+    op: &str,
+    report: super::diagnostics::Report,
+) -> Result<()> {
     let mut state = home.state()?;
     active.check(&state.db)?;
-    if !active.changed(&state){return Err(Error::Stale);}
-    let tx=state.db.transaction()?;
+    if !active.changed(&state) {
+        return Err(Error::Stale);
+    }
+    let tx = state.db.transaction()?;
     if tx.execute(
         "UPDATE chat_operations SET outcome='superseded' WHERE run=? AND id=? AND kind='model' AND outcome='sent'",
         params![active.run,op],
     )?!=1 { return Err(Error::Stale); }
-    report.save(&tx,op,active.run,false)?;
+    report.save(&tx, op, active.run, false)?;
     Ok(tx.commit()?)
 }
 
@@ -91,14 +99,27 @@ pub(crate) fn valid_receipt(value: &str) -> bool {
 /// Receipt and failure facts must survive even if a callback stopped the work or
 /// invalidated the selection. Only subsequent work is subject to the new state.
 pub(super) fn record(home: &Home, active: &Active, op: &str, result: Result<&str>) -> Result<()> {
-    settle(home,active,op,result,None)
+    settle(home, active, op, result, None)
 }
 
-pub(super) fn record_model(home:&Home,active:&Active,op:&str,result:Result<&str>,report:super::diagnostics::Report,summary:bool) -> Result<()> {
-    settle(home,active,op,result,Some((report,summary)))
+pub(super) fn record_model(
+    home: &Home,
+    active: &Active,
+    op: &str,
+    result: Result<&str>,
+    report: super::diagnostics::Report,
+    summary: bool,
+) -> Result<()> {
+    settle(home, active, op, result, Some((report, summary)))
 }
 
-fn settle(home: &Home, active: &Active, op: &str, result: Result<&str>, metrics:Option<(super::diagnostics::Report,bool)>) -> Result<()> {
+fn settle(
+    home: &Home,
+    active: &Active,
+    op: &str,
+    result: Result<&str>,
+    metrics: Option<(super::diagnostics::Report, bool)>,
+) -> Result<()> {
     let mut state = home.state()?;
     let tx = state.db.transaction()?;
     let (outcome, receipt, err) = match result {
@@ -117,7 +138,9 @@ fn settle(home: &Home, active: &Active, op: &str, result: Result<&str>, metrics:
         "UPDATE runs SET model_receipt=? WHERE id=? AND operation=?",
         params![receipt, active.run, op],
     )?;
-    if let Some((report,summary))=metrics {report.save(&tx,op,active.run,summary)?;}
+    if let Some((report, summary)) = metrics {
+        report.save(&tx, op, active.run, summary)?;
+    }
     tx.commit()?;
     if let Some(err) = err {
         return Err(err);
@@ -144,16 +167,42 @@ pub(crate) fn register_unknown(db: &Connection, run: i64, call_id: &str) -> Resu
 // the owner's main model call or any of its tools are safe to continue.
 pub(crate) const OPTIONAL_SUMMARY: &str = "optional-summary-";
 
-pub(super) fn summary_operation(optional:bool) -> Result<String> {
+pub(super) fn summary_operation(optional: bool) -> Result<String> {
     let id = unique()?;
-    Ok(if optional { format!("{OPTIONAL_SUMMARY}{id}") } else { id })
+    Ok(if optional {
+        format!("{OPTIONAL_SUMMARY}{id}")
+    } else {
+        id
+    })
 }
 
 pub(super) fn unsettled(db: &Connection, run: i64) -> Result<bool> {
     Ok(db
-        .prepare("SELECT 1 FROM chat_operations WHERE run=? AND outcome IN ('sent','unknown')
-                 AND NOT(kind='summary' AND id GLOB ? || '*')")?
-        .exists(params![run,OPTIONAL_SUMMARY])?)
+        .prepare(
+            "SELECT 1 FROM chat_operations WHERE run=? AND outcome IN ('sent','unknown')
+                 AND NOT(kind='summary' AND id GLOB ? || '*')",
+        )?
+        .exists(params![run, OPTIONAL_SUMMARY])?)
+}
+
+// This is a decision to stop waiting, never proof of what the provider did.
+// Only the owner's current private model dispatch is eligible. A tool, work
+// thread, forwarded question or any other pending effect keeps its own gate.
+fn endable_model(db: &Connection, run: i64, operation: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM runs r JOIN grants g ON g.id=r.origin
+             JOIN chat_turns t ON t.run=r.id
+             JOIN chat_operations o ON o.run=r.id AND o.id=r.operation
+             WHERE r.id=?1 AND o.id=?2 AND r.phase=?3 AND r.scope=0 AND g.scope='owner'
+               AND t.manual_epoch IS NULL AND r.model_receipt IS NULL
+               AND o.kind='model' AND o.call_id IS NULL AND o.outcome='unknown' AND o.receipt IS NULL
+               AND NOT EXISTS (SELECT 1 FROM chat_operations other WHERE other.run=r.id
+                   AND (other.kind='tool' OR (other.id!=o.id AND other.outcome IN ('sent','unknown'))))
+               AND NOT EXISTS (SELECT 1 FROM res_actions WHERE run=r.id)",
+        )?
+        .exists(params![run, operation, Phase::Unconfirmed])?
+        && !crate::channels::has_handoff(db, run)?)
 }
 
 impl Home {
@@ -165,7 +214,7 @@ impl Home {
     ) -> Result<Option<PendingReceipt>> {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
-        Ok(state
+        let mut pending = state
             .db
             .prepare_cached(
                 "SELECT o.id,o.call_id,o.kind='summary',coalesce(?2,m.content,''),g.scope='forward'
@@ -174,17 +223,44 @@ impl Home {
              WHERE o.run=?1 AND o.outcome='unknown' AND r.phase=?3
                AND NOT(o.kind='summary' AND o.id GLOB ?4 || '*') ORDER BY o.rowid LIMIT 1",
             )?
-            .query_row(params![run, channel_text, Phase::Unconfirmed, OPTIONAL_SUMMARY], |row| {
-                Ok(PendingReceipt {
-                    run,
-                    id: row.get(0)?,
-                    call: row.get(1)?,
-                    summary: row.get(2)?,
-                    question: row.get(3)?,
-                    forwarded: row.get(4)?,
-                })
-            })
-            .optional()?)
+            .query_row(
+                params![run, channel_text, Phase::Unconfirmed, OPTIONAL_SUMMARY],
+                |row| {
+                    Ok(PendingReceipt {
+                        run,
+                        id: row.get(0)?,
+                        call: row.get(1)?,
+                        summary: row.get(2)?,
+                        question: row.get(3)?,
+                        forwarded: row.get(4)?,
+                        can_end: false,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(action) = &mut pending {
+            action.can_end = endable_model(&state.db, run, &action.id)?;
+        }
+        Ok(pending)
+    }
+
+    /// Release the private lane without certifying a charge, discarding the
+    /// partial answer, or creating a resumable step. Recheck the displayed id
+    /// under the write transaction so a delayed click cannot affect a new turn.
+    pub fn end_unconfirmed_model(
+        &self,
+        owner: &Credential,
+        run: i64,
+        operation: &str,
+    ) -> Result<()> {
+        let mut state = self.state()?;
+        let tx = state.db.transaction()?;
+        Grant::owner(&tx, owner)?;
+        if !endable_model(&tx, run, operation)? {
+            return Err(Error::Stale);
+        }
+        work::transition(&tx, run, Phase::Unconfirmed, Phase::Stopped)?;
+        Ok(tx.commit()?)
     }
 
     pub fn operations(&self, owner: &Credential, run: i64) -> Result<Vec<Operation>> {

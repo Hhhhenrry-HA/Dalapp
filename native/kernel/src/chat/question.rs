@@ -40,13 +40,23 @@ fn last_question(db: &Connection, assistant: &str) -> Result<(i64, i64)> {
 
 pub(super) fn may_replace(db: &Connection, assistant: &str, current: i64) -> Result<i64> {
     let (root, tail) = last_question(db, assistant)?;
-    if tail != current || !db.prepare(
-        "SELECT 1 FROM chat_turns t JOIN runs r ON r.id=t.run JOIN grants g ON g.id=r.origin
-         WHERE t.run=? AND g.scope='owner'"
-    )?.exists([current])? {
+    if tail != current {
         return Err(Error::Stale);
     }
-    if crate::channels::has_handoff(db, current)? {
+    let phase = db
+        .query_row(
+            "SELECT r.phase FROM chat_turns t JOIN runs r ON r.id=t.run JOIN grants g ON g.id=r.origin
+             WHERE t.run=? AND g.scope='owner'",
+            [current],
+            |r| r.get::<_, Phase>(0),
+        )
+        .optional()?
+        .ok_or(Error::Stale)?;
+    // A replacement discards the old operation log. Ending the wait for a
+    // private model response did not authorize deleting or re-buying it.
+    if crate::channels::has_handoff(db, current)?
+        || (phase == Phase::Stopped && super::effects::unsettled(db, current)?)
+    {
         return Err(Error::Denied);
     }
     Ok(root)
@@ -155,6 +165,13 @@ impl Home {
             r.get(0)
         })?;
         let run = work::reserve_run(&tx, assistant, actor.id, request, base, false)?;
+        // The question row survives a retry. Retain its receipt only if the
+        // original question text survives; the superseded answer never does.
+        tx.execute(
+            "DELETE FROM chat_translations WHERE question IN (SELECT seq FROM messages WHERE run=?1)
+             AND (line<>'question' OR (?2 IS NOT NULL AND ?2<>(SELECT content FROM messages WHERE seq=question)))",
+            params![expected, edit],
+        )?;
         // Keep the question's row, pin, timestamp and position. No answer or
         // tool batch migrates. Editing this bubble does not edit later USER lines.
         if tx.execute(
@@ -253,16 +270,19 @@ impl Home {
         if super::history::epoch(&tx, who)? != revision {
             return Err(Error::Stale);
         }
-        let through = tx.query_row(
-            "SELECT position FROM private_page WHERE owner=? ORDER BY position DESC LIMIT 1",
-            [who], |row|row.get::<_,i64>(0)
-        ).optional()?;
+        let through = tx
+            .query_row(
+                "SELECT position FROM private_page WHERE owner=? ORDER BY position DESC LIMIT 1",
+                [who],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
         if let Some(seq) = through {
             let changed = tx.execute(
                 "INSERT INTO chat_checkpoints(assistant,thread,through_seq,summary)
                  VALUES(?1,NULL,?2,'') ON CONFLICT(assistant,through_seq) DO UPDATE SET
                  summary='',created_ms=excluded.created_ms WHERE thread IS NULL AND summary!=''",
-                params![who,seq],
+                params![who, seq],
             )?;
             if changed == 1 {
                 invalidate(&tx, who)?;

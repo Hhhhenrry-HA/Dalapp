@@ -125,6 +125,14 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
+    pub(super) fn display(&self) -> crate::Result<Option<Value>> {
+        self.current
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| crate::Error::Storage)
+    }
+
     /// The last accepted plan among this run's committed pairs.
     pub fn recover(messages: &[Message]) -> Self {
         let mut tracker = Self::default();

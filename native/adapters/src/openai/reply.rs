@@ -43,8 +43,8 @@ impl Reply {
             left,
             reasoning.map_or(0, str::len) + text.map_or(0, str::len),
         )?;
-        if let Some(part) = reasoning {
-            if !part.is_empty() && !progress(Delta::Reasoning(part.into())) {
+        if let Some(part) = reasoning.filter(|v| !v.is_empty()) {
+            if !progress(Delta::Reasoning(part.into())) {
                 return Err(Cancelled);
             }
             self.reasoning.get_or_insert_default().push_str(part);

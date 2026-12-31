@@ -43,7 +43,7 @@ import com.henry.dalapp.ui.markdown.MarkdownText
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
-private enum class ContextPage { MAIN, CHAT_MODEL, DIRECT_MODEL }
+private enum class ContextPage { MAIN, CHAT_MODEL }
 
 /** The original private chat and a worker's own transcript have one set of controls. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -248,11 +248,8 @@ internal fun ChatScreen(
                         },
                         onProfile = onProfile,
                         onRefresh = chat::latest,
-                        settings = ChatQuickSettings(activePreset?.name, {
-                            leaveEditing()
-                            contextPage = ContextPage.DIRECT_MODEL
-                            showContextSheet = true
-                        }, chat.model?.mode ?: ApprovalMode.ASK, { chat.permissions(stamp, it) }, leaveEditing),
+                        settings = ChatQuickSettings(chat.model?.mode ?: ApprovalMode.ASK,
+                            { chat.permissions(stamp, it) }, leaveEditing),
                     )
                 )
             }
@@ -276,9 +273,17 @@ internal fun ChatScreen(
                 }
                 ChatAudioControls(draft)
                 pending?.let { ApprovalStrip(chat, it, names) }
-                chat.unknown?.let { action -> ReceiptDialog(action, title, chat.saving, chat.error) { text, focused -> chat.record(action, text, focused) } }
+                if (pending == null && frame?.active == true && chat.focusSeq == null) {
+                    chat.turns.lastOrNull { it.version == frame.ref.run }?.let { TaskPlanBar(it) }
+                }
+                chat.unknown?.let { action ->
+                    ReceiptDialog(action, title, chat.saving, chat.error, end = chat::endUnconfirmedModel) { text, focused ->
+                        chat.record(action, text, focused)
+                    }
+                }
                 val failure = frame?.failure
                 var expandedFailure by remember(frame?.ref, failure) { mutableStateOf(false) }
+                var dismissed by remember(frame?.ref, frame?.phase, failure, foldNotice) { mutableStateOf(false) }
                 if (failure != null && expandedFailure) {
                     AlertDialog(
                         onDismissRequest = { expandedFailure = false },
@@ -287,22 +292,23 @@ internal fun ChatScreen(
                         confirmButton = { TextButton({ expandedFailure = false }) { Text(stringResource(android.R.string.ok)) } },
                     )
                 }
-                val issue = chat.error ?: draft.error ?: foldNotice ?: when (frame?.phase) {
-                    "Unconfirmed" -> R.string.resident_uncertain
+                val turnIssue = foldNotice ?: when (frame?.phase) {
+                    "Unconfirmed" -> if (failure == null && chat.unknown == null) R.string.resident_uncertain else null
                     "Failed", "Interrupted" -> if (failure == null) R.string.work_interrupted else null
-                    "Stopped" -> R.string.work_stopped
                     else -> null
                 }
-                if (issue != null || failure != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                val issue = chat.error ?: draft.error ?: turnIssue.takeUnless { dismissed }
+                val detail = failure.takeUnless { dismissed }
+                if (issue != null || detail != null) Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        listOfNotNull(failure?.explanation(), issue?.let { stringResource(it) }).joinToString("\n"),
-                        Modifier.weight(1f).clickable(enabled = failure != null) { expandedFailure = true },
-                        maxLines = if (failure == null) Int.MAX_VALUE else 4,
+                        listOfNotNull(detail?.explanation(), issue?.let { stringResource(it) }).joinToString("\n"),
+                        Modifier.weight(1f).clickable(enabled = detail != null) { expandedFailure = true },
+                        maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
-                    if (failure != null) TextButton({ expandedFailure = true }) {
+                    if (detail != null) TextButton({ expandedFailure = true }) {
                         Text(stringResource(R.string.usage_open_details))
                     }
                     if (chat.resumeStep != null && actions.canResume)
@@ -312,6 +318,11 @@ internal fun ChatScreen(
                         chat.error = null
                         scope.launch { chat.open() }
                     }) { Icon(Icons.Rounded.Refresh, stringResource(R.string.resident_load)) }
+                    IconButton({
+                        dismissed = true
+                        chat.error = null
+                        draft.error = null
+                    }) { Icon(Icons.Rounded.Close, stringResource(R.string.chat_dismiss_issue)) }
                 }
             }) {
                 if (chat.focusSeq != null) {
@@ -347,11 +358,11 @@ internal fun ChatScreen(
         )
         ModalBottomSheet(sheetState = contextSheet, onDismissRequest = closePanel) {
             val backFromModels = {
-                if (contextPage == ContextPage.DIRECT_MODEL) closePanel() else contextPage = ContextPage.MAIN
+                contextPage = ContextPage.MAIN
             }
             BackHandler(enabled = contextPage != ContextPage.MAIN, onBack = backFromModels)
             when (contextPage) {
-                ContextPage.DIRECT_MODEL, ContextPage.CHAT_MODEL -> ModelPickerSheet(
+                ContextPage.CHAT_MODEL -> ModelPickerSheet(
                     profiles = chat.profiles,
                     activePreset = activePreset,
                     onSelectPreset = {

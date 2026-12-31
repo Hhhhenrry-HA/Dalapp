@@ -832,6 +832,10 @@ fn read(
 ) -> Result<Stream> {
     let mut events = Events::new(input);
     let mut stream = Stream::default();
+    if let Some(body) = events.document().map_err(|_| Error::Unconfirmed)? {
+        stream.event(&body, progress)?;
+        return finish(stream, after_tools);
+    }
     loop {
         let event = match events.next() {
             Ok(event) => event,
@@ -841,9 +845,26 @@ fn read(
         if !matches!(event.name.as_deref(), None | Some("message")) {
             return Err(Error::Unconfirmed);
         }
+        if event.data.trim() == "[DONE]" && stream.finish.is_some() {
+            break;
+        }
         let value = strict::event(&event.data).map_err(|_| Error::Unconfirmed)?;
         stream.event(&value, progress)?;
+        // Vertex can send the final usage in a separate event after STOP.
+        // Never wait for HTTP teardown once both terminal facts are present.
+        if stream.finish.is_some()
+            && stream.receipt.is_some()
+            && value["usageMetadata"]["candidatesTokenCount"]
+                .as_u64()
+                .is_some()
+        {
+            break;
+        }
     }
+    finish(stream, after_tools)
+}
+
+fn finish(stream: Stream, after_tools: bool) -> Result<Stream> {
     if matches!(stream.finish, Some(Finish::PromptBlocked)) {
         return Err(Error::Invalid);
     }

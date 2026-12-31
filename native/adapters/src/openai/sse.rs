@@ -28,6 +28,74 @@ impl<R: BufRead> Events<R> {
         }
     }
 
+    // Some relays answer a streaming request with the full JSON response.
+    // Decide from the body once, before consuming any SSE data. Never retry the
+    // POST and never wait for the connection to close after a complete object.
+    pub(crate) fn document(&mut self) -> Result<Option<serde_json::Value>> {
+        if self.input.fill_buf().map_err(|_| Incomplete)?.first() == Some(&0xef) {
+            let mut mark = [0; 3];
+            self.input.read_exact(&mut mark).map_err(|_| Incomplete)?;
+            if mark != [0xef, 0xbb, 0xbf] {
+                return Err(Invalid);
+            }
+            super::charge(&mut self.remaining, mark.len())?;
+        }
+        loop {
+            let buf = self.input.fill_buf().map_err(|_| Incomplete)?;
+            let Some(&first) = buf.first() else {
+                return Err(Incomplete);
+            };
+            if first == b'{' {
+                break;
+            }
+            if !first.is_ascii_whitespace() {
+                return Ok(None);
+            }
+            let n = buf.iter().take_while(|c| c.is_ascii_whitespace()).count();
+            super::charge(&mut self.remaining, n)?;
+            self.input.consume(n);
+        }
+        // Only frame the top-level object here. The same bounded, duplicate-key
+        // rejecting decoder as SSE validates all fields, nesting and escapes.
+        let mut bytes = Vec::new();
+        let (mut depth, mut quoted, mut escape) = (0usize, false, false);
+        loop {
+            let buf = self.input.fill_buf().map_err(|_| Incomplete)?;
+            if buf.is_empty() {
+                return Err(Incomplete);
+            }
+            super::charge(&mut self.remaining, buf.len())?;
+            for (index, &byte) in buf.iter().enumerate() {
+                if quoted {
+                    if escape {
+                        escape = false;
+                    } else if byte == b'\\' {
+                        escape = true;
+                    } else if byte == b'"' {
+                        quoted = false;
+                    }
+                } else if byte == b'"' {
+                    quoted = true;
+                } else if byte == b'{' {
+                    depth += 1;
+                } else if byte == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        if !buf[index + 1..].iter().all(u8::is_ascii_whitespace) {
+                            return Err(Invalid);
+                        }
+                        bytes.extend_from_slice(&buf[..=index]);
+                        let raw = std::str::from_utf8(&bytes).map_err(|_| Invalid)?;
+                        return super::json::event(raw).map(Some);
+                    }
+                }
+            }
+            bytes.extend_from_slice(buf);
+            let size = buf.len();
+            self.input.consume(size);
+        }
+    }
+
     pub fn next(&mut self) -> Result<Event> {
         let mut remaining = self.event_limit;
         let mut name = None;
@@ -68,7 +136,7 @@ impl<R: BufRead> Events<R> {
                 remaining = self.event_limit;
                 continue;
             }
-            if line.starts_with(':') || line.starts_with("id:") {
+            if line.starts_with(':') || line.starts_with("id:") || line.starts_with("retry:") {
                 continue;
             }
             let (key, value) = line.split_once(':').ok_or(Invalid)?;

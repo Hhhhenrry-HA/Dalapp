@@ -18,6 +18,10 @@ pub struct Line {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<super::attachments::Attachment>,
     pub refused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translate_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation: Option<super::Translation>,
 }
 
 impl Line {
@@ -29,6 +33,8 @@ impl Line {
             tool: None,
             attachments: vec![],
             refused: false,
+            translate_key: None,
+            translation: None,
         }
     }
 }
@@ -49,6 +55,8 @@ pub struct Transcript {
     pub usage: Option<TurnUsage>,
     pub lines: Vec<Line>,
     pub exports: Vec<super::attachments::Attachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,10 +97,11 @@ pub struct Timeline {
 }
 
 pub(crate) fn project(db: &Connection, record: Record) -> Result<Transcript> {
-    let (request, phase, started, finished, reasoning, partial, review) = db
+    let (request, phase, started, finished, reasoning, partial, review, details) = db
         .prepare_cached(
             "SELECT original.request,r.phase,q.created_ms,a.created_ms,
-                    coalesce(a.reasoning,t.partial_reasoning),t.partial,t.reply_rule IS NOT NULL
+                    coalesce(a.reasoning,t.partial_reasoning),t.partial,t.reply_rule IS NOT NULL,
+                    (SELECT entries FROM chat_history_details WHERE question=q.seq AND run=r.id)
              FROM messages q LEFT JOIN runs original ON original.id=?3
              LEFT JOIN runs r ON r.id=?2 LEFT JOIN chat_answers a ON a.run=r.id
              LEFT JOIN chat_turns t ON t.run=r.id
@@ -107,6 +116,7 @@ pub(crate) fn project(db: &Connection, record: Record) -> Result<Transcript> {
                 r.get(4)?,
                 r.get(5)?,
                 r.get::<_, bool>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
     let key = match request {
@@ -207,6 +217,7 @@ pub(crate) fn project(db: &Connection, record: Record) -> Result<Transcript> {
             ));
         }
     }
+    super::translate::project(db, record.seq, record.version, phase, &mut lines)?;
     Ok(Transcript {
         seq: record.seq,
         root: record.root,
@@ -223,6 +234,11 @@ pub(crate) fn project(db: &Connection, record: Record) -> Result<Transcript> {
             None => false,
         },
         wrote_files: record.wrote_files,
+        history_details: details
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| Error::Storage)?,
         exports: match record.version {
             Some(run) => super::attachments::exports(db, run)?,
             None => vec![],

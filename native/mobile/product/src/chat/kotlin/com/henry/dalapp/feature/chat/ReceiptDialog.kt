@@ -26,9 +26,51 @@ internal fun InFocusedWindow(content: @Composable (() -> Boolean) -> Unit) {
 }
 
 @Composable
-internal fun ReceiptDialog(action: Unresolved, title: String, busy: Boolean, error: Int?, record: (String, () -> Boolean) -> Unit) {
+internal fun ReceiptDialog(
+    action: Unresolved,
+    title: String,
+    busy: Boolean,
+    error: Int?,
+    end: ((Unresolved, () -> Boolean) -> Unit)? = null,
+    record: (String, () -> Boolean) -> Unit,
+) {
     var open by remember(action) { mutableStateOf(false) }
-    TextButton({ open = true }) { Text(stringResource(R.string.resident_check_receipt)) }
+    var ending by remember(action) { mutableStateOf(false) }
+    Row {
+        TextButton({ open = true }, enabled = !busy) { Text(stringResource(R.string.resident_check_receipt)) }
+        if (action.canEnd && end != null) {
+            FilledTonalButton({ ending = true }, enabled = !busy) {
+                Text(stringResource(R.string.resident_end_unconfirmed))
+            }
+        }
+    }
+    if (ending && action.canEnd && end != null) key(action) {
+        AlertDialog(
+            onDismissRequest = { ending = false },
+            title = { Text(stringResource(R.string.resident_end_unconfirmed)) },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    Text(action.question, maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.resident_end_unconfirmed_detail))
+                    error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                InFocusedWindow { focused ->
+                    Button({ end(action, focused) }, enabled = !busy) {
+                        Text(stringResource(R.string.resident_end_keep_record))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton({ ending = false }) { Text(stringResource(android.R.string.cancel)) }
+            },
+        )
+    }
     if (open) key(action) {
         androidx.compose.ui.window.Dialog(onDismissRequest = { open = false }) {
             InFocusedWindow { focused ->

@@ -126,6 +126,22 @@ private fun Directory(
     onGroup: () -> Unit, ready: Boolean, onMove: (String, Boolean) -> Unit,
 ) {
     var groups by rememberSaveable { mutableStateOf(false) }
+    var counts by remember { mutableStateOf<Map<Long, Int>?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var retry by remember { mutableIntStateOf(0) }
+    if (groups && inbox.groups.isNotEmpty()) {
+        LaunchedEffect(inbox.actions, retry) {
+            failed = false
+            try {
+                counts = inbox.actions.linkedMembers()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                counts = null
+                failed = true
+            }
+        }
+    }
     LazyColumn(state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "filter") {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -135,6 +151,9 @@ private fun Directory(
             }
         }
         val rows = if (groups) inbox.groups else inbox.friends
+        if (groups && failed) item(key = "retry_counts") {
+            TextButton({ retry++ }) { Text(stringResource(R.string.remote_members_retry_count)) }
+        }
         if (groups && rows.isEmpty()) item(key = "no_groups") {
             HomeHint(Icons.Rounded.GroupAdd, R.string.home_no_groups, R.string.home_new_group_hint) {
                 FilledTonalButton(enabled = ready, onClick = onGroup) { Text(stringResource(R.string.home_create_group)) }
@@ -148,7 +167,12 @@ private fun Directory(
                 ChatAvatar(row.key, row.name, Modifier.size(46.dp))
                 Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
                     PrimaryName(row.name)
-                    val info = if (row.group) stringResource(R.string.home_group_count, row.members) else stringResource(R.string.resident_local)
+                    val linked = counts
+                    val info = when {
+                        row.room == null -> stringResource(R.string.resident_local)
+                        linked == null || (row.members == 0 && row.room !in linked) -> stringResource(R.string.group_details)
+                        else -> stringResource(R.string.home_group_count, row.members + (linked[row.room] ?: 0))
+                    }
                     Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

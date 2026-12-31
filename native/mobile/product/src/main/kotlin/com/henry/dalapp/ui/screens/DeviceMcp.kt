@@ -30,7 +30,11 @@ internal fun deviceMessage(code: String?, files: Boolean = false) = when (code) 
     "changed" -> R.string.ext_ssh_changed
     "connection" -> R.string.ext_ssh_connection
     "busy" -> if (files) R.string.remote_files_busy else R.string.ext_ssh_busy
-    "runtime" -> if (files) R.string.remote_files_runtime else R.string.ext_ssh_runtime
+    "runtime" -> R.string.ext_ssh_runtime
+    "no_sftp" -> R.string.remote_files_sftp
+    "invalid_root" -> R.string.ssh_root_invalid
+    "root_missing" -> R.string.ssh_root_missing
+    "write_unsupported" -> R.string.remote_files_unsupported
     "registry" -> R.string.ext_ssh_registry
     "entry" -> R.string.ext_ssh_entry
     "mismatch" -> R.string.ext_ssh_mismatch

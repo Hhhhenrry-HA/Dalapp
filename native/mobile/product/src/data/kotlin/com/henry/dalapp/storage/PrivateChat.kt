@@ -24,6 +24,7 @@ data class PrivateTurn(
     val lines: List<AgentMessage>,
     val exports: List<MessageAttachment>,
     val topicAfter: Boolean,
+    val historyDetails: JsonArray? = null,
 )
 data class ChatPage(
     val stamp: ChatStamp,
@@ -84,7 +85,16 @@ data class ReplyFrame(
 class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.() -> Unit) -> JsonElement) {
     internal companion object {
         const val POST_LOCAL = "post_local"
+        const val TRANSLATE = "translate_message"
     }
+
+    suspend fun translate(stamp: ChatStamp, turn: PrivateTurn, key: String): MessageTranslation =
+        Json.decodeFromJsonElement(call(stamp.owner, TRANSLATE) {
+            putJsonObject("input") {
+                put("seq", turn.seq); put("version", turn.version)
+                put("selection", stamp.selection); put("line", key)
+            }
+        })
 
     suspend fun page(owner: String, search: String = "", after: JsonObject? = null, limit: Int = 32): ChatPage {
         val page = call(owner, "timeline") {
@@ -337,6 +347,14 @@ class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.(
         }
     }
 
+    internal suspend fun endUnconfirmedModel(action: Unresolved, focused: () -> Boolean) {
+        call(action.ref.owner, "end_unconfirmed_model") {
+            check(action.canEnd && action.ref.thread == null && focused())
+            put("run", action.ref.run)
+            put("operation", action.id)
+        }
+    }
+
     suspend fun newTopic(stamp: ChatStamp) {
         call(stamp.owner, "new_topic") { put("revision", stamp.history) }
     }
@@ -373,11 +391,14 @@ internal fun JsonObject.turn(topics: Set<Long> = emptySet()): PrivateTurn {
             val message = line.getValue("message").jsonObject
             val id = line.text("id")
             val at = line.long("at")
+            val translateKey = line["translate_key"]?.jsonPrimitive?.content
+            val translation = line["translation"]?.let { Json.decodeFromJsonElement<MessageTranslation>(it) }
             when (message.keys.single()) {
                 "User" -> AgentMessage(
                     id,
                     MessageRole.USER,
                     message.text("User"),
+                    translateKey = translateKey, translation = translation,
                     createdAt = at,
                     attachments = line["attachments"]?.let { Json.decodeFromJsonElement<List<MessageAttachment>>(it) }.orEmpty(),
                     forwarded = index == 0 && flag("forwarded")
@@ -391,6 +412,7 @@ internal fun JsonObject.turn(topics: Set<Long> = emptySet()): PrivateTurn {
                         id,
                         MessageRole.ASSISTANT,
                         body.text("text"),
+                        translateKey = translateKey, translation = translation,
                         createdAt = at,
                         thoughts = thought?.let { listOf(ThoughtBlock(text = it)) }.orEmpty(),
                         toolCalls = body.getValue("calls").jsonArray.map { call ->
@@ -429,6 +451,7 @@ internal fun JsonObject.turn(topics: Set<Long> = emptySet()): PrivateTurn {
         },
         Json.decodeFromJsonElement<List<MessageAttachment>>(getValue("exports")),
         long("seq") in topics,
+        get("history_details")?.jsonArray,
     )
 }
 

@@ -1,6 +1,13 @@
 package com.henry.dalapp.mobile
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.serialization.json.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -58,13 +65,14 @@ private fun blocks(text: String) = buildList {
 internal fun DocumentTextDialog(name: String, load: suspend () -> ByteArray, dismiss: () -> Unit) {
     Dialog(onDismissRequest = dismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        var pages by remember { mutableStateOf<List<String>?>(null) }
+        var pages by remember { mutableStateOf<JsonObject?>(null) }
         var failed by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) {
             try {
                 val raw = load()
                 pages = withContext(Dispatchers.Default) {
-                    blocks(NativeBinding.documentText(raw).decodeToString(throwOnInvalidSequence = true))
+                    Json.parseToJsonElement(NativeBinding.documentPreview(raw)
+                        .decodeToString(throwOnInvalidSequence = true)).jsonObject
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -73,14 +81,107 @@ internal fun DocumentTextDialog(name: String, load: suspend () -> ByteArray, dis
             }
         }
         SubPageScaffold(name.substringAfterLast('/'), dismiss) { padding ->
-            LazyColumn(Modifier.fillMaxSize().padding(padding).dalappPageWidth(), contentPadding = PaddingValues(DalappSpacing.Page)) {
+            Column(Modifier.fillMaxSize().padding(padding).dalappPageWidth().padding(DalappSpacing.Page)) {
                 val content = pages
                 when {
-                    failed -> item { Text(stringResource(R.string.document_read_error), color = MaterialTheme.colorScheme.error) }
-                    content == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                    else -> items(content) { body -> SelectionContainer { Text(body) } }
+                    failed -> Text(stringResource(R.string.document_read_error), color = MaterialTheme.colorScheme.error)
+                    content == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else -> DocumentPages(content)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DocumentPages(content: JsonObject) {
+    val pages = content.getValue("pages").jsonArray
+    var index by remember { mutableIntStateOf(0) }
+    var textOnly by remember { mutableStateOf(false) }
+    if (pages.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton({ index-- }, enabled = !textOnly && index > 0) { Text(stringResource(R.string.office_prev)) }
+            TextButton({ textOnly = !textOnly }) {
+                Text(stringResource(if (textOnly) R.string.office_preview else R.string.office_full_text))
+            }
+            TextButton({ index++ }, enabled = !textOnly && index < pages.lastIndex) { Text(stringResource(R.string.office_next)) }
+        }
+    }
+    val page = if (textOnly) null else pages.getOrNull(index)?.jsonObject
+    val grid = page?.get("rows") as? JsonArray
+    key(index, textOnly) {
+        val scroll = rememberScrollState()
+        if (page != null) Text(stringResource(R.string.office_position, index + 1, pages.size,
+            page["name"]?.jsonPrimitive?.content.orEmpty()), style = MaterialTheme.typography.titleSmall)
+        val body = if (grid != null) "" else (page ?: content).getValue("text").jsonPrimitive.content
+        val lines = remember(body) { blocks(body) }
+        val cellWidth = 156.dp
+        val sheetWidth = remember(grid) {
+            cellWidth * (grid?.maxOfOrNull { row ->
+                row.jsonArray.sumOf { 1 + it.jsonArray[2].jsonPrimitive.int }
+            } ?: 0)
+        }
+        LazyColumn(Modifier.fillMaxSize()) {
+            if (page != null && grid == null && "boxes" in page) item { Slide(page, index) }
+            if (grid != null) {
+                item { Text(stringResource(R.string.office_grid_hint), Modifier.widthIn(max = 320.dp)) }
+                items(grid.size) { row ->
+                    Row(Modifier.fillMaxWidth().horizontalScroll(scroll).width(sheetWidth)) {
+                        for (entry in grid[row].jsonArray) {
+                            val cell = entry.jsonArray
+                            val skipped = cell[2].jsonPrimitive.int
+                            if (skipped > 0) Spacer(Modifier.width(cellWidth * skipped))
+                            Column(Modifier.width(cellWidth).border(1.dp, MaterialTheme.colorScheme.outlineVariant).padding(6.dp)) {
+                                Text(cell[0].jsonPrimitive.content, style = MaterialTheme.typography.labelSmall)
+                                SelectionContainer { Text(cell[1].jsonPrimitive.content.take(2048), maxLines = 6,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
+                            }
+                        }
+                    }
+                }
+            }
+            items(lines) { paragraph -> SelectionContainer { Text(paragraph) } }
+        }
+    }
+}
+
+@Composable
+private fun Slide(page: JsonObject, index: Int) {
+    fun JsonObject.f(key: String) = getValue(key).jsonPrimitive.float.coerceIn(-2f, 4f)
+    Text(stringResource(R.string.product_slide_caption, index + 1,
+        page.getValue("outside").jsonPrimitive.int, page.getValue("omitted").jsonPrimitive.int),
+        style = MaterialTheme.typography.labelSmall)
+    BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(page.f("ratio")).clipToBounds()
+        .border(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+        val width = maxWidth
+        val height = maxHeight
+        for (item in page.getValue("boxes").jsonArray) {
+            val shape = item.jsonObject
+            val title = when (shape.getValue("kind").jsonPrimitive.content) {
+                "pic" -> R.string.product_slide_image
+                "chart" -> R.string.product_slide_chart
+                "table" -> R.string.product_slide_table
+                "grpSp" -> R.string.product_slide_group
+                else -> R.string.product_slide_object
+            }
+            Surface(Modifier.offset(width * shape.f("x"), height * shape.f("y"))
+                .requiredSize(width * shape.f("w"), height * shape.f("h"))
+                .border(1.dp, MaterialTheme.colorScheme.primary).clipToBounds(),
+                color = MaterialTheme.colorScheme.primaryContainer) {
+                val name = shape.getValue("name").jsonPrimitive.content
+                Text(if (name.isBlank()) stringResource(title) else name,
+                    Modifier.padding(2.dp), fontSize = 10.sp, lineHeight = 12.sp)
+            }
+        }
+    }
+    Text(stringResource(R.string.product_slide_layout), style = MaterialTheme.typography.bodySmall)
+    if ("charts" in page) {
+        val values = page["charts"]?.jsonPrimitive?.contentOrNull
+        if (values.isNullOrBlank()) {
+            Text(stringResource(R.string.office_chart_unavailable), style = MaterialTheme.typography.bodySmall)
+        } else {
+            Text(stringResource(R.string.product_slide_chart_values), style = MaterialTheme.typography.labelMedium)
+            SelectionContainer { Text(values, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }

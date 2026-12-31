@@ -144,6 +144,9 @@ impl Protocol for Responses {
         let mut events = Events::new(input);
         let mut trace = Trace::default();
         let mut reply = Reply::default();
+        if let Some(mut document) = events.document()? {
+            return complete(&mut document, trace, reply, request);
+        }
         let mut left = REPLY;
         loop {
             let frame = events.next()?;
@@ -182,32 +185,7 @@ impl Protocol for Responses {
                     reply.receipt(response["id"].as_str().ok_or(Incomplete)?)?;
                 }
                 "response.completed" => {
-                    let response = &mut event["response"];
-                    if response["status"] != "completed"
-                        || !response["error"].is_null()
-                        || !response["incomplete_details"].is_null()
-                    {
-                        return Err(Invalid);
-                    }
-                    reply.receipt(response["id"].as_str().ok_or(Incomplete)?)?;
-                    if !response["usage"].is_null() {
-                        if !response["usage"].is_object() {
-                            return Err(Invalid);
-                        }
-                        reply.usage = Some(super::service::responses_usage(&response["usage"]));
-                    }
-                    let output = response["output"].take();
-                    let snapshot = snapshot(&output)?;
-                    trace.verify(&output)?;
-                    if (!reply.text.is_empty() && reply.text != snapshot.text)
-                        || (reply.reasoning.is_some() && reply.reasoning != snapshot.reasoning)
-                    {
-                        return Err(Invalid);
-                    }
-                    reply.text = snapshot.text;
-                    reply.reasoning = snapshot.reasoning;
-                    reply.native = (!snapshot.calls.is_empty()).then_some(output);
-                    return reply.finish(Some(request), snapshot.calls);
+                    return complete(&mut event["response"], trace, reply, request);
                 }
                 "response.failed"
                 | "response.incomplete"
@@ -218,6 +196,39 @@ impl Protocol for Responses {
             }
         }
     }
+}
+
+fn complete(
+    response: &mut Value,
+    trace: Trace,
+    mut reply: Reply,
+    request: &Request,
+) -> Result<Reply> {
+    if response["status"] != "completed"
+        || !response["error"].is_null()
+        || !response["incomplete_details"].is_null()
+    {
+        return Err(Invalid);
+    }
+    reply.receipt(response["id"].as_str().ok_or(Incomplete)?)?;
+    if !response["usage"].is_null() {
+        if !response["usage"].is_object() {
+            return Err(Invalid);
+        }
+        reply.usage = Some(super::service::responses_usage(&response["usage"]));
+    }
+    let output = response["output"].take();
+    let snapshot = snapshot(&output)?;
+    trace.verify(&output)?;
+    if (!reply.text.is_empty() && reply.text != snapshot.text)
+        || (reply.reasoning.is_some() && reply.reasoning != snapshot.reasoning)
+    {
+        return Err(Invalid);
+    }
+    reply.text = snapshot.text;
+    reply.reasoning = snapshot.reasoning;
+    reply.native = (!snapshot.calls.is_empty()).then_some(output);
+    reply.finish(Some(request), snapshot.calls)
 }
 
 #[derive(Default)]

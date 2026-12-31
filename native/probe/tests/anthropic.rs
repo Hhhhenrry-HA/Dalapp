@@ -444,6 +444,9 @@ fn confirmed_provider_retryable_errors_do_not_become_unknown() {
     for kind in ["overloaded_error", "rate_limit_error"] {
         let wire = event("error", json!({"error":{"type":kind,"message":"busy"}}));
         assert!(matches!(generate(&wire), Err(Error::Retryable)));
+        let partial =
+            start(Some(RECEIPT)) + &begin(0, json!({"type":"text","text":"part"})) + &wire;
+        assert!(matches!(generate(&partial), Err(Error::Unconfirmed)));
     }
     let transport = Messages::new(|_: &str, _: &[u8]| -> dalapp_kernel::Result<&[u8]> {
         Err(Error::Retryable)

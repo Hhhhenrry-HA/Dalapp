@@ -83,7 +83,12 @@ pub(super) fn scope(db: &Connection, run: i64) -> Result<Scope> {
 fn schema(fields: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
 }
-pub(super) fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
+pub(super) fn spec(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+) -> ToolSpec {
     ToolSpec {
         name: name.into(),
         description: description.into(),
@@ -241,7 +246,10 @@ impl Resources<'_> {
                 audience,
                 access::inventory(db, target, Some(run))?,
                 crate::chat::attachments::reader::available(db, run)?,
-                crate::chat::contact_voice(db, &target.assistant)?,
+                (
+                    crate::chat::contact_voice(db, &target.assistant)?,
+                    crate::chat::media::current(db, &target.assistant)?.1,
+                ),
             )
         };
         self.fixed_specs(target, scope, audience, inventory, attachments, voice)
@@ -269,7 +277,10 @@ impl Resources<'_> {
                 Scope::owner_chat(db, audience, write)?,
                 access::inventory(db, target, None)?,
                 access::mcp_servers(db, target, None)?,
-                crate::chat::contact_voice(db, &target.assistant)?,
+                (
+                    crate::chat::contact_voice(db, &target.assistant)?,
+                    crate::chat::media::current(db, &target.assistant)?.1,
+                ),
             )
         };
         let tools = self.fixed_specs(
@@ -305,7 +316,7 @@ impl Resources<'_> {
         audience: Option<Audience>,
         (kinds, items): (HashSet<Kind>, Vec<Permit>),
         attachments: bool,
-        voice: Option<crate::chat::ContactVoice>,
+        (voice, media): (Option<crate::chat::ContactVoice>, crate::chat::MediaRules),
     ) -> Result<Vec<ToolSpec>> {
         use crate::chat::attachments::reader;
         let mut tools = Vec::new();
@@ -492,7 +503,8 @@ impl Resources<'_> {
                     tools.push(spec(name,"Submit the query to the selected service after review. Returns service data.",fields,&["service","query"]));
                 }
             }
-            let (shells, commands): (Vec<_>, Vec<_>) = available.iter()
+            let (shells, commands): (Vec<_>, Vec<_>) = available
+                .iter()
                 .filter(|p| p.write && p.item.kind == Kind::Command)
                 .partition(|p| self.host.shell(&p.item).is_some());
             let choices = |items: Vec<&&Permit>| json!({"oneOf":items.into_iter().map(|p|json!({"const":p.item.id,"title":p.item.name})).collect::<Vec<_>>()});
@@ -525,7 +537,8 @@ impl Resources<'_> {
                 if matches!(
                     route,
                     Audience::Private | Audience::Work(_) | Audience::Group(_)
-                ) && let Some(generator) = self.host.voice_generator()
+                ) && media.speech.enabled()
+                    && let Some(generator) = self.host.voice_generator()
                     && let Some((revision, mut properties)) = generator.options(voice.as_ref())?
                 {
                     properties["destination"] = destination.clone();
@@ -534,6 +547,7 @@ impl Resources<'_> {
                 }
                 for kind in [Kind::Image, Kind::Audio, Kind::Video] {
                     if has(kind)
+                        && (kind != Kind::Image || media.image.enabled())
                         && (!matches!(route, Audience::Delegated(_)) || kind == Kind::Image)
                     {
                         let mut choices = Vec::new();

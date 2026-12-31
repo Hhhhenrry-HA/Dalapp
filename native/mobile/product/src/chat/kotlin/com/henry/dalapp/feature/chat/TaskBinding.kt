@@ -65,40 +65,49 @@ internal class CalendarRow(val data: JsonObject) {
     }
 }
 
+internal fun JsonObject.taskOptions(providerNames: Map<String, String> = emptyMap()): TaskOptions {
+    val body = this
+    val people = body.getValue("people").jsonArray.map {
+        val p = it.jsonObject
+        val target = p.getValue("target").jsonObject
+        PersonOption(
+            target.string("assistant"),
+            p.string("name"),
+            target,
+            p.number("policy"),
+            p.getValue("modes").jsonArray.map { mode -> TaskMode.valueOf(mode.jsonPrimitive.content) },
+            p.getValue("workspaces").jsonArray.map { entry -> entry.jsonObject },
+            p["personal"] as? JsonObject,
+        )
+    }
+    val models = body.getValue("services").jsonArray.flatMap { entry ->
+        val service = entry.jsonObject
+        val id = service.string("id")
+        val provider = providerNames[id] ?: id
+        service.getValue("models").jsonArray.map { item ->
+            val m = item.jsonObject
+            val name = (m["record"] as? JsonObject)?.string("display_name").orEmpty()
+            ModelOption(id, service.number("revision"), m.string("name"), name, provider, m.flag("tools"))
+        }
+    }
+    return TaskOptions(
+        people,
+        models,
+        body.number("title_limit").toInt(),
+        body.number("instruction_limit").toInt(),
+        body.number("min_minutes").toInt()
+    )
+}
+
 internal class TaskBinding(val resident: AndroidResident) {
     suspend fun options() = resident.read {
         val body = command("task_options").jsonObject
-        val people = body.getValue("people").jsonArray.map {
-            val p = it.jsonObject
-            val target = p.getValue("target").jsonObject
-            PersonOption(
-                target.string("assistant"),
-                p.string("name"),
-                target,
-                p.number("policy"),
-                p.getValue("modes").jsonArray.map { mode -> TaskMode.valueOf(mode.jsonPrimitive.content) },
-                p.getValue("workspaces").jsonArray.map { entry -> entry.jsonObject },
-                p["personal"] as? JsonObject,
-            )
-        }
-        val models = body.getValue("services").jsonArray.flatMap { entry ->
-            val service = entry.jsonObject
-            val id = service.string("id")
-            val provider = command("service_definition") { put("service", id) }.jsonObject
+        val providers = body.getValue("services").jsonArray.associate { entry ->
+            val id = entry.jsonObject.string("id")
+            id to command("service_definition") { put("service", id) }.jsonObject
                 .getValue("definition").jsonObject.let(slots::restore).name
-            service.getValue("models").jsonArray.map { item ->
-                val m = item.jsonObject
-                val name = (m["record"] as? JsonObject)?.string("display_name").orEmpty()
-                ModelOption(id, service.number("revision"), m.string("name"), name, provider, m.flag("tools"))
-            }
         }
-        TaskOptions(
-            people,
-            models,
-            body.number("title_limit").toInt(),
-            body.number("instruction_limit").toInt(),
-            body.number("min_minutes").toInt()
-        )
+        body.taskOptions(providers)
     }
 
     suspend fun save(edit: JsonObject) = resident.change {

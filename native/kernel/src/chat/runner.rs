@@ -22,10 +22,10 @@ enum Parallel<'a> {
 }
 
 const MAX_CALLS: usize = 128;
-const MAX_BYTES: usize = 1 << 20;
+pub(super) const MAX_BYTES: usize = 1 << 20;
 /// Waits before automatic retries of a model step the service confirmed it
 /// did not perform (`Retryable`). Each wait is capped; a stop ends it.
-const RETRY_DELAYS: &[Duration] = &[
+pub(super) const RETRY_DELAYS: &[Duration] = &[
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
@@ -85,7 +85,7 @@ impl<'a> Runtime<'a> {
         self.summary = Some((service, revision, model));
         self
     }
-    pub fn with_context_meter(mut self, meter:&'a super::ContextMeter<'a>) -> Self {
+    pub fn with_context_meter(mut self, meter: &'a super::ContextMeter<'a>) -> Self {
         self.meter = Some(meter);
         self
     }
@@ -313,7 +313,11 @@ impl Active {
         home.state().and_then(|s| self.check(&s.db)).is_err()
     }
 
-    fn catalog<'a>(&self, home: &Home, runtime: &Runtime<'a>) -> Result<(Vec<super::ToolSpec>, super::catalog::Catalog<'a>, bool)> {
+    fn catalog<'a>(
+        &self,
+        home: &Home,
+        runtime: &Runtime<'a>,
+    ) -> Result<(Vec<super::ToolSpec>, super::catalog::Catalog<'a>, bool)> {
         let mut tools = vec![];
         let mut catalog = super::catalog::Catalog::default();
         let mut delivery = false;
@@ -340,24 +344,44 @@ impl Active {
         Ok((tools, catalog, delivery))
     }
 
-    pub(super) fn manual_request(&self, home: &Home, runtime:&Runtime<'_>) -> Result<(Request, super::compact::Window)> {
+    pub(super) fn manual_request(
+        &self,
+        home: &Home,
+        runtime: &Runtime<'_>,
+    ) -> Result<(Request, super::compact::Window)> {
         // Use the actual next-send meter. A maintenance job has no business
         // discovering a live MCP directory or minting a delivery receipt.
         let (mut request, extensions) = if self.scoped {
-            (Request::default(),0)
+            (Request::default(), 0)
         } else if let Some(meter) = runtime.meter {
             let next = context::NextRequest::new(&home.state()?.db)?;
-            next.frame(home,meter,&self.target,resources::Audience::Private,&self.chosen.model,false)?
+            next.frame(
+                home,
+                meter,
+                &self.target,
+                resources::Audience::Private,
+                &self.chosen.model,
+                false,
+            )?
         } else {
-            let (tools, _, _) = self.catalog(home,runtime)?;
-            (super::prompt::frame(&home.state()?.db, &self.target.assistant,
-                super::prompt::Source::Run(self.run,false), runtime.place, &self.chosen.model, tools)?,0)
+            let (tools, _, _) = self.catalog(home, runtime)?;
+            (
+                super::prompt::frame(
+                    &home.state()?.db,
+                    &self.target.assistant,
+                    super::prompt::Source::Run(self.run, false),
+                    runtime.place,
+                    &self.chosen.model,
+                    tools,
+                )?,
+                0,
+            )
         };
         let state = home.state()?;
         let db = &state.db;
         self.check(db)?;
         let mut window = if self.scoped && self.thread.is_none() {
-            let projection = channels::context(db,self.run)?;
+            let projection = channels::context(db, self.run)?;
             request.messages = projection.messages;
             super::compact::Window::group(projection.through, projection.fold)
         } else {
@@ -699,23 +723,41 @@ impl Step<'_> {
         let Some(policy) = &active.compaction else {
             return Ok(());
         };
-        if policy.percent == 0 { return Ok(()); }
+        if policy.percent == 0 {
+            return Ok(());
+        }
         let model = &active.chosen.model;
         let raw_size = context::measure(&self.request)?;
         let size = if self.hold.is_some() || !self.pending_notices.is_empty() {
             context::measure(&*self.projected())?
-        } else {raw_size};
-        self.window.extension_bytes=size-raw_size;
+        } else {
+            raw_size
+        };
+        self.window.extension_bytes = size - raw_size;
         let required = size > policy.trigger(model);
-        let due = !active.scoped && self.count == 0 && size <= model.input_bytes()
-            && home.state()?.compression.due(&active.target.assistant, model, model.units(size));
-        if due && super::idle::catch_up(home,active.run)? {
+        let due = !active.scoped
+            && self.count == 0
+            && size <= model.input_bytes()
+            && home
+                .state()?
+                .compression
+                .due(&active.target.assistant, model, model.units(size));
+        if due && super::idle::catch_up(home, active.run)? {
             // A best-effort catch-up has no authority to interrupt the new
             // question. Keep the exact unmodified request if it fails.
             let mut request = self.request.clone();
             let mut replay = self.replay.clone();
             let mut window = self.window.clone();
-            return match window.compact(home,active,runtime,&mut request,&mut replay,0,false,true) {
+            return match window.compact(
+                home,
+                active,
+                runtime,
+                &mut request,
+                &mut replay,
+                0,
+                false,
+                true,
+            ) {
                 Ok(_) => {
                     self.window = window;
                     self.request = request;
@@ -725,20 +767,37 @@ impl Step<'_> {
                 Err(_) => active.check(&home.state()?.db),
             };
         }
-        if !required { return Ok(()); }
+        if !required {
+            return Ok(());
+        }
         let protect_last = !self.pending_notices.is_empty()
-            || (model.vision && self.request.messages[self.window.current..].iter().rev()
-                .find_map(|m| match m {
-                    Message::Assistant { calls, .. } if !calls.is_empty() => {
-                        Some(calls.iter().any(resources::vision_evidence))
-                    }
-                    _ => None,
-                }).unwrap_or(false));
+            || (model.vision
+                && self.request.messages[self.window.current..]
+                    .iter()
+                    .rev()
+                    .find_map(|m| match m {
+                        Message::Assistant { calls, .. } if !calls.is_empty() => {
+                            Some(calls.iter().any(resources::vision_evidence))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(false));
         let through = self.count.saturating_sub(usize::from(protect_last));
         let before = self.request.messages.len();
-        self.window.compact(home,active,runtime,&mut self.request,&mut self.replay,through,false,false)?;
+        self.window.compact(
+            home,
+            active,
+            runtime,
+            &mut self.request,
+            &mut self.replay,
+            through,
+            false,
+            false,
+        )?;
         let removed = before - self.request.messages.len();
-        for (index, _) in &mut self.pending_notices { *index -= removed; }
+        for (index, _) in &mut self.pending_notices {
+            *index -= removed;
+        }
         Ok(())
     }
 
@@ -749,7 +808,6 @@ impl Step<'_> {
                 && turn.text.trim().is_empty()
                 && !self.delivery
                 && resources::preview_parts(db, active.run)?.is_empty())
-            || (turn.reasoning.is_some() && !active.chosen.model.accepts_reasoning())
         {
             return Err(Error::Invalid);
         }
@@ -774,7 +832,7 @@ impl Step<'_> {
         Ok(())
     }
 
-    fn projected(&self) -> Cow<'_,Request> {
+    fn projected(&self) -> Cow<'_, Request> {
         if self.hold.is_some() || !self.pending_notices.is_empty() {
             let mut projected = self.request.clone();
             if let Some(holds) = self.hold {
@@ -808,7 +866,12 @@ impl Step<'_> {
             let vision_allowed = (runtime.preset_vision && active.chosen.model.vision)
                 || runtime.vision == Some(self.request.model.as_str());
             let (request, replay) = if vision_allowed && self.count > 0 {
-                visual = self.catalog.visual_request(active, &base, &self.replay, self.window.current)?;
+                visual = self.catalog.visual_request(
+                    active,
+                    &base,
+                    &self.replay,
+                    self.window.current,
+                )?;
                 (&visual.0, &visual.1)
             } else {
                 (&*base, &self.replay)
@@ -818,7 +881,6 @@ impl Step<'_> {
             };
             let mut bytes = 0usize;
             let started = std::time::Instant::now();
-            let accepts_reasoning = active.chosen.model.accepts_reasoning();
             let generated = runtime
                 .model
                 .generate_reported(&op, request, replay, &mut |delta| {
@@ -833,9 +895,10 @@ impl Step<'_> {
                     bytes = bytes.saturating_add(match &delta {
                         Delta::Text(t) | Delta::Reasoning(t) => t.len(),
                     });
-                    if bytes > MAX_BYTES
-                        || (matches!(&delta, Delta::Reasoning(_)) && !accepts_reasoning)
-                    {
+                    // A preset controls which options we send. A provider can
+                    // still send reasoning by default; do not interrupt a paid
+                    // response merely because this preset offers no switch.
+                    if bytes > MAX_BYTES {
                         return false;
                     }
                     if !active.scoped || active.thread.is_some() {
@@ -1183,8 +1246,10 @@ impl Step<'_> {
             };
         };
         let result = match executor.concurrent(call) {
-            Some(reader) => read_tool(home,active,reader,call,&op,runtime.retry),
-            None => executor.execute(&op, &active.target, active.run, call, &|| active.cancelled(home)),
+            Some(reader) => read_tool(home, active, reader, call, &op, runtime.retry),
+            None => executor.execute(&op, &active.target, active.run, call, &|| {
+                active.cancelled(home)
+            }),
         };
         self.settle(home, active, runtime, call, &op, result)
     }
@@ -1283,7 +1348,10 @@ impl Step<'_> {
                     call: call.id.clone(),
                 });
                 if result.value["ok"] == false {
-                    self.streak.failure(call,result.value["error"].as_str().unwrap_or("tool_failed"));
+                    self.streak.failure(
+                        call,
+                        result.value["error"].as_str().unwrap_or("tool_failed"),
+                    );
                 } else {
                     self.streak.success(call);
                 }
@@ -1402,17 +1470,28 @@ fn read_tool(
 ) -> Result<ToolResult> {
     let mut retries = delays.iter();
     loop {
-        let result = reader.execute(op, &active.target, active.run, call, &|| active.cancelled(home));
+        let result = reader.execute(op, &active.target, active.run, call, &|| {
+            active.cancelled(home)
+        });
         let (code, message) = match result {
             Err(Error::Retryable) => ("read_unavailable", "读取服务暂时不可用。"),
             Err(Error::Unconfirmed) => ("read_interrupted", "连接中断，未收到完整的读取结果。"),
-            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut =>
-                ("read_timeout", "等待读取结果超时。"),
-            Err(Error::Io(ref e)) if matches!(e.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof) =>
-                ("read_disconnected", "读取时连接断开。"),
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                ("read_timeout", "等待读取结果超时。")
+            }
+            Err(Error::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                ("read_disconnected", "读取时连接断开。")
+            }
             _ => return result,
         };
         let redirected = {

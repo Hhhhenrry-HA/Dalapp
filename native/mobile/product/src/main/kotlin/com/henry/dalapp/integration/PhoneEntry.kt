@@ -120,10 +120,9 @@ internal fun Context.readEntry(intent: Intent): PhoneEntry? {
         require(path.size in 1..2)
         return PhoneEntry(path.first(), path.getOrNull(1)?.toLong())
     }
-    if (intent.action !in setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE, Intent.ACTION_PROCESS_TEXT, Intent.ACTION_VIEW)) return null
+    if (intent.action !in setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE, Intent.ACTION_VIEW)) return null
     val files = linkedSetOf<Uri>()
-    var body = intent.getCharSequenceExtra(if (intent.action == Intent.ACTION_PROCESS_TEXT)
-        Intent.EXTRA_PROCESS_TEXT else Intent.EXTRA_TEXT)?.toString().orEmpty()
+    var body = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
     if (intent.action == Intent.ACTION_VIEW) files += requireNotNull(intent.data)
     else {
         when (val streams = intent.extras?.get(Intent.EXTRA_STREAM)) {

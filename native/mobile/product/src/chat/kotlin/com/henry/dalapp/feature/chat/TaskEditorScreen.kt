@@ -75,11 +75,14 @@ internal fun TaskEditorScreen(
     saving: Boolean,
     failed: Int?,
     onBack: () -> Unit,
+    remoteDevice: String? = null,
+    onCreateWorkspace: ((JsonObject, String) -> Unit)? = null,
     onSave: (JsonObject) -> Unit,
 ) {
+    val kinds = if (remoteDevice == null) TaskKind.entries else listOf(TaskKind.Work, TaskKind.Check)
     var assistantId by rememberSaveable { mutableStateOf(original?.assistant ?: assistant) }
     var title by rememberSaveable { mutableStateOf(original?.title.orEmpty()) }
-    var kind by rememberSaveable { mutableStateOf(original?.kind ?: TaskKind.Reminder) }
+    var kind by rememberSaveable { mutableStateOf(original?.kind ?: kinds.first()) }
     var instruction by rememberSaveable { mutableStateOf(original?.instruction.orEmpty()) }
     val zone = rememberSaveable { original?.zone ?: ZoneId.systemDefault().id }
     var start by rememberSaveable {
@@ -170,6 +173,7 @@ internal fun TaskEditorScreen(
                 .verticalScroll(rememberScrollState()).padding(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium),
         ) {
+            if (remoteDevice != null) Text(stringResource(R.string.remote_task_on, remoteDevice))
             if (failed != null) TaskError(failed)
             else if (attempted && invalid) TaskError(R.string.local_tasks_invalid_spec)
             if (original != null && original.due == null) {
@@ -192,7 +196,7 @@ internal fun TaskEditorScreen(
             TaskChoiceField(
                 label = stringResource(R.string.local_tasks_kind),
                 selected = stringResource(kind.label()),
-                choices = TaskKind.entries.map { it to stringResource(it.label()) },
+                choices = kinds.map { it to stringResource(it.label()) },
                 enabled = canEdit,
                 onChoose = { kind = it },
             )
@@ -314,7 +318,20 @@ internal fun TaskEditorScreen(
                         onChoose = { spaceDraft = it.toString() },
                     )
                     when {
-                        owner != null && spaces.isEmpty() -> TaskError(R.string.task_space_empty)
+                        owner != null && spaces.isEmpty() -> {
+                            TaskError(R.string.task_space_empty)
+                            if (onCreateWorkspace != null) {
+                                var name by remember(owner.id) { mutableStateOf("") }
+                                OutlinedTextField(
+                                    name, { name = it }, Modifier.fillMaxWidth(),
+                                    label = { Text(stringResource(R.string.vps_name)) },
+                                    enabled = canEdit, singleLine = true
+                                )
+                                TextButton({ onCreateWorkspace(owner.target, name.trim()) }, enabled = canEdit && name.isNotBlank()) {
+                                    Text(stringResource(R.string.vps_add_space))
+                                }
+                            }
+                        }
                         space == null && seenSpace != null -> TaskError(R.string.task_space_changed)
                         space == null && attempted -> TaskError(R.string.task_space_required)
                     }

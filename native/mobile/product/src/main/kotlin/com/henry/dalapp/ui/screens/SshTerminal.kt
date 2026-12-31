@@ -13,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -48,6 +49,10 @@ private fun TerminalDisplay(terminal: TerminalSession, account: String, modifier
         if (terminal.issue != 0) {
             Text(stringResource(terminal.issue), Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium)
+        }
+        if (terminal.recovered && terminal.active) {
+            Text(stringResource(R.string.terminal_local_recovered),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         }
         Box(Modifier.fillMaxWidth().weight(1f).verticalScroll(scroll).padding(vertical = 12.dp)) {
             if (terminal.output.isEmpty() && terminal.status == TerminalSession.Status.Connected) {
@@ -103,14 +108,20 @@ private fun TerminalKey(label: String, enabled: Boolean, click: () -> Unit) {
 
 @Composable
 internal fun SshTerminal(devices: DeviceList, account: JsonObject, close: () -> Unit) {
-    val terminal = remember(devices, account) { TerminalSession(devices, account) }
+    val context = LocalContext.current
+    val terminal = remember(devices, account) {
+        TerminalSession(devices, account) { folder ->
+            android.widget.Toast.makeText(context, context.getString(R.string.terminal_local_copy, folder),
+                android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
     var leaving by remember { mutableStateOf<Leave?>(null) }
     fun back() {
         if (terminal.active || terminal.draft.isNotEmpty()) leaving = Leave.Close else close()
     }
     LaunchedEffect(terminal) { terminal.run(close) }
     BackHandler { back() }
-    SubPageScaffold(stringResource(R.string.devices_terminal), ::back, actions = {
+    SubPageScaffold(stringResource(if (terminal.local) R.string.terminal_local else R.string.devices_terminal), ::back, actions = {
         DalappIconButton(Icons.Rounded.Refresh, stringResource(R.string.terminal_reconnect), {
             if (terminal.active) leaving = Leave.Reconnect else terminal.reconnect()
         }, enabled = terminal.ready || !terminal.active)
@@ -127,7 +138,8 @@ internal fun SshTerminal(devices: DeviceList, account: JsonObject, close: () -> 
             title = { Text(stringResource(if (reconnect) R.string.terminal_confirm_reconnect else R.string.terminal_confirm_close)) },
             text = {
                 DalappDialogBody {
-                    if (terminal.active) Text(stringResource(R.string.terminal_disconnect_note))
+                    if (terminal.active) Text(stringResource(if (terminal.local) R.string.terminal_local_close
+                        else R.string.terminal_disconnect_note))
                     if (!reconnect && terminal.draft.isNotEmpty()) Text(stringResource(R.string.terminal_discard))
                 }
             },

@@ -22,6 +22,7 @@ internal fun AboutScreen(onBack: () -> Unit) {
             Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineMedium)
             PreferenceBlock {
                 Text(context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty(), Modifier.padding(16.dp))
+                com.henry.dalapp.mobile.UpdateActions((context.applicationContext as com.henry.dalapp.DalappApplication).updates)
             }
         }
     }

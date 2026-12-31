@@ -16,6 +16,10 @@ serde_json.workspace = true
 serde.workspace = true
 sha2.workspace = true
 rustls.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 base64 = "0.23"
 url = "2.5"
 percent-encoding = "2"
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+libc = "0.2"

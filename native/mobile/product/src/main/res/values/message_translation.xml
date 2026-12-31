@@ -1,0 +1,6 @@
+<resources>
+    <string name="translation_unknown">翻译请求已发出，但无法确认是否计费。请核对服务商账单，已暂停重复请求。</string>
+    <string name="translation_failed">翻译未完成，原文已保留。点消息菜单中的「翻译」可重试。</string>
+    <string name="translation_status">状态码：%1$d</string>
+    <string name="usage_translation">翻译 · %1$s</string>
+</resources>

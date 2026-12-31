@@ -1,6 +1,6 @@
 //! Ordinary mobile assembly: system zone database and the owner's saved
 //! service connections, the same `Ports::install` path the desktop host uses.
-mod channels;
+pub(super) mod channels;
 use super::{Bridge, http::JavaHttp, length};
 use dalapp_kernel::{
     Credential, Error, Home, Result, Target,
@@ -688,7 +688,7 @@ fn draft_tool(
     Ok((config, unchanged))
 }
 
-fn body_label(config: &ToolConfig, active: bool) -> &'static str {
+pub(super) fn body_label(config: &ToolConfig, active: bool) -> &'static str {
     match config {
         _ if !active => DISABLED,
         ToolConfig::WebSearch { .. } => "mobile_web_search",
@@ -699,7 +699,7 @@ fn body_label(config: &ToolConfig, active: bool) -> &'static str {
     }
 }
 
-fn stage_tool(env: &mut JNIEnv, vault: &JObject, binding: &ToolBinding) -> Result<()> {
+pub(super) fn stage_tool(env: &mut JNIEnv, vault: &JObject, binding: &ToolBinding) -> Result<()> {
     let bytes = serde_json::to_vec(binding).map_err(|_| Error::Storage)?;
     if bytes.len() > RESOURCE_BINDING {
         return Err(Error::Budget);
@@ -1053,16 +1053,25 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_repair37(
     files: JByteArray,
     vault: JObject,
     unlock: JObject,
-) {
-    super::call(env, (), |env| {
+) -> jni::sys::jbyteArray {
+    super::call(env, std::ptr::null_mut(), |env| {
         let slot = super::slot()?;
         slot.require_stopped()?;
-        dalapp_kernel::resources::upgrade37::repair_phone(
+        let pending = dalapp_kernel::resources::upgrade37::repair_phone(
             &super::path(env, &root)?,
             &super::credential(env, &owner)?,
             &super::path(env, &databases)?,
             &super::path(env, &files)?,
-            |home, rows| super::devices::upgrade37::restore(env, &vault, &unlock, home, rows),
-        ).map_err(Code::from)
+            |home, owner, rows, services| {
+                super::devices::upgrade37::restore(
+                    env, &vault, &unlock, home, owner, rows, services,
+                )
+            },
+        )
+        .map_err(Code::from)?;
+        super::output(
+            env,
+            &serde_json::to_vec(&pending).map_err(|_| Code::Storage)?,
+        )
     })
 }

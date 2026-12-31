@@ -25,6 +25,7 @@ internal fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.conten
 internal class VpsPage(
     val title: Int,
     val load: suspend Vps.() -> JsonElement,
+    val fullScreen: Boolean = false,
     val content: @Composable Vps.(JsonElement) -> Unit,
 )
 internal class VpsConfirmation(val label: Int, val reason: Int, val subject: String, val action: () -> Unit)
@@ -43,6 +44,7 @@ internal class Vps(
         first ?: VpsPage(R.string.vps_manage, { inspectHost() }) { Overview(it.jsonObject) }
     )
     private var seen: JsonObject? = null
+    private var phoneActions: Boolean? = null
     val page get() = pages.last()
     val root get() = pages.size == 1
     var result by mutableStateOf<JsonElement?>(null)
@@ -72,7 +74,33 @@ internal class Vps(
         }
     }
 
-    suspend fun inspectHost() = call("inspect").jsonObject.also { seen = it }
+    suspend fun inspectHost() = call("inspect").jsonObject.also {
+        if (seen != it) phoneActions = null
+        seen = it
+    }
+
+    // 38/39 do not understand the newer phone actions. Check the running host,
+    // not the version packed into the phone. Never probe with a real mutation.
+    suspend fun hasPhoneActions(): Boolean {
+        phoneActions?.let { return it }
+        val view = checkNotNull(seen)
+        val status = try {
+            intent("phone_actions").jsonObject
+        } catch (failure: HomeFailure) {
+            if (failure.code in setOf("invalid", "unsupported")) {
+                phoneActions = false
+                return false
+            }
+            throw failure
+        }
+        if (status.getValue("home") != view.getValue("home")) throw HomeFailure("AUTH")
+        phoneActions = true
+        return true
+    }
+
+    suspend fun requirePhoneActions() {
+        if (!hasPhoneActions()) throw HomeFailure("PHONE_ACTIONS")
+    }
 
     suspend fun intent(action: String, fields: JsonObjectBuilder.() -> Unit = {}) =
         call("request", buildJsonObject { put("action", action); fields() })
@@ -89,7 +117,8 @@ internal class Vps(
                 val code = failure.bindingCode()
                 issue = connectionIssue(code)
                 if (issue == R.string.vps_unknown || issue == R.string.vps_changed ||
-                    issue == R.string.vps_check_edit || issue == R.string.vps_auth || issue == R.string.pc_auth) uncertain = true
+                    issue == R.string.vps_check_edit || issue == R.string.vps_auth || issue == R.string.pc_auth ||
+                    code == "SPACE_SAVED") uncertain = true
             } finally { if (isActive) busy = false }
         }
     }
@@ -108,9 +137,9 @@ internal class Vps(
         read()
     }
 
-    fun open(title: Int, load: suspend Vps.() -> JsonElement, render: @Composable Vps.(JsonElement) -> Unit) {
+    fun open(title: Int, load: suspend Vps.() -> JsonElement, fullScreen: Boolean = false, render: @Composable Vps.(JsonElement) -> Unit) {
         if (!ready) return
-        pages.add(VpsPage(title, load, render))
+        pages.add(VpsPage(title, load, fullScreen, render))
         result = null
         refresh()
     }
@@ -140,6 +169,7 @@ internal class Vps(
 }
 
 internal fun Vps.connectionIssue(code: String?) = when {
+    windows && code == "PHONE_ACTIONS" -> R.string.remote_upgrade_computer
     windows && code == "AUTH" -> R.string.pc_auth
     windows && code == "CHECK_EDIT" -> R.string.vps_unknown
     windows && code in setOf("unsupported", "unavailable") -> R.string.pc_runtime
@@ -147,6 +177,7 @@ internal fun Vps.connectionIssue(code: String?) = when {
 }
 
 internal fun vpsIssue(code: String?) = when (code) {
+    "PHONE_ACTIONS" -> R.string.remote_upgrade_server
     "PC_OFFLINE" -> R.string.pc_offline
     "PC_IDENTITY" -> R.string.pc_identity
     "RELAYED" -> R.string.pc_relay_home
@@ -163,6 +194,9 @@ internal fun vpsIssue(code: String?) = when (code) {
     "MEMBER_REVOKED" -> R.string.peer_revoked
     "RECEIPT" -> R.string.peer_receipt_issue
     "ROSTER" -> R.string.peer_roster_changed
+    "ROOM_PENDING" -> R.string.remote_members_waiting
+    "ROOM_MODEL" -> R.string.remote_members_model
+    "SPACE_SAVED" -> R.string.remote_space_saved
     "PAIRED" -> R.string.peer_taken
     "CONFIG_CHANGED" -> R.string.peer_external_change
     "CHANGED", "stale", "missing", "PENDING_SWITCH" -> R.string.vps_changed
@@ -197,6 +231,10 @@ internal fun VpsPages(ui: Vps, exit: () -> Unit) {
     val back = { ui.back(exit) }
     BackHandler(onBack = back)
     LaunchedEffect(ui) { ui.refresh() }
+    if (ui.page.fullScreen && ui.result != null) {
+        key(ui.page) { ui.page.content(ui, checkNotNull(ui.result)) }
+        return
+    }
     if (ui.windows && ui.root && ui.issue == R.string.pc_offline) with(ui) { Reconnect() }
     SubPageScaffold(stringResource(ui.page.title), back, actions = {
         IconButton(enabled = !ui.busy, onClick = ui::refresh) {

@@ -435,6 +435,29 @@ fn tool_host_executes_web_fetch_retrieval_mcp_and_mediagen_and_rejects_stale_rev
         panic!("expected admission");
     };
     resources.route(&target, run, Audience::Private)?;
+    // A valid image-service grant must not override the friend's own refusal.
+    // Restoring only the image choice must not restore speech, nor may a stale
+    // editor turn either service back on.
+    let choices = |image: &str| {
+        serde_json::from_value::<dalapp_kernel::chat::MediaRules>(
+            json!({"image":image,"speech":"deny"}),
+        )
+        .unwrap()
+    };
+    let drawing = || {
+        dalapp_kernel::chat::Tools::fixed(&resources, &target, run)
+            .map(|list| list.iter().any(|tool| tool.name == "generate_image"))
+    };
+    assert!(drawing()?);
+    let revision = home.set_media_rules(&key, &target, 0, choices("deny"))?;
+    assert!(!drawing()?);
+    assert!(matches!(
+        home.set_media_rules(&key, &target, 0, choices("allow")),
+        Err(Error::Stale)
+    ));
+    home.set_media_rules(&key, &target, revision, choices("ask"))?;
+    assert_eq!(home.media_rules(&key, &target)?.1, choices("ask"));
+    assert!(drawing()?);
     let model = Script::new(vec![
         Turn {
             receipt: "m1".into(),

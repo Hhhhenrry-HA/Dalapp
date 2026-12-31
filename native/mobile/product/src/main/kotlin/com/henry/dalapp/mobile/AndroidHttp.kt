@@ -168,6 +168,21 @@ internal class AndroidHttp(
         }
     }
 
+    // Keep the selected node alive until the last APK byte has been read.
+    internal suspend fun <T> releaseClient(
+        route: String?, action: suspend (OkHttpClient) -> T
+    ): T {
+        val builder = client.newBuilder().followRedirects(true)
+        val core = route?.let { builder.applyRoute(it) }
+        val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+        val lease = core?.let { AndroidProxy.acquire(checkNotNull(context), it) { job?.isActive == false } }
+        return try {
+            if (lease != null) builder.proxy(Proxy(Proxy.Type.HTTP, lease.address))
+                .proxyAuthenticator(credentials(okhttp3.Credentials.basic("app", lease.password)))
+            action(builder.build())
+        } finally { lease?.close() }
+    }
+
     private class Dispatch : EventListener() {
         val started = AtomicBoolean()
         override fun requestHeadersStart(call: Call) { started.set(true) }

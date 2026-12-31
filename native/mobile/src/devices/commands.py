@@ -54,7 +54,9 @@ def valid(data, ident, control=False):
         # The local control protocol has no field for executing more work.
         return len(data) == 3
     command = data.get("command")
-    return (len(data) == 5 and number(data, "timeout_ms", 1000, 600000)
+    root = data.get("directory", "")
+    return (len(data) == 5 + ("directory" in data) and number(data, "timeout_ms", 1000, 600000)
+            and isinstance(root, str) and "\0" not in root
             and isinstance(command, str) and command.strip() and "\0" not in command
             and len(command.encode()) <= 65536)
 
@@ -125,7 +127,8 @@ class Job:
             self.proc = subprocess.Popen(
                 [b"/bin/sh", b"-c", plan["command"].encode()],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                bufsize=0, start_new_session=True, cwd=os.path.expanduser("~"))
+                bufsize=0, start_new_session=True,
+                cwd=os.path.join(os.path.expanduser("~"), plan.get("directory", "")))
         except OSError:
             self.finish("failed_to_start")
             return

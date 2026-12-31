@@ -55,6 +55,8 @@ internal class LocalChat(
     var saving by mutableStateOf(false)
         private set
     var error by mutableStateOf<Int?>(null)
+    var translating by mutableStateOf<String?>(null)
+        private set
     var focusSeq by mutableStateOf<Long?>(null)
         private set
     var focusRequest by mutableIntStateOf(0)
@@ -294,6 +296,12 @@ internal class LocalChat(
         restartObservation()
     }
 
+    fun endUnconfirmedModel(action: Unresolved, focused: () -> Boolean) = submit {
+        check(unknown == action && ref == action.ref)
+        chat.endUnconfirmedModel(action, focused)
+        restartObservation()
+    }
+
     fun stop() {
         val shown = ref ?: return
         scope.launch { reports { chat.stop(shown.owner, shown.run) } }
@@ -306,6 +314,55 @@ internal class LocalChat(
     fun remove(root: Long) = submit {
         chat.forget(owner, root)
         load()
+    }
+
+    fun translate(message: AgentMessage) {
+        if (translating != null) return
+        val shown = stamp ?: return
+        val key = message.translateKey ?: return
+        val turn = turns.firstOrNull { message in it.lines } ?: return
+        translating = message.id
+        error = null
+        scope.launch {
+            try {
+                reports {
+                    showTranslation(turn, message, chat.translate(shown, turn, key))
+                }
+            } finally { translating = null }
+        }
+    }
+
+    // A second screen may have opened while Rust was waiting for the provider.
+    // Read only the visible turn; never dispatch another paid request.
+    suspend fun followTranslation(message: AgentMessage) = reports {
+        val turn = turns.firstOrNull { message in it.lines } ?: return@reports
+        while (true) {
+            delay(1500)
+            val shown = stamp ?: return@reports
+            val one = if (thread == null) chat.locate(shown, turn.seq, limit = 1).turns
+                else chat.locateWork(owner, thread.id, turn.seq, limit = 1).turns
+            val result = one.firstOrNull { it.seq == turn.seq && it.version == turn.version }
+                ?.lines?.firstOrNull { it.id == message.id && it.content == message.content }
+                ?.translation ?: return@reports
+            if (result.outcome != "sent") {
+                showTranslation(turn, message, result)
+                return@reports
+            }
+        }
+    }
+
+    private suspend fun showTranslation(turn: PrivateTurn, message: AgentMessage, result: MessageTranslation) {
+        fun List<PrivateTurn>.translated() = map { item ->
+            if (item.seq != turn.seq || item.version != turn.version) item else
+            item.copy(lines = item.lines.map {
+                if (it.id == message.id && it.content == message.content) it.copy(translation = result) else it
+            })
+        }
+        updates.withLock {
+            older = older.translated()
+            page = page?.let { it.copy(turns = it.turns.translated()) }
+            work = work?.let { it.copy(turns = it.turns.translated()) }
+        }
     }
     fun compact(shown: ChatStamp, job: WorkPage?, choice: CompressionPreference) = submit {
         val request = UUID.randomUUID().toString()

@@ -50,7 +50,14 @@ struct Stream {
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.body.read(buf)?;
+        let n = self.body.read(buf).inspect_err(|error| {
+            let message = match error.kind() {
+                io::ErrorKind::TimedOut => "等待模型继续回复超时，未收到完整结果。",
+                io::ErrorKind::ConnectionAborted => "读取回复被中断，未收到完整结果。",
+                _ => "读取回复时连接中断，未收到完整结果。",
+            };
+            *self.info.detail.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.into());
+        })?;
         let bytes = &buf[n.saturating_sub(LIMIT)..n];
         let excess = (self.tail.len() + bytes.len()).saturating_sub(LIMIT);
         self.tail.drain(..excess);
@@ -84,6 +91,36 @@ fn field(value: &Value) -> Option<String> {
     }
 }
 
+// Some services end a 200 stream early with a structured stop reason but no
+// error envelope. Project only known codes, never assistant text or tool data.
+fn stopped(value: &Value) -> Option<&'static str> {
+    [
+        &value["choices"][0]["finish_reason"],
+        &value["incomplete_details"]["reason"],
+        &value["response"]["incomplete_details"]["reason"],
+        &value["stop_reason"],
+        &value["delta"]["stop_reason"],
+        &value["candidates"][0]["finishReason"],
+        &value["promptFeedback"]["blockReason"],
+    ]
+    .into_iter()
+    .find_map(|field| match field.as_str()? {
+        "length" | "max_tokens" | "max_output_tokens" | "MAX_TOKENS" => {
+            Some("模型已达到本次回复的长度上限，答复中途结束。")
+        }
+        "model_context_window_exceeded" => Some("对话已超过模型的上下文上限，请先压缩上下文。"),
+        "content_filter"
+        | "refusal"
+        | "SAFETY"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT" => Some("模型服务因内容限制停止了回复。"),
+        _ => None,
+    })
+}
+
 fn project(value: &Value, stream: bool) -> Option<String> {
     let error = [
         &value["error"],
@@ -93,7 +130,7 @@ fn project(value: &Value, stream: bool) -> Option<String> {
     .into_iter()
     .find(|e| !e.is_null());
     if stream && error.is_none() && value["type"] != "error" {
-        return None;
+        return stopped(value).map(str::to_owned);
     }
     let cause = error.unwrap_or(value);
     let mut fields = vec![];
@@ -115,11 +152,8 @@ fn project(value: &Value, stream: bool) -> Option<String> {
 }
 
 fn explanation(bytes: &[u8], stream: bool, credential: &str) -> Option<String> {
-    if stream && !bytes.windows(7).any(|part| part == br#""error""#) {
-        return None;
-    }
     let raw = String::from_utf8_lossy(bytes);
-    let raw = raw.trim();
+    let raw = raw.trim_start_matches('\u{feff}').trim();
     let mut message = if let Ok(value) = serde_json::from_str::<Value>(raw) {
         project(&value, stream)?
     } else if stream || raw.starts_with("event:") || raw.starts_with("data:") {
@@ -169,5 +203,15 @@ mod tests {
             Some("bad signature")
         );
         assert!(explanation(br#"{"message":"normal reply"}"#, true, "").is_none());
+        for frame in [
+            r#"data: {"choices":[{"finish_reason":"length","delta":{"content":"secret"}}]}"#,
+            r#"{"response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+            r#"data: {"delta":{"stop_reason":"max_tokens"}}"#,
+            r#"{"candidates":[{"finishReason":"SAFETY"}]}"#,
+        ] {
+            let detail = explanation(frame.as_bytes(), true, "").unwrap();
+            assert!(!detail.is_empty() && !detail.contains("secret"));
+        }
+        assert!(explanation(br#"{"choices":[{"finish_reason":"stop"}]}"#, true, "").is_none());
     }
 }

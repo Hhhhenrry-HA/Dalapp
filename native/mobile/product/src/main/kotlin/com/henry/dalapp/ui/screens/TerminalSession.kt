@@ -10,7 +10,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.json.*
 
 /** One screen's transient input and display. The connection belongs to Rust. */
-internal class TerminalSession(private val devices: DeviceList, private val account: JsonObject) {
+internal class TerminalSession(private val devices: DeviceList, private val account: JsonObject,
+    private val copied: (String) -> Unit) {
+    val local = "assistant" in account
+    var recovered by mutableStateOf(false)
+        private set
     enum class Status(val label: Int) {
         Connecting(R.string.terminal_connecting), Connected(R.string.terminal_connected),
         Closing(R.string.terminal_closing), Closed(R.string.terminal_closed)
@@ -78,8 +82,11 @@ internal class TerminalSession(private val devices: DeviceList, private val acco
         var writing = false
         try {
             val reply = devices.connect("terminal_open", buildJsonObject {
-                put("account", account.string("id"))
-                put("pin", account.string("pin"))
+                if (local) put("assistant", account.string("assistant"))
+                else {
+                    put("account", account.string("id"))
+                    put("pin", account.string("pin"))
+                }
                 put("visit", id)
             }) ?: return
             if (reply.string("status") != "connected") {
@@ -87,6 +94,7 @@ internal class TerminalSession(private val devices: DeviceList, private val acco
                 return
             }
             status = Status.Connected
+            recovered = reply["recovered"] == JsonPrimitive(true)
             clear()
             val display = TerminalText()
             while (currentCoroutineContext().isActive) {
@@ -110,7 +118,11 @@ internal class TerminalSession(private val devices: DeviceList, private val acco
                 val text = packet.string("text")
                 if (text.isNotEmpty()) output = display.append(output, text)
                 if (result == "end") {
-                    issue = R.string.terminal_lost
+                    issue = when {
+                        local -> 0
+                        account["root"]?.jsonPrimitive?.content?.isNotBlank() == true -> R.string.terminal_check_root
+                        else -> R.string.terminal_lost
+                    }
                     return
                 }
                 delay(if (text.isEmpty()) 80L else 16L)
@@ -120,6 +132,8 @@ internal class TerminalSession(private val devices: DeviceList, private val acco
         } catch (failure: Exception) {
             issue = when {
                 writing && failure.bindingCode() != "stale" -> R.string.terminal_unsure
+                local && failure.bindingCode() == "busy" -> R.string.terminal_local_busy
+                local -> R.string.terminal_local_failed
                 status == Status.Connecting -> connectionIssue(failure.bindingCode())
                 failure.bindingCode() == "stale" -> R.string.terminal_stale
                 else -> R.string.terminal_lost
@@ -127,11 +141,26 @@ internal class TerminalSession(private val devices: DeviceList, private val acco
         } finally {
             status = Status.Closing
             pending = null
-            try { withContext(NonCancellable) { devices.terminal(id, "close") } }
+            try {
+                val result = withContext(NonCancellable) { devices.terminal(id, "close") }
+                if (local) when (result.string("status")) {
+                    "closed" -> Unit
+                    "copy" -> copied(result.string("folder"))
+                    else -> {
+                        closeFailed = true
+                        issue = when (result.string("status")) {
+                            "local_entry" -> R.string.terminal_local_entry
+                            "local_large" -> R.string.terminal_local_large
+                            "local_busy" -> R.string.terminal_local_save_busy
+                            else -> R.string.terminal_local_pending
+                        }
+                    }
+                }
+            }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) {
                 closeFailed = true
-                issue = R.string.terminal_close_unconfirmed
+                issue = if (local) R.string.terminal_local_pending else R.string.terminal_close_unconfirmed
             }
             finally { status = Status.Closed }
         }

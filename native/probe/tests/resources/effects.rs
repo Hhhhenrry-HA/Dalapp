@@ -167,6 +167,12 @@ fn lost_charged_call_is_reconciled_by_its_original_operation_without_resend() ->
     let op = lab.home.operations(&lab.owner, run)?.pop().unwrap();
     assert_eq!(op.outcome, chat::Outcome::Unknown);
     assert_eq!(r.action(&op.id)?.state, Effect::Unknown);
+    assert!(
+        lab.home
+            .end_unconfirmed_model(&lab.owner, run, &op.id)
+            .is_err()
+    );
+    assert_eq!(lab.home.status(&lab.owner, run)?.phase, Phase::Unconfirmed);
     assert!(r.resolve(&op.id, "wrong-route").is_err());
     drop(r);
     drop(lab.home);

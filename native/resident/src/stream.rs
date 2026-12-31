@@ -53,6 +53,40 @@ impl ResponseInfo {
 struct Observed {
     model: super::Model,
     info: Arc<ResponseInfo>,
+    protocol: Protocol,
+}
+
+impl Observed {
+    fn observe<T>(&self, request: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.info.reset();
+        let result = request();
+        if let Err(error) = &result
+            && (200..300).contains(&self.info.status.load(Ordering::Acquire))
+        {
+            // Specific provider errors and transport failures take priority.
+            // A 2xx status alone says nothing about completion or billing.
+            let mut detail = self.info.detail.lock().unwrap_or_else(|p| p.into_inner());
+            if detail.is_none() {
+                let reason = match error {
+                    dalapp_kernel::Error::Unconfirmed => match self.protocol {
+                        Protocol::ChatCompletions => "未收齐回复的结束标记或回执编号。",
+                        Protocol::Responses => "未收到完整的最终答复和回执编号。",
+                        Protocol::Messages => "未收齐消息的结束标记或回执编号。",
+                        #[cfg(feature = "gemini")]
+                        Protocol::GenerateContent => "未能核实 Gemini 的回复编号和结束状态。",
+                    },
+                    dalapp_kernel::Error::Budget => "回复超出了本次请求可用的容量。",
+                    dalapp_kernel::Error::Format => "工具调用的参数不完整或格式有误。",
+                    dalapp_kernel::Error::Invalid => {
+                        "服务返回的内容无法按所选协议读取，请核对服务协议与模型设置。"
+                    }
+                    _ => return result,
+                };
+                *detail = Some(reason.into());
+            }
+        }
+        result
+    }
 }
 impl dalapp_kernel::chat::ChatModel for Observed {
     fn response_status(&self) -> Option<u16> {
@@ -74,8 +108,7 @@ impl dalapp_kernel::chat::ChatModel for Observed {
         request: &Request,
         progress: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<Turn> {
-        self.info.reset();
-        self.model.generate(op, request, progress)
+        self.observe(|| self.model.generate(op, request, progress))
     }
     fn generate_step(
         &self,
@@ -84,8 +117,7 @@ impl dalapp_kernel::chat::ChatModel for Observed {
         replay: &[Option<Value>],
         progress: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Turn, Option<Value>)> {
-        self.info.reset();
-        self.model.generate_step(op, request, replay, progress)
+        self.observe(|| self.model.generate_step(op, request, replay, progress))
     }
     fn generate_reported(
         &self,
@@ -94,8 +126,7 @@ impl dalapp_kernel::chat::ChatModel for Observed {
         replay: &[Option<Value>],
         progress: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Turn, Option<Value>, Option<Usage>)> {
-        self.info.reset();
-        self.model.generate_reported(op, request, replay, progress)
+        self.observe(|| self.model.generate_reported(op, request, replay, progress))
     }
 }
 
@@ -180,7 +211,11 @@ impl Ports {
                     }
                 }
             };
-            Arc::new(Observed { model, info })
+            Arc::new(Observed {
+                model,
+                info,
+                protocol,
+            })
         })
     }
 }

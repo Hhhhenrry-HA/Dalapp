@@ -8,6 +8,7 @@ mod images;
 mod model;
 mod network;
 mod speech;
+mod updates;
 
 use dalapp_kernel::{Credential, Home, Result, Target};
 use dalapp_resident::{Code, Envelope, FORWARD_LIMIT, Intent, PROTOCOL, Ports, Resident, Response};
@@ -100,7 +101,9 @@ impl Slot {
         };
         // An idle summary can delay admission for *this assistant*. Keep the
         // resident alive for that wait, without holding up other JNI calls.
-        if request.intent.admission_target().is_some() {
+        if request.intent.admission_target().is_some()
+            || matches!(&request.intent, Intent::TranslateMessage { .. })
+        {
             let _admission = ADMISSIONS.read().map_err(|_| Code::Storage)?;
             let resident = Arc::clone(slot.active.as_ref().ok_or(Code::Stale)?);
             drop(slot);
@@ -791,7 +794,7 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_importDocument(
 /// Owner-only, offline rendering of bytes the UI has already read from a
 /// specific version. No attachment ids, paths, resident lock or model requests.
 #[unsafe(no_mangle)]
-extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_documentText(
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_documentPreview(
     env: JNIEnv,
     _class: JClass,
     data: JByteArray,
@@ -801,8 +804,8 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_documentText(
             return Err(Code::Budget);
         }
         let bytes = env.convert_byte_array(&data).map_err(|_| Code::Invalid)?;
-        let text = dalapp_resident::document_text(&bytes)?;
-        output(env, text.as_bytes())
+        let page = dalapp_resident::document_preview(&bytes)?;
+        output(env, page.to_string().as_bytes())
     })
 }
 

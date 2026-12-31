@@ -1,6 +1,7 @@
 //! The owner's view and edits of the same managed projects the assistant uses.
 //! The Android shell holds only the project and entry the owner actually saw.
 mod documents;
+mod terminal;
 mod tree;
 use super::{Kind, Resources, access, files};
 use crate::{Error, Result, Target};
@@ -8,6 +9,7 @@ pub use documents::DocumentAction;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use terminal::TerminalBase;
 pub(super) use tree::{check_file, ensure_parents, parent_id};
 pub(crate) use tree::{install, validate_tree};
 

@@ -24,7 +24,22 @@ import androidx.compose.material.icons.rounded.*
 import com.henry.dalapp.ui.navigation.Route
 
 @Composable
-internal fun DevicesScreen(inbox: Inbox, navigate: (Route) -> Unit, back: () -> Unit) {
+internal fun DevicesScreen(resident: AndroidResident, inbox: Inbox, navigate: (Route) -> Unit, back: () -> Unit) {
+    var local by remember { mutableStateOf<JsonObject?>(null) }
+    var pending by remember { mutableStateOf<JsonObject?>(null) }
+    local?.let { account ->
+        SshTerminal(rememberDevices(resident, load = false), account) { local = null }
+        return
+    }
+    pending?.let { account ->
+        AlertDialog(onDismissRequest = { pending = null },
+            title = { Text(stringResource(R.string.terminal_local_title, account.string("id"))) },
+            text = { Text(stringResource(R.string.terminal_local_info)) },
+            confirmButton = { TextButton({ pending = null; local = account }) {
+                Text(stringResource(R.string.terminal_local_open))
+            } },
+            dismissButton = { TextButton({ pending = null }) { Text(stringResource(android.R.string.cancel)) } })
+    }
     SubPageScaffold(stringResource(R.string.assistant_drawer_devices), back) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding)
             .verticalScroll(rememberScrollState()).padding(DalappSpacing.Page),
@@ -34,10 +49,19 @@ internal fun DevicesScreen(inbox: Inbox, navigate: (Route) -> Unit, back: () -> 
                 LinkRow(Icons.Rounded.Extension, R.string.settings_mcp) { navigate(Route.Mcp) }
                 LinkRow(Icons.Rounded.Web, R.string.home_dsh) { navigate(Route.Dsh) }
             }
-            if (inbox.friends.isNotEmpty()) SectionCard(stringResource(R.string.web_local)) {
+            SectionCard(stringResource(R.string.web_local)) {
+                PhoneHostEntry(resident, inbox)
                 inbox.friends.forEach { friend ->
-                    TextButton(onClick = { navigate(Route.Workspace(friend.key)) }) {
-                        Text(stringResource(R.string.workspace_title_for_assistant, friend.name))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { navigate(Route.Workspace(friend.key)) }, modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.workspace_title_for_assistant, friend.name))
+                        }
+                        FilledTonalButton(onClick = {
+                            pending = buildJsonObject { put("id", friend.name); put("assistant", friend.key) }
+                        }) {
+                            Icon(Icons.Rounded.Terminal, null, Modifier.padding(end = 6.dp).size(20.dp))
+                            Text(stringResource(R.string.devices_terminal))
+                        }
                     }
                 }
             }
@@ -88,7 +112,11 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
                     listOf(row.string("id").takeIf { name.isNotBlank() }, row.string("pin").takeIf { it.isNotBlank() })
                         .filterNotNull().joinToString("\n")) {
                     if (!row.flag("ready")) {
-                        Text(stringResource(if (row.flag("stored")) R.string.ext_ssh_pending else R.string.ext_ssh_missing_secret))
+                        Text(stringResource(when {
+                            row.flag("invalid_root") -> R.string.ssh_root_invalid
+                            row.flag("stored") -> R.string.ext_ssh_pending
+                            else -> R.string.ext_ssh_missing_secret
+                        }))
                     } else {
                         val count = row.getValue("shell").jsonObject.getValue("grant").jsonArray.size
                         OutlinedButton(
@@ -209,11 +237,14 @@ private fun ShellGrantDialog(devices: DeviceList, inbox: Inbox, row: JsonObject,
 @Composable
 internal fun LoginDialog(devices: DeviceList, previous: JsonObject?, cancel: () -> Unit, saved: (String) -> Unit) {
     var name by remember { mutableStateOf(previous?.string("name").orEmpty()) }
-    val canReuse = previous != null && !previous.flag("ready") && previous.flag("stored")
-    var reuse by remember { mutableStateOf(canReuse) }
     var host by remember { mutableStateOf(previous?.string("host").orEmpty()) }
     var port by remember { mutableStateOf(previous?.string("port") ?: "22") }
     var user by remember { mutableStateOf(previous?.string("user") ?: "root") }
+    var root by remember { mutableStateOf(previous?.string("root").orEmpty()) }
+    val canReuse = previous != null && previous.flag("stored") && host == previous.string("host") &&
+        port == previous.string("port") && user == previous.string("user")
+    var keepSecret by remember { mutableStateOf(canReuse) }
+    val reuse = keepSecret && canReuse
     var probe by remember { mutableStateOf<JsonObject?>(null) }
     var password by remember { mutableStateOf("") }
     var privateKey by remember { mutableStateOf("") }
@@ -263,21 +294,22 @@ internal fun LoginDialog(devices: DeviceList, previous: JsonObject?, cancel: () 
         text = {
             DalappDialogBody {
                 if (checked == null) {
+                    previous?.let { Text(it.string("id"), style = MaterialTheme.typography.titleSmall) }
                     PlainField(stringResource(R.string.ext_ssh_name), name) { if (enabled) name = it }
-                    if (previous == null) {
-                        Text(stringResource(R.string.ext_ssh_hint), style = MaterialTheme.typography.bodySmall)
-                        PlainField(stringResource(R.string.ext_ssh_host), host) { if (enabled) host = it }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PlainField(stringResource(R.string.ext_ssh_port), port, Modifier.weight(2f)) { if (enabled) port = it }
-                            PlainField(stringResource(R.string.ext_ssh_user), user, Modifier.weight(3f)) { if (enabled) user = it }
-                        }
-                        if (!validPort) {
-                            Text(stringResource(R.string.ext_ssh_bad_port), color = MaterialTheme.colorScheme.error)
-                        }
-                    } else Text(previous.string("id"))
+                    Text(stringResource(R.string.ext_ssh_hint), style = MaterialTheme.typography.bodySmall)
+                    PlainField(stringResource(R.string.ext_ssh_host), host) { if (enabled) host = it }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PlainField(stringResource(R.string.ext_ssh_port), port, Modifier.weight(2f)) { if (enabled) port = it }
+                        PlainField(stringResource(R.string.ext_ssh_user), user, Modifier.weight(3f)) { if (enabled) user = it }
+                    }
+                    if (!validPort) {
+                        Text(stringResource(R.string.ext_ssh_bad_port), color = MaterialTheme.colorScheme.error)
+                    }
+                    PlainField(stringResource(R.string.ssh_root), root) { if (enabled) root = it }
+                    Text(stringResource(R.string.ssh_root_help), style = MaterialTheme.typography.bodySmall)
                     if (canReuse) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(reuse, { reuse = it }, enabled = enabled)
+                            Checkbox(reuse, { keepSecret = it }, enabled = enabled)
                             Text(stringResource(R.string.ext_ssh_previous))
                         }
                     }
@@ -305,7 +337,10 @@ internal fun LoginDialog(devices: DeviceList, previous: JsonObject?, cancel: () 
                     Text(account.string("id"))
                     Text(account.string("pin"), style = MaterialTheme.typography.titleSmall)
                     Text(stringResource(R.string.workspace_ssh_verify_note))
-                    if (checked.flag("replace") && !reuse) Text(stringResource(R.string.ext_ssh_reset))
+                    if (checked.flag("replace") && (!reuse || checked.flag("scope_changed"))) {
+                        Text(stringResource(R.string.ext_ssh_reset))
+                    }
+                    if (checked.flag("paired") && checked.flag("moved")) Text(stringResource(R.string.ssh_move_paired))
                 }
                 devices.Status()
             }
@@ -317,6 +352,11 @@ internal fun LoginDialog(devices: DeviceList, previous: JsonObject?, cancel: () 
                     onClick = {
                         devices.request("probe", {
                             put("name", name); put("host", host); put("port", port); put("user", user)
+                            put("root", root)
+                            if (previous != null) {
+                                put("previous", previous.string("id"))
+                                put("previous_pin", previous.string("pin"))
+                            }
                         }) { probe = it }
                     }) { Text(stringResource(R.string.ext_ssh_check_host)) }
             } else {

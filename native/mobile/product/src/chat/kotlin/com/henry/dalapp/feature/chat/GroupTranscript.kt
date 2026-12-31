@@ -60,6 +60,7 @@ internal fun GroupTranscript(
     onMention: (String) -> Unit,
 ) {
     val owner = stringResource(R.string.group_owner)
+    val mirrored = stringResource(R.string.remote_members_message)
     val members = memberIds.mapNotNull { id -> binding.names[id]?.let { GroupMember(id, it, binding.device) } }
     val photoTargets = members.associate { it.id to it.labelIn(members) }
     val speech = com.henry.dalapp.speech.LocalAudio.current
@@ -85,7 +86,9 @@ internal fun GroupTranscript(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Text(snapshot.members.joinToString("、") { it.labelIn(snapshot.members) }, style = MaterialTheme.typography.labelMedium)
+                    if (snapshot.members.isNotEmpty()) {
+                        Text(snapshot.members.joinToString("、") { it.labelIn(snapshot.members) }, style = MaterialTheme.typography.labelMedium)
+                    }
                     if (snapshot.announcement.isNotBlank()) Text(snapshot.announcement, style = MaterialTheme.typography.bodySmall)
                     if (!hasMessages && event.id == events.lastOrNull()?.id) Text(
                         stringResource(R.string.group_empty),
@@ -94,12 +97,15 @@ internal fun GroupTranscript(
                     )
                 }
             } else {
-                val isOwner = event.sender == null
+                val isOwner = event.sender == null && !event.mirrored
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = if (isOwner) Alignment.End else Alignment.Start) {
                     val sender = event.sender
                     val roster = event.roster
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (sender == null) {
+                        if (event.mirrored) {
+                            Text(mirrored, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
+                            if (event.text.isNotBlank()) CopyMessageAction(event.text)
+                        } else if (sender == null) {
                             if (event.text.isNotBlank()) CopyMessageAction(event.text)
                             val self = selfDisplayName()
                             Box(Modifier.padding(vertical = 8.dp).semantics { contentDescription = self }) {
@@ -140,7 +146,7 @@ internal fun GroupTranscript(
                         }
                     }
                     quotes[event.id]?.let { target ->
-                        val quotedAuthor = target.sender?.labelIn(target.roster) ?: owner
+                        val quotedAuthor = if (target.mirrored) mirrored else target.sender?.labelIn(target.roster) ?: owner
                         Text(
                             stringResource(R.string.group_quote, quotedAuthor, target.text.ifBlank {
                                 if (target.delivery != null) stringResource(R.string.resident_released)

@@ -1,7 +1,5 @@
 """One fixed SSH exec. First line: install plan; remaining bytes: raw MCP stdio."""
 import fcntl
-import hashlib
-import heapq
 import http.client
 import json
 import os
@@ -9,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import urllib.parse
@@ -85,104 +82,6 @@ def version(program, minimum):
         raise Problem("runtime")
 
 
-def file_version(data, metadata):
-    return "%s:%d:%d:%d" % (hashlib.sha256(data).hexdigest(), metadata.st_dev,
-                            metadata.st_ino, metadata.st_ctime_ns)
-
-
-def read_regular(parent, name, limit):
-    require(stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode), "not_regular")
-    raw = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    with os.fdopen(raw, "rb") as src:
-        before = os.fstat(raw)
-        require(stat.S_ISREG(before.st_mode), "not_regular")
-        data = src.read(limit + 1)
-        require(len(data) <= limit, "large")
-        require(os.fstat(raw).st_ctime_ns == before.st_ctime_ns, "conflict")
-        return data, before
-
-
-def changes(parent, name, plan):
-    try:
-        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Problem("busy")
-    if plan["method"] == "mkdir":
-        os.mkdir(name, mode=0o700, dir_fd=parent)
-        os.fsync(parent)
-        return respond("ok")
-
-    data = plan["text"].encode("utf-8")
-    tmp = ".dalapp-write-" + os.urandom(16).hex()
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
-    try:
-        with os.fdopen(fd, "wb") as dst:
-            dst.write(data)
-            dst.flush()
-            if plan["method"] == "save":
-                current, metadata = read_regular(parent, name, plan["limit"])
-                require(file_version(current, metadata) == plan["expected"], "conflict")
-                require(metadata.st_uid == os.getuid() and metadata.st_nlink == 1 and
-                        not metadata.st_mode & 0o7000 and os.access(name, os.W_OK, dir_fd=parent),
-                        "read_only")
-                os.fchown(fd, -1, metadata.st_gid)
-                os.fchmod(fd, metadata.st_mode & 0o777)
-            os.fsync(fd)
-            if plan["method"] == "save":
-                latest = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                require(os.path.samestat(metadata, latest) and
-                        metadata.st_ctime_ns == latest.st_ctime_ns, "conflict")
-                os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
-                tmp = None
-            else:
-                os.link(tmp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-                os.unlink(tmp, dir_fd=parent)
-                tmp = None
-            os.fsync(parent)
-            return respond("ok", version=file_version(data, os.fstat(fd)))
-    finally:
-        if tmp is not None:
-            os.unlink(tmp, dir_fd=parent)
-
-
-def files(plan):
-    method = plan["method"]
-    parts = plan["parts"]
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-    parent = os.open(Path.home().resolve(), flags)
-    try:
-        for part in parts if method == "list" else parts[:-1]:
-            child = os.open(part, flags, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        if method == "list":
-            after = plan.get("after", "")
-            with os.scandir(parent) as entries:
-                page = heapq.nsmallest(101, (
-                    (item.name, item.is_dir(follow_symlinks=False))
-                    for item in entries
-                    if item.name > after and item.name.isprintable() and "\\" not in item.name
-                    and (item.is_file(follow_symlinks=False) or item.is_dir(follow_symlinks=False))))
-            return respond("ok", more=len(page) > 100,
-                           entries=[dict(name=n, directory=d) for n, d in page[:100]])
-        name = parts[-1]
-        if method == "read":
-            data, metadata = read_regular(parent, name, plan["limit"])
-            require(b"\0" not in data, "not_text")
-            return respond("ok", text=data.decode("utf-8"), version=file_version(data, metadata))
-        return changes(parent, name, plan)
-    except UnicodeError:
-        raise Problem("not_text")
-    except FileExistsError:
-        raise Problem("exists")
-    except FileNotFoundError:
-        raise Problem("missing")
-    except PermissionError:
-        raise Problem("access")
-    finally:
-        os.close(parent)
-
-
 def main():
     global package, revision, environment
     os.umask(0o077)
@@ -191,8 +90,6 @@ def main():
     plan = json.loads(line)
     require(sys.platform == "linux" and sys.version_info >= (3, 8), "runtime")
     op = plan["op"]
-    if op == "files":
-        return files(plan)
     require(len(line) <= 262144, "input")
     package, revision = plan["package"], plan["version"]
     home = Path.home().resolve()
@@ -243,6 +140,10 @@ def main():
         shutil.rmtree(directory)
         return respond("ok")
 
+    if op == "verify":
+        details = lookup()
+        require(plan["entry"] in details["entries"], "entry")
+        plan["integrity"] = details["integrity"]
     locked = json.loads((directory / "package-lock.json").read_bytes())
     require(locked["packages"]["node_modules/" + package]["integrity"] == plan["integrity"], "mismatch")
     module = directory / "node_modules" / package
@@ -251,6 +152,8 @@ def main():
     require(info["name"] == package and info["version"] == revision, "mismatch")
     entry = (module / binaries(info)[plan["entry"]]).resolve()
     require(module in entry.parents and entry.is_file(), "entry")
+    if op == "verify":
+        return respond("ok", integrity=plan["integrity"])
     require(op in ("install", "start"), "input")
     respond("ok")
     if op == "start":

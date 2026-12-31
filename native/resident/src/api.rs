@@ -114,6 +114,8 @@ impl Envelope {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
     Identify {},
+    /// Separate from Identify: this read requires a confirmed managing owner.
+    PhoneActions {},
     PendingLocal {
         address: String,
         after: Option<i64>,
@@ -130,6 +132,9 @@ pub enum Intent {
     PeerDialog {
         target: Target,
         after: Option<chat::Cursor>,
+        focus: Option<(i64, i64)>,
+        #[serde(default)]
+        owner_notes: bool,
     },
     Commission {
         target: Target,
@@ -412,6 +417,18 @@ pub enum Intent {
         after: Option<chat::Cursor>,
         limit: usize,
     },
+    MediaRules {
+        target: Target,
+    },
+    TranslateMessage {
+        target: Target,
+        input: chat::Translate,
+    },
+    SetMediaRules {
+        target: Target,
+        revision: i64,
+        rules: chat::MediaRules,
+    },
     LocateTurn {
         target: Target,
         seq: i64,
@@ -580,6 +597,11 @@ pub enum Intent {
         operation: String,
         receipt: String,
     },
+    EndUnconfirmedModel {
+        target: Target,
+        run: i64,
+        operation: String,
+    },
     Notices {
         foreground: bool,
     },
@@ -691,6 +713,12 @@ pub enum Intent {
         announcement: Option<String>,
         members: Vec<Target>,
         moderated: bool,
+    },
+    PairedGroup {
+        request: String,
+        title: String,
+        announcement: String,
+        members: Vec<Target>,
     },
     SendGroup {
         room: i64,
@@ -1021,7 +1049,12 @@ impl Intent {
         use dalapp_kernel::resources::WorkspaceAction as W;
         match self {
             CommissionState { revoke, .. } => Some(!revoke),
-            PeerDialog { .. }
+            PhoneActions {}
+            | PeerDialog { .. }
+            | FindMessages {
+                scope: channels::JournalScope::Private { .. },
+                ..
+            }
             | Lookup { origin: None, .. }
             | CommissionReceipt { .. }
             | WorkList { .. }
@@ -1046,12 +1079,14 @@ impl Intent {
             | Download { .. }
             | Contacts { .. }
             | Profile { .. }
+            | MediaRules { .. }
             | Models { .. }
             | ProviderCatalog {}
             | ServiceDefinition { .. }
             | Skills { .. }
             | Skill { .. }
             | ProjectPermissions { .. }
+            | TaskOptions {}
             | Plans { .. }
             | PlanRuns { .. }
             | Resources {
@@ -1068,9 +1103,12 @@ impl Intent {
                 W::Quote { .. } => None,
             },
             Send { base: None, .. }
+            | TranslateMessage { .. }
             | Commission { .. }
             | ContinueWork { .. }
             | CreateGroup { .. }
+            | PairedGroup { .. }
+            | UpdateGroup { .. }
             | SendGroup { .. }
             | Post { .. }
             | SetOwnerProfile { .. }
@@ -1085,6 +1123,7 @@ impl Intent {
             }
             | Create { .. }
             | SetProfile { .. }
+            | SetMediaRules { .. }
             | DeleteContact { .. }
             | ChoosePreset { .. }
             | EnableSkill { .. }
@@ -1093,6 +1132,15 @@ impl Intent {
             | Project { .. }
             | Receive { .. }
             | UploadText { .. }
+            | SavePlan {
+                edit:
+                    channels::PlanEdit {
+                        previous: None,
+                        assignment: channels::Assignment::Assistant { .. },
+                        ..
+                    },
+            }
+            | DeletePlan { .. }
             | Pause { .. }
             | ResumePlan { .. } => Some(false),
             _ => None,
@@ -1240,6 +1288,7 @@ impl Core {
         // work or free a lane need to wake it.
         let result = match intent {
             Identify {} => return Ok(json!({"home":self.id,"protocol":PROTOCOL})),
+            PhoneActions {} => return Ok(json!({"home":self.id})),
             Shutdown {} => return Err(Error::Denied),
             PendingLocal { address, after } => return output(h.pending_local(k, &address, after)?),
             Outbox { address, change } => return output(h.outbox(k, &address, change)?),
@@ -1251,8 +1300,17 @@ impl Core {
                 }
             }
             CompressionPreference {} => return output(h.compression_preference(k)?),
-            PeerDialog { target, after } => {
-                let page = h.history(k, &target, "", after.as_ref(), 8)?;
+            PeerDialog {
+                target,
+                after,
+                focus,
+                owner_notes,
+            } => {
+                let page = match (focus, after) {
+                    (Some((seq, revision)), None) => h.history_at(k, &target, seq, revision)?,
+                    (None, cursor) => h.history(k, &target, "", cursor.as_ref(), 8)?,
+                    _ => return Err(Error::Invalid),
+                };
                 let view = h.composer(k, &target)?;
                 if page.revision != view.history_epoch {
                     return Err(Error::Stale);
@@ -1267,8 +1325,12 @@ impl Core {
                         Some(run) if record.answer.is_none() && !record.has_reply => Some(h.status(k,run)?.phase),
                         _=>None,
                     };
-                    Ok(json!({"seq":record.seq,"run":record.version,"question":record.question,"additions":additions,
-                        "files":files,"phase":phase,"answer":record.answer,"answered":record.has_reply || record.answer.is_some()}))
+                    let mut row=json!({"seq":record.seq,"run":record.version,"question":record.question,"additions":additions,
+                        "files":files,"phase":phase,"answer":record.answer,"answered":record.has_reply || record.answer.is_some()});
+                    if owner_notes {
+                        row["notes"] = h.dialog_notes(k, &target, &record)?;
+                    }
+                    Ok(row)
                 }).collect::<Result<Vec<_>>>()?;
                 return Ok(
                     json!({"records":records,"next":page.next,"selection":view.revision,
@@ -1602,6 +1664,36 @@ impl Core {
                 return output(h.set_owner_profile(k, revision, &body)?);
             }
             Profile { target } => output(h.profile(k, &target)?)?,
+            TranslateMessage { target, input } => {
+                let chosen = self.selected(&target)?;
+                let adapter = self
+                    .models()?
+                    .models
+                    .get(&chosen.service)
+                    .cloned()
+                    .ok_or(Error::Missing)?;
+                let model = (adapter.open)(self.closing.clone());
+                return output(h.translate_message(
+                    k,
+                    &target,
+                    &input,
+                    &chosen,
+                    adapter.revision,
+                    &*model,
+                    &|| self.closing.load(Ordering::Acquire),
+                )?);
+            }
+            MediaRules { target } => {
+                let (revision, rules) = h.media_rules(k, &target)?;
+                return Ok(json!({"revision":revision,"rules":rules}));
+            }
+            SetMediaRules {
+                target,
+                revision,
+                rules,
+            } => {
+                return output(h.set_media_rules(k, &target, revision, rules)?);
+            }
             SetProfile { target, profile } => output(h.set_profile(k, &target, &profile)?)?,
             Send {
                 target,
@@ -2048,6 +2140,15 @@ impl Core {
                 h.reconcile_operation(k, run, &operation, &receipt)?;
                 Value::Null
             }
+            EndUnconfirmedModel {
+                target,
+                run,
+                operation,
+            } => {
+                h.check_run_target(k, run, &target)?;
+                h.end_unconfirmed_model(k, run, &operation)?;
+                Value::Null
+            }
             Notices { foreground } => return output(h.pending_notices(k, foreground)?),
             AcknowledgeNotices {
                 foreground,
@@ -2242,6 +2343,14 @@ impl Core {
             }
             ResumeTask { cursor } => output(h.resume_task(k, &cursor)?)?,
             Group { room } => return output(h.group(k, room)?),
+            PairedGroup {
+                request,
+                title,
+                announcement,
+                members,
+            } => {
+                return output(h.paired_group(k, &request, &title, &announcement, &members)?);
+            }
             CreateGroup {
                 title,
                 announcement,

@@ -1,0 +1,36 @@
+<resources>
+    <string name="share_lan_title">让其他设备使用手机好友</string>
+    <string name="share_lan_intro">仅在同一局域网开放。关闭后对方无法连接，已授权设备仍可在这里撤销。应用重新启动后需手动开启。</string>
+    <string name="share_lan_open">开启访问</string>
+    <string name="share_lan_close">停止访问</string>
+    <string name="share_lan_refresh">刷新</string>
+    <string name="share_lan_invite">邀请设备访问「%1$s」</string>
+    <string name="share_lan_disclosure">收到邀请的设备可以查看这位好友的私聊文字，包括历史消息。发送消息需要你再允许。新邀请将替换上一次未使用的邀请。</string>
+    <string name="share_lan_create">生成邀请</string>
+    <string name="share_lan_letter">长按复制给可信设备，2 分钟内有效，仅能使用一次。对方加入后可在下方管理权限。</string>
+    <string name="share_lan_pending_invite">邀请仍有效。要再次分享，请选择好友重新生成邀请，原邀请将失效。</string>
+    <string name="share_lan_withdraw">取消邀请</string>
+    <string name="share_lan_client">%1$s · 设备尾号 %2$s</string>
+    <string name="share_lan_allow">允许发送</string>
+    <string name="share_lan_limit">改为只读</string>
+    <string name="share_lan_revoke">撤销访问</string>
+    <string name="share_lan_guest">访问受邀好友</string>
+    <string name="share_lan_receive">连接同一局域网，粘贴手机或电脑生成的邀请。</string>
+    <string name="share_lan_paste">粘贴邀请</string>
+    <string name="share_lan_join">接受邀请</string>
+    <string name="share_lan_chat">打开对话</string>
+    <string name="share_lan_forget">移除连接</string>
+    <string name="share_lan_question">提问</string>
+    <string name="share_lan_answer">好友回复</string>
+    <string name="share_lan_read_only">当前只能查看，发送需要对方授权并配置模型。</string>
+    <string name="share_lan_offline">无法连接。请确认双方在同一局域网。若主机手机换了网络，请在那台手机上停止访问后重新开启。</string>
+    <string name="share_lan_changed">网络已变化，访问已停止。请确认当前网络可信，再重新开启访问。</string>
+    <string name="share_lan_busy">正在处理上一项操作，请稍后刷新。</string>
+    <string name="share_lan_denied">邀请已失效或访问被撤销，请联系主人重新邀请。</string>
+    <string name="share_lan_invalid">邀请格式或内容不完整，请重新复制。</string>
+    <string name="share_lan_stale">对话或权限已变化，请刷新后重新核对。</string>
+    <string name="share_lan_unknown">发送结果待确认，未自动重发。请核对发送状态和聊天记录。</string>
+    <string name="share_lan_failed">操作未完成，请核对局域网权限和应用存储后刷新。</string>
+    <string name="share_lan_receipt">查询发送结果</string>
+    <string name="share_lan_checked">已核对记录，停止查询</string>
+</resources>

@@ -3,6 +3,7 @@
 use super::MAX_DOCUMENT_TEXT;
 use dalapp_kernel::{Error, Result};
 use roxmltree::{Document, Node, ParsingOptions};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{Cursor, Read},
@@ -57,13 +58,21 @@ impl Package<'_> {
                 .ok_or(Error::Content)?;
             if !matches!(
                 kind,
-                "officeDocument" | "worksheet" | "sharedStrings" | "slide"
+                "officeDocument" | "worksheet" | "sharedStrings" | "slide" | "chart"
             ) {
                 continue;
             }
             let target = attr(link, "Target")?;
             let path = if let Some(t) = target.strip_prefix('/') {
                 t.to_owned()
+            } else if kind == "chart" && target.starts_with("../") {
+                // Slide chart relationships point to a sibling directory in
+                // the package. Never resolve these as filesystem paths.
+                let (base, _) = parent
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .ok_or(Error::Content)?;
+                format!("{base}/{}", &target[3..])
             } else {
                 format!("{parent}{target}")
             };
@@ -79,6 +88,64 @@ impl Package<'_> {
         }
         Ok(links)
     }
+
+    fn chart_values(&mut self, part: &str, page: Node<'_, '_>) -> Result<String> {
+        let links = self.links(part)?;
+        let mut excerpt = String::new();
+        for chart in page
+            .descendants()
+            .filter(|n| n.has_tag_name("chart"))
+            .take(8)
+        {
+            let id = relation_id(chart)?;
+            let Some((kind, path)) = links.get(id) else {
+                continue;
+            };
+            if kind != "chart" {
+                continue;
+            }
+            let body = self.xml(path)?;
+            let doc = xml(&body)?;
+            if !doc.root_element().has_tag_name("chartSpace") {
+                return Err(Error::Content);
+            }
+            for series in doc.descendants().filter(|n| n.has_tag_name("ser")) {
+                for field in series.children().filter(|n| {
+                    matches!(n.tag_name().name(), "tx" | "cat" | "val" | "xVal" | "yVal")
+                }) {
+                    let mut values = field
+                        .descendants()
+                        .filter(|n| n.has_tag_name("v"))
+                        .filter_map(|n| n.text())
+                        .peekable();
+                    if values.peek().is_none() {
+                        continue;
+                    }
+                    if !excerpt.is_empty() {
+                        excerpt.push('\n');
+                    }
+                    for (i, value) in values.enumerate() {
+                        if i != 0 {
+                            excerpt.push_str(" · ");
+                        }
+                        if excerpt.len() + value.len() > 4096 {
+                            excerpt.push('…');
+                            return Ok(excerpt);
+                        }
+                        excerpt.push_str(value);
+                    }
+                }
+            }
+        }
+        Ok(excerpt)
+    }
+}
+
+fn relation_id<'a>(node: Node<'a, '_>) -> Result<&'a str> {
+    node.attributes()
+        .find(|a| a.name() == "id" && a.namespace().is_some_and(|s| s.ends_with("/relationships")))
+        .map(|a| a.value())
+        .ok_or(Error::Content)
 }
 
 fn xml(data: &str) -> Result<Document<'_>> {
@@ -125,12 +192,20 @@ fn rich_text(node: Node<'_, '_>) -> String {
         .collect()
 }
 
-fn sheet(out: &mut String, root: Node<'_, '_>, strings: &[String]) -> Result<()> {
+fn sheet(
+    out: &mut String,
+    root: Node<'_, '_>,
+    strings: &[String],
+    mut grid: Option<&mut Vec<Value>>,
+    remaining: &mut usize,
+) -> Result<()> {
     let data = root
         .children()
         .find(|n| n.has_tag_name("sheetData"))
         .ok_or(Error::Content)?;
     for row in data.children().filter(|e| e.has_tag_name("row")) {
+        let mut cells = Vec::new();
+        let mut next = 0usize;
         for cell in row.children().filter(|e| e.has_tag_name("c")) {
             let field = |tag: &str| {
                 cell.children()
@@ -142,6 +217,7 @@ fn sheet(out: &mut String, root: Node<'_, '_>, strings: &[String]) -> Result<()>
                 push(out, coord)?;
                 push(out, ": ")?;
             }
+            let start = out.len();
             match cell.attribute("t") {
                 Some("inlineStr") => push(out, &rich_text(cell))?,
                 Some("s") => {
@@ -167,14 +243,116 @@ fn sheet(out: &mut String, root: Node<'_, '_>, strings: &[String]) -> Result<()>
                     }
                 }
             }
+            let col = cell
+                .attribute("r")
+                .map(|name| {
+                    name.bytes()
+                        .take_while(u8::is_ascii_alphabetic)
+                        .take(4)
+                        .fold(0usize, |n, b| {
+                            n * 26 + usize::from(b.to_ascii_uppercase() - b'A' + 1)
+                        })
+                })
+                .and_then(|v| v.checked_sub(1))
+                .unwrap_or(next);
+            if grid.is_some() && col >= next && col < 48 && *remaining > 0 {
+                *remaining -= 1;
+                cells.push(json!([
+                    cell.attribute("r").unwrap_or_default(),
+                    &out[start..],
+                    col - next
+                ]));
+            }
+            next = col + 1;
             push(out, "\t")?;
+        }
+        if let Some(rows) = grid.as_mut()
+            && !cells.is_empty()
+        {
+            rows.push(Value::Array(cells));
+            if rows.len() >= 2000 {
+                grid = None;
+            }
         }
         push(out, "\n")?;
     }
     Ok(())
 }
 
+// Layout hints in the original page coordinate system. Never resolve an
+// external image, linked workbook or remote chart during a preview.
+fn slide(root: Node<'_, '_>, page: Node<'_, '_>, text: &str) -> Value {
+    fn number(node: Node<'_, '_>, attr: &str) -> Option<f64> {
+        node.attribute(attr)?.parse::<i64>().ok().map(|v| v as f64)
+    }
+    let size = root.children().find(|n| n.has_tag_name("sldSz"));
+    let width = size
+        .and_then(|s| number(s, "cx"))
+        .filter(|n| *n > 0.)
+        .unwrap_or(12192000.);
+    let height = size
+        .and_then(|s| number(s, "cy"))
+        .filter(|n| *n > 0.)
+        .unwrap_or(6858000.);
+    let mut boxes = vec![];
+    let mut omitted = 0;
+    let mut outside = 0;
+    for shape in page
+        .descendants()
+        .find(|n| n.has_tag_name("spTree"))
+        .into_iter()
+        .flat_map(|tree| tree.children())
+        .filter(|n| {
+            matches!(
+                n.tag_name().name(),
+                "pic" | "sp" | "graphicFrame" | "grpSp" | "cxnSp"
+            )
+        })
+    {
+        let bounds = || {
+            let matrix = shape.descendants().find(|n| n.has_tag_name("xfrm"))?;
+            let off = matrix.children().find(|n| n.has_tag_name("off"))?;
+            let ext = matrix.children().find(|n| n.has_tag_name("ext"))?;
+            Some((
+                number(off, "x")? / width,
+                number(off, "y")? / height,
+                number(ext, "cx")? / width,
+                number(ext, "cy")? / height,
+            ))
+        };
+        if let Some((x, y, w, h)) =
+            bounds().filter(|(_, _, w, h)| *w > 0. && *h > 0. && boxes.len() < 128)
+        {
+            if x < 0. || y < 0. || x + w > 1. || y + h > 1. {
+                outside += 1;
+            }
+            let kind = if shape.descendants().any(|n| n.has_tag_name("chart")) {
+                "chart"
+            } else if shape.descendants().any(|n| n.has_tag_name("tbl")) {
+                "table"
+            } else {
+                shape.tag_name().name()
+            };
+            let name = shape
+                .descendants()
+                .filter(|n| n.has_tag_name("t"))
+                .filter_map(|n| n.text())
+                .flat_map(str::chars)
+                .take(180)
+                .collect::<String>();
+            boxes.push(json!({"x":x,"y":y,"w":w,"h":h,"kind":kind,"name":name}));
+        } else {
+            omitted += 1;
+        }
+    }
+    json!({"text":text,"ratio":(width/height).clamp(0.3,4.),"boxes":boxes,"outside":outside,"omitted":omitted})
+}
+
 pub(super) fn extract(bytes: &[u8]) -> Result<String> {
+    read(bytes, None)
+}
+
+pub(super) fn read(bytes: &[u8], mut preview: Option<&mut Vec<Value>>) -> Result<String> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| Error::Content)?;
     if zip.len() > 4096 {
         return Err(Error::Budget);
@@ -209,16 +387,30 @@ pub(super) fn extract(bytes: &[u8]) -> Result<String> {
     let doc = xml(&data)?;
     let root = doc.root_element();
     let mut out = String::new();
+    // Bound Android view metadata across the entire workbook, separately
+    // from the original full-text budget.
+    let mut cell_budget = 16000;
     let kind = content
         .strip_prefix("application/vnd.openxmlformats-officedocument.")
         .ok_or(Error::Format)?;
     if kind == "wordprocessingml.document.main+xml" && root.has_tag_name("document") {
-        paragraphs(
-            &mut out,
-            root.children()
-                .find(|n| n.has_tag_name("body"))
-                .ok_or(Error::Content)?,
-        )?;
+        let body = root
+            .children()
+            .find(|n| n.has_tag_name("body"))
+            .ok_or(Error::Content)?;
+        paragraphs(&mut out, body)?;
+        if let Some(pages) = preview.as_mut() {
+            let mut start = 0;
+            for (i, (offset, _)) in out.char_indices().enumerate() {
+                if i > 0 && i % 4096 == 0 {
+                    pages.push(json!({"text":&out[start..offset]}));
+                    start = offset;
+                }
+            }
+            if start > 0 {
+                pages.push(json!({"text":&out[start..]}));
+            }
+        }
     } else {
         let (section, tag, relation) = match kind {
             "spreadsheetml.sheet.main+xml" if root.has_tag_name("workbook") => {
@@ -249,13 +441,7 @@ pub(super) fn extract(bytes: &[u8]) -> Result<String> {
             .find(|n| n.has_tag_name(section))
             .ok_or(Error::Content)?;
         for item in list.children().filter(|n| n.has_tag_name(tag)) {
-            let key = item
-                .attributes()
-                .find(|a| {
-                    a.name() == "id" && a.namespace().is_some_and(|s| s.ends_with("/relationships"))
-                })
-                .ok_or(Error::Content)?
-                .value();
+            let key = relation_id(item)?;
             let (_, part) = links
                 .get(key)
                 .filter(|(ty, _)| ty == relation)
@@ -266,16 +452,37 @@ pub(super) fn extract(bytes: &[u8]) -> Result<String> {
             if relation == "worksheet" && current.has_tag_name("worksheet") {
                 push(&mut out, attr(item, "name")?)?;
                 push(&mut out, "\n")?;
-                sheet(&mut out, current, &strings)?;
+                let mut rows = Vec::new();
+                sheet(
+                    &mut out,
+                    current,
+                    &strings,
+                    preview.as_ref().map(|_| &mut rows),
+                    &mut cell_budget,
+                )?;
+                if let Some(pages) = preview.as_mut() {
+                    pages.push(json!({"name":attr(item, "name")?, "rows":rows}));
+                }
             } else if relation == "slide" && current.has_tag_name("sld") {
+                let start = out.len();
                 paragraphs(&mut out, current)?;
+                if let Some(pages) = preview.as_mut() {
+                    let mut page = slide(root, current, &out[start..]);
+                    if current.descendants().any(|n| n.has_tag_name("chart")) {
+                        page["charts"] = match pkg.chart_values(part, current) {
+                            Ok(values) => json!(values),
+                            Err(_) => Value::Null,
+                        };
+                    }
+                    pages.push(page);
+                }
             } else {
                 return Err(Error::Content);
             }
             push(&mut out, "\n")?;
         }
     }
-    if out.trim().is_empty() {
+    if out.trim().is_empty() && preview.as_ref().is_none_or(|p| p.is_empty()) {
         return Err(Error::Content);
     }
     Ok(out)

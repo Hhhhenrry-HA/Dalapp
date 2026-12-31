@@ -11,8 +11,8 @@ pub(crate) mod attachments;
 mod catalog;
 mod diagnostics;
 mod effects;
-pub use effects::{Operation, Outcome, PendingReceipt};
 pub(crate) use effects::{OPTIONAL_SUMMARY, register_unknown, valid_receipt};
+pub use effects::{Operation, Outcome, PendingReceipt};
 pub(crate) use runner::{bind_resources, check_resources};
 pub(crate) mod input;
 pub use input::{Addition, Input};
@@ -24,8 +24,8 @@ mod runner;
 pub use runner::{Progress, Runtime};
 mod consolidation;
 mod idle;
-pub use idle::IdleJob;
 pub(crate) use idle::IDLE_PATTERN;
+pub use idle::IdleJob;
 mod context;
 mod retention;
 #[cfg(test)]
@@ -35,27 +35,31 @@ pub(crate) use context::{NextRequest, cost, framed, measure};
 mod compact;
 pub(crate) use compact::inherit as inherit_compaction;
 pub use compact::{CompactionChoice, Policy as CompactionPolicy};
-pub(crate) use compact::{preference, threshold};
 pub(crate) use compact::{CompactionGuard, numbered, original};
-pub(crate) use prompt::persona;
+pub(crate) use compact::{preference, threshold};
 pub use consolidation::{MemoryChangeDetail, MemoryChanges, MemoryJob};
+pub(crate) use prompt::persona;
+pub(crate) mod media;
 mod profile;
+pub use media::MediaRules;
 mod prompt;
 pub use profile::{ContactVoice, OwnerProfile, Profile};
 pub(crate) use profile::{ProfileChange, contact_voice, valid_display_name};
 mod history;
 mod timeline;
+mod translate;
 pub use history::{Cursor, Page, Record};
 pub(crate) use history::{batch_messages, page as history_page, refused_pair, turn_usage_from};
 pub(crate) use timeline::project as project_turn;
 pub use timeline::{Checkpoint, Line, Timeline, Transcript};
+pub use translate::{Translate, Translation};
 mod question;
 pub use question::Seen;
 pub(crate) use question::invalidate;
 mod services;
 pub use services::{
-    is_deepseek,
     Composer, ModelRecord, Preset, ReasoningEffort, Selection, Service, Settings, Temperature,
+    is_deepseek,
 };
 pub(crate) use services::{bind_turn, bind_turn_model, conditions, selection};
 

@@ -527,6 +527,13 @@ pub(super) fn request(
             current.browser.clone().ok_or(Code::Denied)?,
         )
     };
+    if req["action"] == "release_route" {
+        // Only the owner-operated Android installer can use this platform bridge.
+        let route = network
+            .proxy("https://github.com/", None, &Arc::default())
+            .map_err(|_| Code::Unavailable)?;
+        return super::output(env, json!({"route":route}).to_string().as_bytes());
+    }
     let http = transport(env, channel, Some(network.clone()))?;
     let state = network.change(env, &req, vault, codec, http, &browser)?;
     super::output(env, &serde_json::to_vec(&state).map_err(|_| Code::Invalid)?)

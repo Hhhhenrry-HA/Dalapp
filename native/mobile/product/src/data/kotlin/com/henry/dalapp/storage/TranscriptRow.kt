@@ -48,6 +48,11 @@ data class TokenUsage(
 data class ReplyRecovery(val receipts: Int, val hasPrefix: Boolean = false)
 
 @Serializable
+data class MessageTranslation(
+    val outcome: String, val text: String?, val status: Int?, val detail: String?,
+)
+
+@Serializable
 data class AgentMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: MessageRole,
@@ -63,7 +68,8 @@ data class AgentMessage(
     val createdAt: Long = System.currentTimeMillis(),
     val isError: Boolean = false,
     val isStreaming: Boolean = false,
-    val translation: String? = null,
+    val translateKey: String? = null,
+    val translation: MessageTranslation? = null,
     val recovery: ReplyRecovery? = null,
     val forwarded: Boolean = false,
 )

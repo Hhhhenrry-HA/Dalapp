@@ -42,6 +42,7 @@ private enum class EditGroup { TITLE, ADD, CLEAR, DELETE }
 @Composable
 internal fun GroupDetailsScreen(
     profile: GroupProfile,
+    memberCount: Int,
     candidates: List<GroupCandidate>,
     editable: Boolean,
     managing: Boolean,
@@ -91,7 +92,7 @@ internal fun GroupDetailsScreen(
                     Text(error, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
                 }
                 preferences()
-                SectionCard(profile.title, stringResource(R.string.group_member_count, profile.members.size)) {
+                SectionCard(profile.title, stringResource(R.string.group_member_count, memberCount)) {
                     GroupDetailRow(stringResource(R.string.group_title), profile.title, editable, R.string.group_edit_action) { action = EditGroup.TITLE.name }
                     val announcement = profile.announcement.takeUnless { it.isBlank() } ?: stringResource(R.string.group_not_set)
                     GroupDetailRow(stringResource(R.string.group_announcement), announcement) { notice = true }

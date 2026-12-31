@@ -105,7 +105,9 @@ impl Home {
         let mut stmt=state.db.prepare(
             "SELECT coalesce(l.op,l.memory_id),l.created,l.service,l.model,l.status,l.duration,
             coalesce(l.usage,o.summary_usage),coalesce(o.outcome,l.memory_outcome),coalesce(o.kind,'memory'),l.provider_error,o.summary_rejection
-            FROM request_log l LEFT JOIN chat_operations o ON o.id=l.op ORDER BY l.rowid DESC")?;
+            FROM request_log l LEFT JOIN chat_operations o ON o.id=l.op
+            UNION ALL SELECT operation,created,service,model,status,duration,usage,outcome,'translation',detail,NULL
+            FROM chat_translations WHERE created IS NOT NULL ORDER BY 2 DESC LIMIT 200")?;
         let mut rows = stmt.query([])?;
         let (mut input, mut output, mut cached, mut eligible) = (0u64, 0u64, 0u64, 0u64);
         let mut logs = vec![];
@@ -134,7 +136,7 @@ impl Home {
                 "service":r.get::<_,String>(2)?,"model":r.get::<_,String>(3)?,
                 "statusCode":r.get::<_,Option<u16>>(4)?,"durationMs":r.get::<_,Option<i64>>(5)?,
                 "usage":counts,"outcome":r.get::<_,String>(7)?,"summary":r.get::<_,String>(8)?=="summary",
-                "memory":r.get::<_,String>(8)?=="memory",
+                "memory":r.get::<_,String>(8)?=="memory","translation":r.get::<_,String>(8)?=="translation",
                 "error":r.get::<_,Option<String>>(9)?,"rejection":r.get::<_,Option<String>>(10)?}));
         }
         Ok(
@@ -144,9 +146,16 @@ impl Home {
         )
     }
     pub fn clear_diagnostics(&self, owner: &Credential) -> Result<()> {
-        let state = self.state()?;
+        let mut state = self.state()?;
         Grant::owner(&state.db, owner)?;
-        state.db.execute("DELETE FROM request_log", [])?;
+        let tx = state.db.transaction()?;
+        tx.execute("DELETE FROM request_log", [])?;
+        tx.execute(
+            "UPDATE chat_translations SET service=NULL,model=NULL,created=NULL,detail=NULL,
+            status=NULL,duration=NULL,usage=NULL WHERE created IS NOT NULL",
+            [],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 }

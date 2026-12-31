@@ -95,6 +95,59 @@ private fun ToolHistoryHeader(rounds: Int, expanded: Boolean, onToggle: () -> Un
     }
 }
 
+internal fun toolTitle(name: String) = when (name) {
+    TASK_PLAN -> R.string.plan_update
+    "history_search" -> R.string.history_tool_search
+    "history_read" -> R.string.history_tool_read
+    "file_list" -> R.string.tool_list_dir
+    "file_find" -> R.string.tool_glob
+    "file_search" -> R.string.tool_grep
+    "file_read" -> R.string.tool_read
+    "file_write" -> R.string.tool_write
+    "file_edit" -> R.string.review_file_edit
+    "file_delete" -> R.string.review_file_remove
+    "file_inspect" -> R.string.review_file_inspect
+    "read_turn_attachment" -> R.string.tool_read_attachment
+    "import_attachment" -> R.string.tool_import_attachment
+    "render_office" -> R.string.review_render_office
+    "memory_search" -> R.string.memory_search
+    "memory_create" -> R.string.memory_new
+    "memory_save" -> R.string.review_memory_save
+    "memory_delete" -> R.string.review_memory_delete
+    "skill_search" -> R.string.review_skill_search
+    "skill_read" -> R.string.tool_skill_read
+    "skill_save" -> R.string.tool_skill_save
+    "skill_delete" -> R.string.review_skill_remove
+    "update_profile" -> R.string.tool_update_profile
+    "web_search" -> R.string.tool_web_search
+    "web_fetch" -> R.string.tool_web_fetch
+    "web_read_more" -> R.string.tool_web_read_more
+    "retrieve" -> R.string.review_retrieve
+    "browser_open" -> R.string.tool_browser_open
+    "browser_read" -> R.string.tool_browser_read
+    "browser_act" -> R.string.tool_browser_act
+    "browser_capture" -> R.string.tool_browser_capture
+    "browser_evaluate" -> R.string.tool_browser_evaluate
+    "browser_files" -> R.string.tool_browser_files
+    "browser_close" -> R.string.tool_browser_close
+    "generate_image" -> R.string.tool_image_generate
+    "generate_speech" -> R.string.tool_generate_speech
+    "generate_audio" -> R.string.review_generate_audio
+    "generate_video" -> R.string.review_generate_video
+    "command" -> R.string.tool_shell
+    "read_work_requirements" -> R.string.tool_deliver_read_requirements
+    "request_approval" -> R.string.tool_deliver_request_approval
+    "deliver_response" -> R.string.tool_deliver_response
+    "release_reply" -> R.string.tool_present
+    "report_task_result" -> R.string.review_task_report
+    "address_group_reply" -> R.string.review_group_reply
+    "delegate_task" -> R.string.assistant_delegate_action
+    "delegate_remote" -> R.string.review_delegate_remote
+    "remote_result", "delegation_status" -> R.string.assistant_delegate_status_action
+    "cancel_delegation_followups" -> R.string.review_delegate_cancel
+    else -> if (name.startsWith("mcp_")) R.string.tool_mcp else R.string.tool_other
+}
+
 @Composable
 internal fun ToolHistory(row: Bubble, menu: (@Composable () -> Unit)?) {
     var expanded by rememberSaveable(row.message.id) { mutableStateOf(false) }
@@ -135,21 +188,17 @@ internal fun ToolHistory(row: Bubble, menu: (@Composable () -> Unit)?) {
                             ) {
                                 Icon(
                                     icon,
-                                    if (shell == null) stringResource(status) else null,
+                                    null,
                                     Modifier.size(18.dp),
                                     tint = if (alert) colors.error else colors.primary
                                 )
-                                Text(if (shell != null) stringResource(
-                                    R.string.tool_action_status, stringResource(shell.title), stringResource(status)
-                                ) else when (call.name) {
-                                    "history_search" -> stringResource(R.string.history_tool_search)
-                                    "history_read" -> stringResource(R.string.history_tool_read)
-                                    else -> call.name
-                                }, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                Text(stringResource(R.string.tool_action_status,
+                                    stringResource(shell?.title ?: toolTitle(call.name)), stringResource(status)),
+                                    Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                                 Icon(if (details) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
                             }
                             if (details) {
-                                if (shell != null) ShellDetails(shell, call, result) else RawToolData(call, result)
+                                ToolDetails(call, result, shell)
                                 Spacer(Modifier.height(8.dp))
                             }
                         }
@@ -163,8 +212,33 @@ internal fun ToolHistory(row: Bubble, menu: (@Composable () -> Unit)?) {
 
 @Composable
 internal fun RawToolData(call: ToolCall, result: AgentMessage) {
+    Text(call.name, style = MaterialTheme.typography.titleSmall)
     Text(stringResource(R.string.tool_arguments), style = MaterialTheme.typography.labelMedium)
-    SelectionContainer { Text(call.argumentsJson, style = MaterialTheme.typography.bodySmall) }
+    ReceiptText(call.argumentsJson)
     Text(stringResource(R.string.tool_result), style = MaterialTheme.typography.labelMedium)
-    SelectionContainer { Text(result.content, style = MaterialTheme.typography.bodySmall) }
+    ReceiptText(result.content)
+}
+
+// Keep a large file or raw receipt readable without laying out the entire
+// document as a single Android paragraph inside the conversation row.
+@Composable
+internal fun ReceiptText(text: String) {
+    @Composable fun Part(value: String) {
+        SelectionContainer { Text(value, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
+    }
+    if (text.length <= 2048) return Part(text)
+    val pages = remember(text) {
+        buildList {
+            var start = 0
+            while (start < text.length) {
+                var end = minOf(start + 2048, text.length)
+                if (end < text.length && text[end - 1].isHighSurrogate()) end--
+                add(start until end)
+                start = end
+            }
+        }
+    }
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+        items(pages) { range -> Part(text.substring(range)) }
+    }
 }

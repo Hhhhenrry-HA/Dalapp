@@ -3,7 +3,8 @@
     <string name="remote_files_note">浏览这台服务器上的文件。手动操作只用当前账号，好友权限保持不变。</string>
     <string name="remote_files_unknown">未收到完整结果。若刚才保存或新建了文件，请先核对服务器上的内容。</string>
     <string name="remote_files_busy">服务器正忙，请稍后再试。</string>
-    <string name="remote_files_runtime">请检查服务器上是否有 Linux 和 Python 3.8 或更高版本。</string>
+    <string name="remote_files_sftp">已登录，但服务器没有打开文件通道。请确认这个账号可使用 SFTP。</string>
+    <string name="remote_files_unsupported">服务器不支持安全替换原件。请另存一份。</string>
     <string name="remote_files_changed">文件或连接已变更。请保留修改，重新打开核对，或另存一份。</string>
     <string name="remote_files_invalid">请填写文件名，不能包含斜杠或换行。</string>
     <string name="remote_files_text">仅能打开 UTF-8 文本文件。</string>

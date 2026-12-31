@@ -129,6 +129,98 @@ fn wire(req: &Request) -> String {
     serde_json::to_string(req).unwrap()
 }
 
+// A gateway can return reasoning even without a preset switch. Losing the
+// completed reply here would make the owner pay for the same question twice.
+#[test]
+fn unsolicited_reasoning_keeps_the_answer_and_its_usage_on_reopen() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    let Receipt::Admitted { run } = h.submit(
+        &k,
+        &Submission {
+            target: t.clone(),
+            request: "once".into(),
+            text: RULE.into(),
+            base: None,
+        },
+    )?
+    else {
+        return Err(Error::Denied);
+    };
+    let sends = Cell::new(0);
+    let model = dalapp_probe::openai::ChatCompletions::new(|_, _| {
+        sends.set(sends.get() + 1);
+        Ok(concat!(
+            "data: {\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"思考\"}}]}\n\n",
+            "data: {\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"答复\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n"
+        ).as_bytes())
+    });
+    assert_eq!(
+        h.converse(run, &Runtime::new("local", &model))?,
+        Phase::Answered
+    );
+    assert_eq!(sends.get(), 1);
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    assert_eq!(h.operations(&k, run)?.len(), 1);
+    assert_eq!(
+        h.status(&k, run)?.usage.and_then(|u| u.counts.output),
+        Some(4)
+    );
+    let page = h.timeline(&k, &t, "", None, 1)?;
+    assert!(matches!(&page.turns[0].lines[1].message,
+        Message::Assistant{text, reasoning:Some(why), ..} if text == "答复" && why == "思考"));
+    Ok(())
+}
+
+// Selecting a single line must not upload the rest of the thread. A lost
+// receipt and an already paid translation must both survive a restart.
+#[test]
+fn translation_is_one_line_only_and_never_replays_a_paid_or_uncertain_step() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    turn(&h, &k, &t, "source", RULE, FIRST)?;
+    let selected = h.model_selection(&k, &t)?.1.ok_or(Error::Missing)?;
+    let page = h.timeline(&k, &t, "", None, 1)?;
+    let line = |key: &str| Translate {
+        seq: page.turns[0].seq,
+        version: page.turns[0].version,
+        selection: selected.revision,
+        line: key.into(),
+    };
+    let calls = Cell::new(0);
+    let translator = Model(|req: &Request| {
+        calls.set(calls.get() + 1);
+        assert!(req.tools.is_empty());
+        if calls.get() == 1 {
+            assert_eq!(req.messages, vec![Message::User(FIRST.into())]);
+            Ok(answer("only-local-translation"))
+        } else {
+            assert_eq!(req.messages, vec![Message::User(RULE.into())]);
+            Err(Error::Unconfirmed)
+        }
+    });
+    for key in ["answer", "question"] {
+        h.translate_message(&k, &t, &line(key), &selected, 1, &translator, &|| false)?;
+    }
+    h.clear_diagnostics(&k)?;
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    for key in ["question", "answer"] {
+        h.translate_message(&k, &t, &line(key), &selected, 1, &translator, &|| false)?;
+    }
+    assert_eq!(calls.get(), 2);
+    let open = serde_json::to_value(h.timeline(&k, &t, "", None, 1)?).unwrap();
+    let lines = &open["turns"][0]["lines"];
+    assert_eq!(lines[0]["translation"]["outcome"], "unknown");
+    assert_eq!(lines[1]["translation"]["text"], "only-local-translation");
+    let req = turn(&h, &k, &t, "next", LATEST, "next-answer")?;
+    assert!(!wire(&req).contains("only-local-translation"));
+    Ok(())
+}
+
 // A full request must fit the chosen input budget; an oversized owner-only
 // request must never be charged, and cannot erase an earlier agreement.
 #[test]

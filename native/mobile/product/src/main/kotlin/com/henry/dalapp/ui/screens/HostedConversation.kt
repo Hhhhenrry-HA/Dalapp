@@ -143,9 +143,10 @@ internal fun HostedConversation(mail: FriendMail, address: String, back: () -> U
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(),
         contentAlignment = Alignment.TopCenter) {
         val height = chatComposerHeight(maxHeight, false)
+        val headerPadding = chatHeaderPadding(maxHeight < 440.dp)
         Column(Modifier.fillMaxHeight().padding(horizontal = DalappSpacing.Page)
             .widthIn(max = DalappSpacing.ContentMaxWidth).fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().padding(vertical = chatHeaderPadding(maxHeight < 440.dp)),
+            Row(Modifier.fillMaxWidth().padding(vertical = headerPadding),
                 horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 ChatBackButton(back, 0)
                 AssistantChatHeading(row.name, presence, Modifier.weight(1f), profile)

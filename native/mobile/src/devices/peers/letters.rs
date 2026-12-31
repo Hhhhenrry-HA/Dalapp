@@ -266,7 +266,7 @@ pub(in crate::devices) fn retire(
     Ok(())
 }
 
-pub(super) fn refresh(link: &mut Link<'_, '_, '_>) -> Flow {
+pub(super) fn refresh(link: &mut Link<'_, '_, '_, '_>) -> Flow {
     if !matches!(&link.destination, Destination::Ssh(_)) {
         return Err(Error::Denied.into());
     }
@@ -296,7 +296,7 @@ pub(super) fn refresh(link: &mut Link<'_, '_, '_>) -> Flow {
     Ok(Value::Null)
 }
 
-fn page(link: &mut Link<'_, '_, '_>, target: &Value) -> Flow {
+fn page(link: &mut Link<'_, '_, '_, '_>, target: &Value) -> Flow {
     let page = link.call(
         true,
         json!({"action":"peer_dialog","owner_notes":true,"target":target}),
@@ -313,7 +313,7 @@ fn page(link: &mut Link<'_, '_, '_>, target: &Value) -> Flow {
 }
 
 fn update<T>(
-    link: &mut Link<'_, '_, '_>,
+    link: &mut Link<'_, '_, '_, '_>,
     key: &str,
     edit: impl FnOnce(&mut Mail) -> Result<T>,
 ) -> Result<T> {
@@ -395,7 +395,7 @@ impl Mail {
     }
 }
 
-pub(super) fn sync(link: &mut Link<'_, '_, '_>, data: &Value) -> Flow {
+pub(super) fn sync(link: &mut Link<'_, '_, '_, '_>, data: &Value) -> Flow {
     let target = &data["target"];
     if !matches!(&link.destination, Destination::Ssh(_))
         || !link

@@ -82,7 +82,7 @@ internal fun HostedConversation(mail: FriendMail, address: String, back: () -> U
                 scroll.scrollToItem(0)
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
-                writeError = if (failure.bindingCode() == "budget") R.string.friend_full else R.string.friend_save_failed
+                writeError = if (failure.bindingCode() == "budget") R.string.friend_full else R.string.friend_mail_save_failed
             } finally { saving = false }
         }
     }

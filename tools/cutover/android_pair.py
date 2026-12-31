@@ -410,6 +410,7 @@ def diagnostic(root, old):
         print(handover(package, root, old))
     except Exception:
         base = "/data/user/0/com.henry.dalapp/no_backup/dalapp-mobile"
+        print(shell("cat", base + "/synthetic-failure.txt", base + "/synthetic-stage.txt", "||", "true"))
         print(shell("ls", "-ld", "/data/user/0", "/data/data"))
         print(shell("realpath", base))
         copies = shell("ls", "-d", base + "/backup-v37-*").splitlines()

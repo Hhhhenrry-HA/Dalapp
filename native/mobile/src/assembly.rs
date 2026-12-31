@@ -1035,7 +1035,13 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_upgrade37(
             &root,
             &owner,
         )
-        .map_err(Code::from)?;
+        .map_err(|e| {
+            let _ = std::fs::write(
+                root.parent().unwrap().join("synthetic-failure.txt"),
+                format!("fixture error: {e:?}"),
+            );
+            Code::from(e)
+        })?;
         super::output(
             env,
             &serde_json::to_vec(&report).map_err(|_| Code::Storage)?,

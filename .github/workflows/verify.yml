@@ -444,7 +444,7 @@ jobs:
   diagnose-android:
     if: inputs.target == 'android-handover'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: read
@@ -503,12 +503,30 @@ jobs:
             expected=$(jq -er .upgrade_apk <<< "$DALAPP_MOBILE_REPORT")
             [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
             echo "$expected  ${upgrades[0]}" | sha256sum --check
+            ndk=$(jq -er .Ndk gradle/android-targets.json)
+            bin="$ANDROID_HOME/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            if [[ ! -x "$bin/llvm-ar" ]]; then "$sdk/sdkmanager" --install "ndk;$ndk"; fi
+            export CC_x86_64_linux_android="$bin/x86_64-linux-android26-clang"
+            export AR_x86_64_linux_android="$bin/llvm-ar"
+            export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+            export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384'
+            export CARGO_PROFILE_DEV_DEBUG=0
+            rustup target add x86_64-linux-android
+            cargo build --manifest-path native/Cargo.toml --locked --target x86_64-linux-android -p dalapp-mobile
+            mkdir -p "$RUNNER_TEMP/probe/lib/x86_64"
+            cp native/target/x86_64-linux-android/debug/libdalapp_mobile.so "$RUNNER_TEMP/probe/lib/x86_64/"
+            cp "${upgrades[0]}" "$RUNNER_TEMP/probe/fixture.apk"
+            pushd "$RUNNER_TEMP/probe"
+            zip -0 fixture.apk lib/x86_64/libdalapp_mobile.so
+            popd
+            upgrades[0]="$RUNNER_TEMP/upgrade/probe.apk"
+            "$ANDROID_HOME/build-tools/$tools/zipalign" -P 16 4 "$RUNNER_TEMP/probe/fixture.apk" "${upgrades[0]}"
             for source in "$RUNNER_TEMP/previous.apk" "${upgrades[0]}"; do
               "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$source.guest.apk" "$source"
               "$signer" verify "$source.guest.apk"
             done
           fi
-      - name: Reproduce upgrade on the exact APK in a disposable emulator
+      - name: Trace upgrade on a synthetic APK copy in a disposable emulator
         env:
           DALAPP_VERIFY_TARGET: android-handover
           DALAPP_PRODUCT_SHA: 0b99721178f17d8406bc3e96651d0421df6e4df4
@@ -527,13 +545,6 @@ jobs:
         run: |
           tail -n 45 "$RUNNER_TEMP/guest.log" || true
           tail -n 60 "$RUNNER_TEMP/crashes.log" || true
-
-      - name: Read the original Android database on a clean Linux host
-        if: failure()
-        env:
-          ROOM_FIXTURE: ${{ runner.temp }}/oldroom
-          RUST_BACKTRACE: "1"
-        run: cargo test --manifest-path native/Cargo.toml --locked -p dalapp-kernel --lib inspect_room_fixture_38 -- --nocapture
 
   joint:
     if: >-

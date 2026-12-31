@@ -139,22 +139,32 @@ pub fn migrate(mut source: Source<'_>, root: &Path, owner: &Credential) -> Resul
     let home = Home::create(&staging, owner)?;
     let identity = home.identity(owner)?.to_owned();
     let mut report = Report::default();
+    let progress = |name: &str| {
+        let _ = fs::write(
+            parent.join("synthetic-stage.txt"),
+            format!("fixture stage: {name}"),
+        );
+    };
+    progress("services");
     if let Source::Android { stage, .. } = &mut source {
         let service = scratch.join("dalapp-services.db");
         if snapshot::present(&service)? {
             let models = database(&service, 1, 0)?;
+            progress("profiles");
             models::profiles(&models, &home, owner, *stage)?;
         }
     }
     {
         let mut state = home.state()?;
         let tx = state.db.transaction()?;
+        progress("records");
         match &source {
             Source::Android { .. } => records::phone(&scratch, &tx, &mut report)?,
             Source::Host(_) => records::host(&scratch.join("server"), &tx, &mut report)?,
         }
         tx.commit()?;
     }
+    progress("groups");
     let mut drafts = Vec::new();
     if let Source::Android { .. } = &source
         && snapshot::present(&scratch.join("dalapp.db"))?
@@ -170,6 +180,7 @@ pub fn migrate(mut source: Source<'_>, root: &Path, owner: &Credential) -> Resul
         drafts = groups::drafts(&old, &home, owner, &scratch, &rooms)?;
         report.drafts = drafts.len() as i64;
     }
+    progress("receipt");
     let written = receipt(&home.state()?.db)?;
     drop(home);
     let reopened = Home::open_expected(&staging, owner, Some(&identity))?;

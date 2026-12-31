@@ -129,7 +129,7 @@ def accept():
                 and phone["msi"]["sha256"] == digest(msi), "missing or different original installation")
     else:
         phone = json.loads(os.environ["DALAPP_MOBILE_REPORT"])
-    require(sample["commit"] == (phone["commit"] if recheck else os.environ["GITHUB_SHA"])
+    require(sample["commit"] == os.environ["DALAPP_FIXTURE_SHA"]
             and sample["manifest"] == os.environ["DALAPP_LINUX_MANIFEST"]
             and sample["frontend"] == phone["frontend"]
             and receipt["archive_sha256"] == digest(packet) == phone["archive_sha256"],
@@ -195,7 +195,8 @@ def accept():
         installed(msi, False)
     original_untouched()
 
-    report = {"commit": sample["commit"], "linux_manifest": sample["manifest"],
+    report = {"commit": phone["commit"] if recheck else os.environ["GITHUB_SHA"],
+              "fixture_sha": sample["commit"], "linux_manifest": sample["manifest"],
               "legacy_marker_intact": True,
               "frontend": info["frontend"], "protocol": info["protocol"], "images": images,
               "archive_sha256": digest(packet), "inspection": os.environ["GITHUB_SHA"],

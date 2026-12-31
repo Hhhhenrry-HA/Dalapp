@@ -78,6 +78,18 @@ fn visit(source: &Path, relative: &Path, dest: Option<&Path>, index: &mut Index)
         }
         for entry in fs::read_dir(source)? {
             let item = entry?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                // A stopped v37 host can leave its Unix listener behind.
+                // Only the reserved socket is ephemeral, never a regular file.
+                if relative == Path::new("server")
+                    && item.file_name() == "api.sock"
+                    && item.file_type()?.is_socket()
+                {
+                    continue;
+                }
+            }
             visit(&item.path(), &relative.join(item.file_name()), dest, index)?;
         }
         if let Some(ref dir) = out {

@@ -54,7 +54,10 @@ def inspect(user, secret, probe=True):
               "generation": generation, "slot": token, "pending": plan is not None,
               "switch": plan["next"] if plan else None, "rollback": bool(plan and plan["old"])}
     if not home:
-        result["legacy"] = hostctl.legacy_id(user) if hostctl.previous(user) else ""
+        if hostctl.previous(user):
+            result.update(hostctl.legacy_directory(user))
+        else:
+            result["legacy"] = ""
     if token and authorized and not plan and probe:
         state = system.managed_state(unit)
         result.update(manifest=layout.SLOT.fullmatch(token)[1], active=False,
@@ -168,7 +171,7 @@ def binding(user, view, data):
     return pending
 
 
-def execute(user, req, view, payload):
+def execute(user, req, view, payload, transfer=None):
     action, secret = req["method"], req.get("secret")
     home = view["home"]
     if action == "inspect":
@@ -195,7 +198,10 @@ def execute(user, req, view, payload):
             verifier(secret)
             legacy = view.get("legacy", "")
             r.require((req.get("legacy") or "") == legacy, "CHANGED")
-            plan = switch.stage(user, view["slot"], home, req["manifest"], *payload, legacy=legacy)
+            plan = switch.stage(user, view["slot"], home, req["manifest"], *payload,
+                                legacy=legacy, transfer=transfer)
+            if transfer:
+                transfer.staged()
             if not home:
                 authorize(user, plan["home"], secret)
             switch.finish(user, plan)
@@ -222,32 +228,53 @@ def execute(user, req, view, payload):
     return inspect(user, secret)
 
 
-def single():
+def operation(req, bridge=None):
+    action, secret = req["method"], req.get("secret")
+    preview = {}
+    user = hostctl.user_directory(
+        protect_local=action == "protect-local" or (action == "install" and req.get("protect") is True),
+        preview=preview if action == "inspect" else None)
+    payload = None
+    if action in ("install", "upgrade"):
+        hostctl.previous(user)
+        payload = upload(req["manifest"])
+        hostctl.ensure(user, layout.INSTALL)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if action == "protect-local":
+        return None
+    if preview:
+        # Only a read-only preview of the original installation. No new
+        # program, grant, directory or lock until the owner confirms.
+        r.require(not os.path.lexists(user / layout.INSTALL) and hostctl.previous(user), "LOCAL_GROUP_WRITE")
+        return dict(inspect(user, None), **preview)
+    if not os.path.lexists(user / layout.INSTALL):
+        r.require(action == "inspect", "CHANGED")
+        view = inspect(user, None)
+        return bridge.preview(view) if bridge else view
+    with hostctl.management_lock(user):
+        probe = action in ("inspect", "request", "family", "binding", "web-admin") or action in SETTINGS
+        view = inspect(user, secret, probe)
+        if bridge and not view["home"]:
+            view = bridge.preview(view)
+        transfer = bridge if bridge and view.get("legacy") else None
+        return execute(user, req, view, payload, transfer)
+
+
+def single(first=None, bridge=None):
     os.umask(0o077)
     try:
-        raw = sys.stdin.buffer.readline((6 << 20) + 1)
+        raw = first if first is not None else sys.stdin.buffer.readline((6 << 20) + 1)
         signal.alarm(0)
         r.require(raw.endswith(b"\n"), "INPUT")
         req = json.loads(raw)
-        action, secret = req["method"], req.get("secret")
-        user = hostctl.user_directory(protect_local=action == "protect-local")
-        payload = None
-        if action in ("install", "upgrade"):
-            hostctl.previous(user)
-            payload = upload(req["manifest"])
-            hostctl.ensure(user, layout.INSTALL)
-        # A closed SSH session must not interrupt a committed switch or
-        # leave a temporarily stopped host down after editing its settings.
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        if action == "protect-local":
-            result = None
-        elif not os.path.lexists(user / layout.INSTALL):
-            r.require(action == "inspect", "CHANGED")
-            result = inspect(user, None)
+        action = req["method"]
+        if os.geteuid() == 0:
+            import root_bridge
+            result = root_bridge.dispatch(req, raw)
+            if result is None:
+                return False  # the unprivileged child owns the reply
         else:
-            with hostctl.management_lock(user):
-                probe = action in ("inspect", "request", "family", "binding", "web-admin") or action in SETTINGS
-                result = execute(user, req, inspect(user, secret, probe), payload)
+            result = operation(req, bridge)
         reply = {"status": "ok", "value": result}
     except Failure as exc:
         reply = {"status": "error", "code": exc.code, "step": exc.step}
@@ -258,8 +285,9 @@ def single():
     return reply["status"] == "ok" and action == "request" and req.get("more") is True
 
 
-def main():
+def main(first=None, bridge=None):
     # Reuse the pinned SSH channel for pages and chunks. No lock or
     # authorization survives an individual operation.
-    while single():
+    while single(first, bridge):
+        first = None
         signal.alarm(90)

@@ -1,6 +1,5 @@
-"""Reuse only unsigned native inputs from successful main push releases."""
+"""Reuse unsigned Rust libraries only after verified main push builds."""
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -8,7 +7,9 @@ import platform
 import subprocess
 import sys
 import tempfile
-import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_inputs import api, prior_tasks, read_files
 
 ENV = os.environ
 DIST = Path("native/distribution")
@@ -44,24 +45,16 @@ def android_target(triple):
 
 def artifact_name(prefix, inputs):
     # Include build recipes, locked workspace, bundled resources and SDK pins.
-    # Android product source sets are Gradle inputs only; APKs are always new.
-    paths = ["native", ":!native/mobile/product", ":!native/mobile/EVIDENCE.md",
+    # The desktop shell and Android product source sets do not enter these crates.
+    paths = ["native", ":!native/mobile/product", ":!native/mobile/EVIDENCE.md", ":!native/windows",
              ".cargo", ".gitattributes", "rust-toolchain*", "gradle/android-targets.json",
              "app/src/main/assets/china-rules", ".github/scripts/native-artifact.py",
              ".github/workflows/verify.yml", ".github/workflows/linux-host.yml",
-             ".github/workflows/release.yml"]
+             ".github/workflows/release.yml", ".github/scripts/release_inputs.py"]
     tree = subprocess.check_output(["git", "ls-files", "--stage", "-z", "--", *paths])
     digest = hashlib.sha256(tree)
     digest.update(json.dumps([prefix, inputs, ENV.get("ImageVersion")], sort_keys=True).encode())
     return f"{prefix}-{digest.hexdigest()}"
-
-
-def api(path, *, binary=False):
-    response = subprocess.check_output(
-        ["gh", "api", f"repos/{ENV['GITHUB_REPOSITORY']}/actions/{path}"],
-        timeout=90 if binary else 15,
-    )
-    return response if binary else json.loads(response)
 
 
 def find_release(name):
@@ -76,8 +69,13 @@ def find_release(name):
         run = api(f"runs/{origin['id']}")
         if (run["path"] == ".github/workflows/release.yml" and run["event"] == "push"
                 and run["head_branch"] == "main" and run["head_sha"] == origin["head_sha"]
-                and run["conclusion"] == "success"):
-            return item
+                and run["status"] == "completed"):
+            if run["conclusion"] == "success":
+                return item
+            artifacts, record = prior_tasks(run)
+            if (name.partition("-")[0] in record.get("native", [])
+                    and artifacts.get(name, {}).get("id") == item["id"]):
+                return item
     return None
 
 
@@ -88,23 +86,19 @@ def restore(name, dest, files):
         item = find_release(name)
         if not item:
             return False
-        raw = api(f"artifacts/{item['id']}/zip", binary=True)
+        contents = list(read_files(item))
     except (subprocess.SubprocessError, FileNotFoundError, json.JSONDecodeError) as error:
         print(f"::warning::Release lookup unavailable ({type(error).__name__}); rebuilding")
         return False
 
-    if "sha256:" + hashlib.sha256(raw).hexdigest() != item["digest"]:
-        raise ValueError("GitHub artifact digest mismatch")
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        if sorted(archive.namelist()) != sorted(files):
-            raise ValueError("Unexpected native archive layout")
-        for filename, limit in files.items():
-            if not 0 < archive.getinfo(filename).file_size <= limit:
-                raise ValueError(f"Invalid size: {filename}")
-        dest.mkdir(parents=True, exist_ok=False)
-        for filename in files:
-            with (dest / filename).open("xb") as stream:
-                stream.write(archive.read(filename))
+    if sorted(filename for filename, _ in contents) != sorted(files):
+        raise ValueError("Unexpected native archive layout")
+    dest.mkdir(parents=True, exist_ok=False)
+    for filename, data in contents:
+        if not 0 < len(data) <= files[filename]:
+            raise ValueError(f"Invalid size: {filename}")
+        with (dest / filename).open("xb") as stream:
+            stream.write(data)
     print(f"Reusing {name} from release run {item['workflow_run']['id']} (artifact {item['id']})")
     return True
 

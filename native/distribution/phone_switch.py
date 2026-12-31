@@ -26,7 +26,7 @@ def publish(user, plan):
     layout.atomic_file(user / layout.INSTALL, layout.SWITCH.name, r.canonical(plan))
 
 
-def stage(user, old, home, pin, manifest, payload, *, legacy):
+def stage(user, old, home, pin, manifest, payload, *, legacy, transfer=None):
     # Fully verify the upload and loader before disturbing the running host.
     arch = native_arch()
     r.require(r.metadata(arch, payload) == r.read_manifest(manifest, pin)[arch]
@@ -49,8 +49,11 @@ def stage(user, old, home, pin, manifest, payload, *, legacy):
     if initialize:
         # No partial initialization can become the live home. Only a verified
         # receipt permits moving this private directory into place.
-        home = hostctl.initialize_home(user, program, user / layout.SLOTS / token / "initial",
-                                       expected_legacy=legacy)
+        destination = user / layout.SLOTS / token / "initial"
+        if transfer:
+            home = transfer.transfer(program, destination)
+        else:
+            home = hostctl.initialize_home(user, program, destination, expected_legacy=legacy)
         layout.sync_dir(program.parent)
     plan = {"home": home, "next": token, "old": old, "initial": initialize,
             "enable": state["UnitFileState"] == "enabled" if old else system.linger(),
@@ -79,7 +82,7 @@ def finish(user, plan, rollback=False):
     if plan["initial"]:
         prior = hostctl.previous(user)
         if prior:
-            r.require(system.stopped(prior) and prior["UnitFileState"] == "disabled", "OLD_WRITER")
+            r.require(hostctl.legacy_stopped(prior) and prior["UnitFileState"] == "disabled", "OLD_WRITER")
     else:
         hostctl.old_host_absent(user)
     unit = user / layout.UNIT_DIR / layout.UNIT

@@ -11,6 +11,15 @@ use windows_sys::Win32::Networking::WinHttp::*;
 
 const REPO: &str = "Hhhhenrry-HA/Dalapp";
 
+#[derive(Debug)]
+pub(super) struct HttpStatus(pub u32);
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+impl std::error::Error for HttpStatus {}
+
 struct Handle(*mut c_void);
 impl Handle {
     fn open(raw: *mut c_void) -> io::Result<Self> {
@@ -68,9 +77,11 @@ fn get(server: &str, path: &str, mut sink: impl FnMut(&[u8]) -> io::Result<()>) 
             &mut size,
             null_mut(),
         ) == 0
-            || status != 200
         {
-            return Err(io::ErrorKind::NotConnected.into());
+            return Err(io::Error::last_os_error());
+        }
+        if status != 200 {
+            return Err(io::Error::other(HttpStatus(status)));
         }
         let mut buf = vec![0u8; 65536];
         loop {
@@ -95,45 +106,32 @@ fn get(server: &str, path: &str, mut sink: impl FnMut(&[u8]) -> io::Result<()>) 
 pub(super) fn check(current: &Version) -> io::Result<Option<Release>> {
     let mut response = Vec::new();
     get(
-        "api.github.com",
-        &format!("/repos/{REPO}/releases/latest"),
+        "github.com",
+        &format!("/{REPO}/releases/latest/download/dalapp-windows-x64.json"),
         |chunk| {
-            if response.len() + chunk.len() > 2 << 20 {
+            if response.len() + chunk.len() > 4096 {
                 return Err(invalid());
             }
             response.extend_from_slice(chunk);
             Ok(())
         },
     )?;
-    let data: Value = serde_json::from_slice(&response)?;
-    if data["prerelease"] != false || data["draft"] != false {
-        return Err(invalid());
-    }
-    let tag = data["tag_name"].as_str().ok_or_else(invalid)?;
+    let data: Value = serde_json::from_slice(&response).map_err(|_| invalid())?;
     let version =
-        Version::parse(tag.strip_prefix('v').ok_or_else(invalid)?).map_err(|_| invalid())?;
+        Version::parse(data["version"].as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
     if !version.pre.is_empty() || !version.build.is_empty() {
         return Err(invalid());
     }
     if version <= *current {
         return Ok(None);
     }
-    let name = format!("dalapp-{tag}-windows-x64.msi");
-    let asset = data["assets"]
-        .as_array()
-        .and_then(|items| items.iter().find(|v| v["name"] == name))
-        .ok_or_else(invalid)?;
-    let path = format!("/{REPO}/releases/download/{tag}/{name}");
-    if asset["browser_download_url"] != format!("https://github.com{path}") {
-        return Err(invalid());
-    }
-    let size = asset["size"]
+    let path = format!("/{REPO}/releases/download/v{version}/dalapp-v{version}-windows-x64.msi");
+    let size = data["size"]
         .as_u64()
         .filter(|s| *s > 0)
         .ok_or_else(invalid)?;
-    let sha = asset["digest"]
+    let sha = data["sha256"]
         .as_str()
-        .and_then(|s| s.strip_prefix("sha256:"))
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(invalid)?;
     Ok(Some(Release {

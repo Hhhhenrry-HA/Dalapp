@@ -42,8 +42,20 @@ enum Step {
     Downloading,
     Ready,
     Installing,
-    Failed,
+    Failed(&'static str, Option<u32>),
     Incompatible,
+}
+impl Step {
+    fn failure(stage: &'static str, error: &io::Error) -> Self {
+        if error.kind() == io::ErrorKind::InvalidData {
+            return Self::Incompatible;
+        }
+        let status = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<source::HttpStatus>())
+            .map(|http| http.0);
+        Self::Failed(stage, status)
+    }
 }
 struct Offer {
     step: Step,
@@ -110,11 +122,15 @@ impl Updates {
             Step::Downloading => "downloading",
             Step::Ready => "ready",
             Step::Installing => "installing",
-            Step::Failed => "failed",
+            Step::Failed(stage, _) => stage,
             Step::Incompatible => "incompatible",
         };
+        let http = match offer.step {
+            Step::Failed(_, status) => status,
+            _ => None,
+        };
         Ok(
-            json!({"phase":phase,"version":offer.release.as_ref().map(|r|&r.version),
+            json!({"phase":phase,"http":http,"version":offer.release.as_ref().map(|r|&r.version),
         "size":offer.release.as_ref().map(|r|r.size),"bytes":self.progress.bytes.load(Ordering::Acquire)}),
         )
     }
@@ -153,11 +169,7 @@ impl Updates {
                 release: None,
             },
             Err(e) => Offer {
-                step: if e.kind() == io::ErrorKind::InvalidData {
-                    Step::Incompatible
-                } else {
-                    Step::Failed
-                },
+                step: Step::failure("checkFailed", &e),
                 release: None,
             },
         };
@@ -166,17 +178,11 @@ impl Updates {
     fn download(&self, release: Release) -> io::Result<()> {
         let result = discard().and_then(|_| source::fetch(&release, &self.progress, &package()?));
         let mut offer = self.lock()?;
-        if self.progress.cancel.load(Ordering::Acquire) || result.is_err() {
-            offer.step = if self.progress.cancel.load(Ordering::Acquire) {
-                Step::Available
-            } else if result
-                .as_ref()
-                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
-            {
-                Step::Incompatible
-            } else {
-                Step::Failed
-            };
+        if self.progress.cancel.load(Ordering::Acquire) {
+            offer.step = Step::Available;
+            discard()?
+        } else if let Err(error) = result {
+            offer.step = Step::failure("downloadFailed", &error);
             discard()?
         } else {
             offer.step = Step::Ready;
@@ -198,7 +204,7 @@ impl Updates {
             return Ok(stale);
         };
         match (op, offer.step) {
-            ("download", Step::Available | Step::Failed) => {
+            ("download", Step::Available | Step::Failed(_, _)) => {
                 self.progress.bytes.store(0, Ordering::Release);
                 self.progress.cancel.store(false, Ordering::Release);
                 offer.step = Step::Downloading;
@@ -228,8 +234,8 @@ impl Updates {
                 }
                 offer.step = Step::Installing;
                 drop(offer);
-                if installer::begin(app, &release, &package()?).is_err() {
-                    self.lock()?.step = Step::Failed;
+                if let Err(error) = installer::begin(app, &release, &package()?) {
+                    self.lock()?.step = Step::failure("installFailed", &error);
                     return Ok(json!({"error":"install"}));
                 }
                 app.exit(0);

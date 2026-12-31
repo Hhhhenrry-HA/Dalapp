@@ -213,6 +213,8 @@ internal fun vpsIssue(code: String?) = when (code) {
     "IDENTITY", "FOREIGN_UNIT", "EXISTING_HOME" -> R.string.vps_identity
     "PACKAGE", "ARTIFACT_MISMATCH", "MANIFEST_PIN" -> R.string.vps_package
     "USER" -> R.string.vps_user
+    "SERVICE_ACCOUNT" -> R.string.vps_service_account
+    "HOST" -> R.string.vps_host_failed
     "LOCAL_GROUP_WRITE" -> R.string.vps_local_group_write
     "ACCOUNT_PATH", "DIR" -> R.string.vps_account_path
     "PRIVATE_DIR", "PRIVATE_FILE" -> R.string.vps_private_data
@@ -325,7 +327,7 @@ private fun Vps.Overview(state: JsonObject) {
         active -> R.string.vps_running
         else -> R.string.vps_stopped
     }
-    SectionCard(stringResource(status), state.string("arch").uppercase()) {
+    SectionCard(stringResource(status), if (legacy) "" else state.string("arch").uppercase()) {
         when {
             known && !allowed -> {
                 val replace = state.on("linked")
@@ -340,8 +342,21 @@ private fun Vps.Overview(state: JsonObject) {
             }
             !installed -> {
                 val info = if (legacy) R.string.vps_recover_info else R.string.vps_install_info
+                val names = (state["people"] as? JsonArray)?.joinToString("、") { it.jsonPrimitive.content }
+                if (!names.isNullOrBlank()) Text(names, style = MaterialTheme.typography.titleMedium)
                 Text(stringResource(info))
-                if (state.on("bundled")) Control(if (legacy) R.string.vps_recover else R.string.vps_install, "install", info)
+                val setup = when {
+                    state.on("protect") -> R.string.vps_recover_protect
+                    state.on("isolated") -> R.string.vps_recover_isolate
+                    else -> 0
+                }
+                val detail = if (setup == 0) "" else stringResource(setup)
+                if (detail.isNotEmpty()) Text(detail)
+                if (state.on("bundled")) {
+                    val label = if (legacy) R.string.vps_recover else R.string.vps_install
+                    val subject = listOfNotNull(id, names, detail).filter { it.isNotBlank() }.joinToString("\n")
+                    Action(label) { confirm(label, info, subject) { change { call("install") } } }
+                }
                 else Text(stringResource(R.string.vps_package))
             }
             else -> {
@@ -360,9 +375,9 @@ private fun Vps.Overview(state: JsonObject) {
     if (!allowed) return
     if (active) {
         PreferenceBlock {
+            Menu(R.string.vps_assistants) { assistants() }
             Menu(R.string.peer_title) { collaborate() }
             if (!pending) Menu(R.string.web_access) { webAccess() }
-            Menu(R.string.vps_assistants) { assistants() }
             Menu(R.string.vps_providers) { providers() }
             Menu(R.string.vps_skills) { skills() }
             Menu(R.string.vps_tasks) { tasks() }

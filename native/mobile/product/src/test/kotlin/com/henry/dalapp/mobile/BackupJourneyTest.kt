@@ -157,7 +157,7 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
             val exchange = File(checkNotNull(System.getenv("DALAPP_INTEROP")))
             val sample = Json.parseToJsonElement(exchange.resolve("sample.json").readText()).jsonObject
             val expected = sample.getValue("receipt").jsonObject
-            assertEquals(System.getenv("GITHUB_SHA"), sample.string("commit"))
+            assertEquals(checkNotNull(System.getenv("DALAPP_FIXTURE_SHA")), sample.string("commit"))
             assertEquals(System.getenv("DALAPP_LINUX_MANIFEST"), sample.string("manifest"))
             val packet = exchange.resolve("sample.dalappbk").readBytes()
             val sha = MessageDigest.getInstance("SHA-256").digest(packet).joinToString("") { "%02x".format(it) }

@@ -51,6 +51,7 @@ pub(super) fn sources() -> String {
         "user_service.py",
         "hostctl.py",
         "phone_switch.py",
+        "root_bridge.py",
         "phone.py",
         "family.py",
         "dalapp-host.service.in"
@@ -200,6 +201,7 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
     }
     let body = json!({"method":method, "home":home, "slot":seen["slot"], "switch":seen["switch"],
         "legacy":seen["legacy"],
+        "protect":seen["protect"], "isolated":seen["isolated"],
         "generation":seen["generation"], "replace":seen["linked"], "manifest":req["manifest"],
         "secret":account.management.as_ref().map(|g| &g.secret), "data":req["data"]});
     let network = s.devices.0.network.clone();
@@ -255,6 +257,30 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
                     && value["legacy"] != roster.server
                 {
                     return Ok(json!({"status":"error","code":"OLD_IDENTITY"}));
+                }
+                // An explicit visit to this pinned SSH host can recover a missing
+                // 41 directory. Names are not an authorization to open chat.
+                if value["home"] == ""
+                    && let Some(server) = value["legacy"].as_str().filter(|s| !s.is_empty())
+                {
+                    let people: Vec<String> = serde_json::from_value(value["people"].clone())
+                        .map_err(|_| Error::Content)?;
+                    if account.profile.is_none() {
+                        account.profile = Some(super::Profile {
+                            key: super::peers::id()?,
+                            number: 1,
+                            handover: None,
+                        });
+                    }
+                    let profile = account.profile.as_mut().ok_or(Error::Storage)?;
+                    if profile.handover.as_ref().is_none_or(|r| r.people != people) {
+                        profile.handover = Some(super::upgrade37::Roster {
+                            server: server.to_owned(),
+                            people,
+                        });
+                        account.management = None;
+                        persist(s, &account)?;
+                    }
                 }
                 if value["authorized"] == true {
                     let grant = account.management.as_mut().ok_or(Error::Denied)?;

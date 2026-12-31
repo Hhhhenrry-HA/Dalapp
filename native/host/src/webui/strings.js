@@ -324,7 +324,9 @@ export const pc = {
     downloading: '正在下载',
     ready: '下载完成，已核对安装包。',
     installing: '正在准备安装…',
-    failed: '更新中断。请检查网络和可用空间后重试。',
+    checkFailed: '未能从 GitHub 读取新版本，请稍后重新检查。',
+    downloadFailed: '安装包未下载完成，请重新下载。',
+    installFailed: '未能启动安装，请重新下载安装包。',
     incompatible: '安装包与当前桌面不匹配。请稍后重新检查。',
   },
 };

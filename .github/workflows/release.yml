@@ -218,6 +218,8 @@ jobs:
           [[ ${#apk[@]} == 1 ]]
           echo "$(jq -er .upgrade_apk checks/joint.json)  ${apk[0]}" | sha256sum --check
           echo "$(jq -er .msi.sha256 checks/joint.json)  dist/dalapp-$TAG_NAME-windows-x64.msi" | sha256sum --check
+          jq -ec --argjson size "$(stat -c%s "dist/dalapp-$TAG_NAME-windows-x64.msi")" \
+            '{version, size: $size, sha256: .msi.sha256}' checks/joint.json > dist/dalapp-windows-x64.json
           echo "UNSIGNED=${apk[0]}" >> "$GITHUB_ENV"
           python3 -I -B linux/manager/release.py verify-assets linux/apk "$MANIFEST" --evidence linux/evidence
           tar -C linux -czf "dist/dalapp-$TAG_NAME-linux.tar.gz" apk manager evidence
@@ -279,5 +281,6 @@ jobs:
           files: |
             dist/dalapp-*.apk
             dist/dalapp-*-windows-x64.msi
+            dist/dalapp-windows-x64.json
             dist/dalapp-*-linux.tar.gz
             dist/dalapp-*-linux.manifest.sha256

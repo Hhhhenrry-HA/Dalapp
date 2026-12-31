@@ -539,7 +539,7 @@ def accept():
         (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     result["legacy_export"] = legacy_export(previous_package, root)
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    result["guest_recovery"] = guest_recovery(candidate_package, root, result["revision"])
+    result["guest_recovery"] = guest_recovery(candidate_package, root, os.environ["DALAPP_FIXTURE_SHA"])
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 

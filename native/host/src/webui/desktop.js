@@ -359,16 +359,17 @@ export function desktopControls(shell, ctx) {
       ? action('settings', h(pc.available + ' ' + update.version), 'link ellipsis', '', 'version')
       : '';
   function renderUpdate(status) {
-    const { phase, version, size, bytes } = status.update;
+    const { phase, version, size, bytes, http } = status.update;
     const up = (op, label) => button(op, label, version);
     let text = pc.phases[phase] || '';
+    if (http) text += ' (HTTP ' + http + ')';
     let controls = '';
     if (phase === 'downloading') {
       text += ' · ' + Math.floor((bytes * 100) / size) + '%';
       controls = up('cancel', pc.cancel);
     } else if (phase === 'ready') {
       controls = up('cancel', pc.later) + up('install', pc.install);
-    } else if (phase === 'available' || (phase === 'failed' && version)) {
+    } else if (['available', 'downloadFailed', 'installFailed'].includes(phase)) {
       controls = up('check', pc.check) + up('download', pc.download);
     } else if (!['installing', 'checking', 'development'].includes(phase)) {
       controls = up('check', pc.check);

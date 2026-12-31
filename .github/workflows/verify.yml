@@ -14,7 +14,7 @@ on:
       version_code:
         value: ${{ jobs.version.outputs.version_code }}
       manifest:
-        value: ${{ jobs.linux-host.outputs.manifest }}
+        value: ${{ jobs.linux-host.outputs.manifest || fromJSON(jobs.version.outputs.plan || '{}').linux.manifest }}
   workflow_dispatch:
     inputs:
       target:
@@ -48,7 +48,11 @@ jobs:
   version:
     if: inputs.target == 'joint-candidate'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      plan: ${{ steps.prior.outputs.plan }}
       tag_name: ${{ steps.version.outputs.tag_name }}
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
@@ -95,6 +99,54 @@ jobs:
             echo "::error::缺少发布说明 docs/releases/${TAG_NAME}.md"
             exit 1
           fi
+      - name: Identify completed tasks with identical release inputs
+        id: prior
+        env:
+          DALAPP_VERSION: ${{ steps.version.outputs.version_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/scripts/release_inputs.py restore
+      - uses: actions/upload-artifact@v4
+        if: fromJSON(steps.prior.outputs.plan).linux.origin
+        with:
+          name: dalapp-host-linux-${{ github.sha }}
+          path: ${{ runner.temp }}/release-inputs/linux/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: fromJSON(steps.prior.outputs.plan).linux.origin
+        with:
+          name: linux-synthetic-backup-${{ github.sha }}
+          path: ${{ runner.temp }}/release-inputs/exchange/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: fromJSON(steps.prior.outputs.plan).jni.origin
+        with:
+          name: android-jni-${{ github.sha }}
+          path: ${{ runner.temp }}/release-inputs/jni/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: fromJSON(steps.prior.outputs.plan).windows.origin
+        with:
+          name: dalapp-windows-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/release-inputs/windows/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: fromJSON(steps.prior.outputs.plan).candidate.origin
+        with:
+          name: android-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/release-inputs/candidate/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: fromJSON(steps.prior.outputs.plan).upgrade.origin
+        with:
+          name: android-upgrade-${{ github.sha }}
+          path: ${{ runner.temp }}/release-inputs/upgrade/
+          if-no-files-found: error
+          retention-days: 3
 
   original:
     if: inputs.target == 'joint-recheck'
@@ -141,7 +193,11 @@ jobs:
   # Compile the real product source sets immediately. The existing noBundle
   # catalog supplies the Java type only; nothing from this job is packaged.
   android-compile:
-    if: inputs.target == 'android-compile' || inputs.target == 'android-candidate' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
+    needs: version
+    if: >-
+      !cancelled() && (inputs.target == 'android-compile' || inputs.target == 'android-candidate'
+      || inputs.target == 'vps-candidate' || (inputs.target == 'joint-candidate' && needs.version.result == 'success'
+      && !(fromJSON(needs.version.outputs.plan).candidate.origin && fromJSON(needs.version.outputs.plan).upgrade.origin)))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -170,7 +226,9 @@ jobs:
 
   windows-candidate:
     needs: version
-    if: "!cancelled() && (inputs.target == 'windows-candidate' || (inputs.target == 'joint-candidate' && needs.version.result == 'success'))"
+    if: >-
+      !cancelled() && (inputs.target == 'windows-candidate' || (inputs.target == 'joint-candidate'
+      && needs.version.result == 'success' && !fromJSON(needs.version.outputs.plan).windows.origin))
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -198,7 +256,10 @@ jobs:
           if-no-files-found: error
 
   linux-host:
-    if: inputs.target == 'linux-host' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
+    needs: version
+    if: >-
+      !cancelled() && (inputs.target == 'linux-host' || inputs.target == 'vps-candidate'
+      || (inputs.target == 'joint-candidate' && needs.version.result == 'success' && !fromJSON(needs.version.outputs.plan).linux.origin))
     uses: ./.github/workflows/linux-host.yml
     permissions:
       actions: read
@@ -219,7 +280,11 @@ jobs:
       source_manifest: ${{ needs.original.outputs.manifest }}
 
   native-offline:
-    if: inputs.target == 'android-candidate' || inputs.target == 'native-offline' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
+    needs: version
+    if: >-
+      !cancelled() && (inputs.target == 'android-candidate' || inputs.target == 'native-offline'
+      || inputs.target == 'vps-candidate' || (inputs.target == 'joint-candidate' && needs.version.result == 'success'
+      && !fromJSON(needs.version.outputs.plan).jni.origin))
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -290,7 +355,7 @@ jobs:
 
   android-native:
     needs: android-compile
-    if: needs.android-compile.result == 'success' && inputs.target != 'android-compile'
+    if: "!cancelled() && needs.android-compile.result == 'success' && inputs.target != 'android-compile'"
     strategy:
       fail-fast: false
       matrix:
@@ -329,9 +394,12 @@ jobs:
     outputs:
       report: ${{ steps.mobile.outputs.report }}
     if: >-
-      !cancelled() && needs.android-native.result == 'success' && needs.native-offline.result == 'success'
-      && (inputs.target == 'android-candidate' || ((inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate')
-      && needs.linux-host.result == 'success' && (inputs.target != 'joint-candidate' || needs.version.result == 'success')))
+      !cancelled() && needs.android-native.result == 'success'
+      && (needs.native-offline.result == 'success' || fromJSON(needs.version.outputs.plan || '{}').jni.origin)
+      && (inputs.target == 'android-candidate' || (inputs.target == 'vps-candidate' && needs.linux-host.result == 'success')
+      || (inputs.target == 'joint-candidate' && needs.version.result == 'success'
+      && (needs.linux-host.result == 'success' || fromJSON(needs.version.outputs.plan).linux.origin)
+      && !fromJSON(needs.version.outputs.plan).candidate.origin))
     runs-on: windows-2025
     timeout-minutes: 60
     steps: &android-package
@@ -366,7 +434,8 @@ jobs:
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_INTEROP: ${{ runner.temp }}/exchange
-          DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest }}
+          DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest || fromJSON(needs.version.outputs.plan || '{}').linux.manifest }}
+          DALAPP_FIXTURE_SHA: ${{ fromJSON(needs.version.outputs.plan || '{}').linux.origin || github.sha }}
         shell: pwsh
         run: ./native/mobile/verify-product.ps1
       - name: Preserve dependency graphs and host reports
@@ -399,7 +468,12 @@ jobs:
 
   android-upgrade:
     needs: *android-inputs
-    if: inputs.target == 'joint-candidate'
+    if: >-
+      !cancelled() && needs.android-native.result == 'success'
+      && (needs.native-offline.result == 'success' || fromJSON(needs.version.outputs.plan || '{}').jni.origin)
+      && inputs.target == 'joint-candidate' && needs.version.result == 'success'
+      && (needs.linux-host.result == 'success' || fromJSON(needs.version.outputs.plan).linux.origin)
+      && !fromJSON(needs.version.outputs.plan).upgrade.origin
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -410,9 +484,34 @@ jobs:
       report: ${{ steps.mobile.outputs.report }}
     steps: *android-package
 
+  build-record:
+    needs: [version, linux-host, native-offline, android-native, windows-candidate, android-isolated, android-upgrade]
+    if: "!cancelled() && inputs.target == 'joint-candidate' && needs.version.result == 'success'"
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record only successful builds and verified inputs
+        id: record
+        env:
+          BUILD_JOBS: ${{ toJSON(needs) }}
+        run: python3 -I -B .github/scripts/release_inputs.py record
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-record-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/record.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Require all inputs before joint acceptance
+        run: test "${{ steps.record.outputs.complete }}" = true
+
   android-candidate:
-    needs: [android-isolated, android-upgrade]
-    if: inputs.target == 'joint-candidate'
+    needs: [version, android-isolated, android-upgrade, build-record]
+    if: "!cancelled() && inputs.target == 'joint-candidate' && needs.build-record.result == 'success'"
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -421,8 +520,8 @@ jobs:
       - name: Match both APK receipts before installation
         id: combine
         env:
-          CANDIDATE: ${{ needs.android-isolated.outputs.report }}
-          UPGRADE: ${{ needs.android-upgrade.outputs.report }}
+          CANDIDATE: ${{ needs.android-isolated.outputs.report || toJSON(fromJSON(needs.version.outputs.plan).candidate.report) }}
+          UPGRADE: ${{ needs.android-upgrade.outputs.report || toJSON(fromJSON(needs.version.outputs.plan).upgrade.report) }}
         run: |
           report=$(jq -nec --argjson c "$CANDIDATE" --argjson u "$UPGRADE" '
             select($c.archive_sha256 == $u.archive_sha256 and $c.frontend == $u.frontend
@@ -558,6 +657,7 @@ jobs:
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_PRODUCT_SHA: ${{ needs.original.outputs.sha || github.sha }}
+          DALAPP_FIXTURE_SHA: &fixture-sha ${{ fromJSON(needs.original.outputs.receipt || '{}').fixture_sha || needs.original.outputs.sha || fromJSON(needs.version.outputs.plan || '{}').linux.origin || github.sha }}
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           if [[ ! -w /dev/kvm ]]; then
@@ -583,11 +683,9 @@ jobs:
 
   joint:
     if: >-
-      !cancelled() && ((inputs.target == 'joint-candidate' && needs.linux-host.result == 'success'
-      && needs.windows-candidate.result == 'success' && needs.native-offline.result == 'success'
-      && needs.android-candidate.result == 'success')
+      !cancelled() && ((inputs.target == 'joint-candidate' && needs.android-candidate.result == 'success')
       || (inputs.target == 'joint-recheck' && needs.original.result == 'success'))
-    needs: [linux-host, windows-candidate, native-offline, android-candidate, original, version]
+    needs: [linux-host, android-candidate, original, version]
     permissions:
       actions: read
       contents: read
@@ -618,7 +716,8 @@ jobs:
       - name: Install the MSI, restore the same Linux archive as Android and reopen after reinstall
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
-          DALAPP_LINUX_MANIFEST: ${{ needs.original.outputs.manifest || needs.linux-host.outputs.manifest }}
+          DALAPP_LINUX_MANIFEST: ${{ needs.original.outputs.manifest || needs.linux-host.outputs.manifest || fromJSON(needs.version.outputs.plan || '{}').linux.manifest }}
+          DALAPP_FIXTURE_SHA: *fixture-sha
           DALAPP_MOBILE_REPORT: ${{ needs.android-candidate.outputs.report }}
           DALAPP_VERSION: ${{ needs.version.outputs.version_name || fromJSON(needs.original.outputs.receipt || '{}').version }}
           DALAPP_ORIGINAL_RECEIPT: ${{ needs.original.outputs.receipt }}
@@ -632,14 +731,14 @@ jobs:
 
   handover:
     if: "!cancelled() && inputs.target == 'joint-candidate'"
-    needs: [version, linux-host, native-offline, windows-candidate, android-candidate, android-pair, joint]
+    needs: [version, build-record, android-candidate, android-pair, joint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require all builds, recovery, installation and in-place upgrade checks
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'length == 7 and all(.[]; . == "success")' <<< "$RESULTS"
+        run: jq -e 'length == 5 and all(.[]; . == "success")' <<< "$RESULTS"
 
   verify:
     if: inputs.target == 'app'

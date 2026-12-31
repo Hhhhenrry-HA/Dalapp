@@ -89,7 +89,7 @@ def snapshot_source(destination):
                 inputs.extend(file for file in tree_files(child / directory) if file.suffix == ".rs")
     # Compile-time inputs outside member src/: the SSH manager embedded in
     # the phone and Probe's synthetic example.
-    inputs.extend(NATIVE / "distribution" / name for name in (*INSTALLER, "phone.py", "phone_switch.py")
+    inputs.extend(NATIVE / "distribution" / name for name in (*INSTALLER, "phone.py", "phone_switch.py", "root_bridge.py")
                   if name != "README.md")
     inputs.append(NATIVE / "probe/fixtures/week.json")
     fingerprint = copy_inputs(NATIVE, destination, inputs)

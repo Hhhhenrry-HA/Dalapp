@@ -41,7 +41,7 @@ def owner(user, action):
     })
 
 
-def user_directory(*, protect_local=False):
+def user_directory(*, protect_local=False, preview=None):
     native_arch()
     import pwd
     uid = os.geteuid()
@@ -62,6 +62,9 @@ def user_directory(*, protect_local=False):
                 r.require(os.path.samestat(info, current) and current.st_uid == uid
                           and current.st_gid == info.st_gid and current.st_mode == info.st_mode
                           and "system.posix_acl_access" not in os.listxattr(fd), "ACCOUNT_PATH")
+                if preview is not None:
+                    preview["protect"] = True
+                    return
                 r.require(protect_local, "LOCAL_GROUP_WRITE")
                 os.fchmod(fd, stat.S_IMODE(current.st_mode) & ~stat.S_IWGRP)
                 info = path.lstat()
@@ -152,14 +155,22 @@ def previous(user):
     return info
 
 
+def legacy_stopped(info):
+    # systemd may retain the Java launcher's SIGTERM status after a requested
+    # stop. The migration reader also takes the original FileChannel lock.
+    return system.stopped(info) or (info["MainPID"] == "0"
+        and info["ActiveState"] == "inactive" and info["Result"] == "success"
+        and (info["ExecMainCode"], info["ExecMainStatus"]) in (("2", "15"), ("1", "143")))
+
+
 def old_host_absent(user):
     info = previous(user)
     if info:
-        r.require(system.stopped(info) and info["UnitFileState"] == "disabled"
+        r.require(legacy_stopped(info) and info["UnitFileState"] == "disabled"
                   and (user / layout.ROOT / "handover-v37.json").is_file(), "OLD_WRITER")
 
 
-def legacy_id(user):
+def legacy_directory(user):
     # Read the original identity without loading a manager token or chat content.
     from contextlib import closing
     database = user / ".local/share/dalapp-server/data/server.sqlite"
@@ -170,40 +181,58 @@ def legacy_id(user):
         raise Failure("inspect", "SQLITE") from None
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
             row = db.execute("SELECT id FROM device WHERE singleton=1").fetchone()
+            names = [json.loads(item[0])["name"] for item in db.execute(
+                "SELECT profile FROM assistants WHERE profile IS NOT NULL ORDER BY id")]
     except sqlite3.Error:
         raise Failure("inspect", "OLD_WRITER") from None
     r.require(row and isinstance(row[0], str) and row[0], "OLD_WRITER")
-    return row[0]
+    r.require(all(isinstance(name, str) and name.strip() for name in names), "OLD_WRITER")
+    return {"legacy": row[0], "people": names}
 
 
-def initialize_home(user, program, destination, *, expected_legacy=None):
+@contextmanager
+def paused_legacy(user, expected_legacy):
     original = previous(user)
     if expected_legacy is not None:
         r.require(bool(original) == bool(expected_legacy), "CHANGED")
     if not original:
-        return receipt(program, "init", destination)
+        yield None
+        return
     running = original["ActiveState"] == "active"
     enabled = original["UnitFileState"] == "enabled"
-    r.require(running or system.stopped(original), "OLD_WRITER")
+    r.require(running or legacy_stopped(original), "OLD_WRITER")
     try:
         if running:
             system.control("stop", LEGACY)
+            stopped = previous(user)
+            if (stopped and stopped["ActiveState"] == "failed" and stopped["MainPID"] == "0"
+                    and stopped["ExecMainCode"] == "1" and stopped["ExecMainStatus"] == "143"):
+                system.control("reset-failed", LEGACY)
         if enabled:
             system.control("disable", LEGACY)
         info = previous(user)
-        r.require(info and system.stopped(info) and info["UnitFileState"] == "disabled", "OLD_WRITER")
+        r.require(info and legacy_stopped(info) and info["UnitFileState"] == "disabled", "OLD_WRITER")
         if expected_legacy:
-            r.require(legacy_id(user) == expected_legacy, "CHANGED")
-        return receipt(program, "upgrade37", destination, source=user / ".local/share/dalapp-server/data")
-    except (Failure, r.Invalid, OSError):
+            r.require(legacy_directory(user)["legacy"] == expected_legacy, "CHANGED")
+        yield user / ".local/share/dalapp-server/data"
+    except Exception:
         # Destination is unpublished. Only the original service may run.
         state = previous(user)
         if state and enabled and state["UnitFileState"] == "disabled":
             system.control("enable", LEGACY)
-        if state and running and system.stopped(state):
+        if state and running and legacy_stopped(state):
             system.control("start", LEGACY)
         raise
+
+
+def initialize_home(user, program, destination, *, expected_legacy=None):
+    with paused_legacy(user, expected_legacy) as source:
+        if source is None:
+            return receipt(program, "init", destination)
+        return receipt(program, "upgrade37", destination, source=source)
 
 
 def stage_slot(user, arch, pin, raw, binary):

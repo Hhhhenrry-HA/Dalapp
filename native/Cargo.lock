@@ -343,8 +343,10 @@ dependencies = [
  "dalapp-adapters",
  "dalapp-kernel",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

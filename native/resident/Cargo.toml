@@ -8,8 +8,11 @@ rust-version.workspace = true
 [features]
 default = ["gemini"]
 gemini = ["dalapp-adapters/gemini"]
+desktop-client = ["dep:rustls", "dep:sha2"]
 
 [dependencies]
+rustls = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 base64 = "0.23"
 percent-encoding = "2"
 dalapp-adapters = { path = "../adapters" }

@@ -95,6 +95,10 @@ pub(crate) struct Listeners {
 }
 
 impl Listeners {
+    #[cfg(windows)]
+    pub(crate) fn jobs(&self) -> std::sync::Arc<dyn dalapp_kernel::channels::RemoteJobs> {
+        self.desktop.jobs()
+    }
     pub(crate) fn bind(root: &Path, _commands: crate::commands::Commands) -> io::Result<Self> {
         // Reserve both names before starting work or taking an owner request.
         let forward = Listener::bind(root, Channel::Forward)?;

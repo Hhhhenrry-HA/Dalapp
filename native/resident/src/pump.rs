@@ -71,6 +71,9 @@ pub(super) fn now() -> Result<i64> {
 }
 
 impl dalapp_kernel::channels::WorkHost for Core {
+    fn external(&self) -> Option<&dyn dalapp_kernel::channels::RemoteJobs> {
+        self.ports.jobs.as_deref()
+    }
     fn wake(&self) -> Result<()> {
         self.signal()
     }

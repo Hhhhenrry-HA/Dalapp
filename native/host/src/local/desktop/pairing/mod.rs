@@ -1,6 +1,9 @@
 //! Only the authenticated local desktop may expose a two-minute invitation.
 //! The phone stores its own random key before enrolling. Inspecting that same
 //! key recovers a dropped reply without issuing or replacing an authorization.
+mod guests;
+mod jobs;
+mod relay;
 mod wire;
 use super::settings::Settings;
 use super::*;
@@ -31,6 +34,9 @@ struct Record {
     verifier: String,
     generation: String,
     binding: Option<Value>,
+    relay: Option<relay::Route>,
+    #[serde(default)]
+    visitors: std::collections::BTreeMap<String, guests::Visitor>,
 }
 struct Invitation {
     code: String,
@@ -42,8 +48,10 @@ struct State {
     record: Option<Record>,
     open: Option<Arc<wire::Socket>>,
     invite: Option<Invitation>,
+    offer: Option<guests::Offer>,
 }
 pub(super) struct Link {
+    pub(super) jobs: Arc<jobs::Jobs>,
     pub(super) settings: Settings,
     state: Mutex<State>,
 }
@@ -51,6 +59,7 @@ pub(super) struct Link {
 impl Link {
     pub(super) fn new(root: &Path, commands: crate::commands::Commands) -> Self {
         Self {
+            jobs: Arc::new(jobs::Jobs::new(root)),
             settings: Settings {
                 root: root.into(),
                 commands,
@@ -59,12 +68,19 @@ impl Link {
         }
     }
     pub(super) fn listen(&self, host: &Resident, grant: &Grant) {
-        wire::listen(self, host, grant)
+        std::thread::scope(|scope| {
+            scope.spawn(|| relay::maintain(self, host));
+            scope.spawn(|| self.jobs.maintain(host));
+            wire::listen(self, host, grant)
+        })
     }
     fn state(&self, home: &str) -> Result<std::sync::MutexGuard<'_, State>> {
         let mut s = self.state.lock().map_err(|_| Error::Poisoned)?;
         if !s.loaded {
             let record: Option<Record> = STORE.load(&self.settings.root, home, 1)?;
+            if record.is_none() {
+                relay::clear(&self.settings.root)?;
+            }
             if record.as_ref().is_some_and(|r| r.home != home) {
                 return Err(Error::Denied);
             }
@@ -92,6 +108,8 @@ impl Link {
         state.record = None;
         state.open = None;
         state.invite = None;
+        state.offer = None;
+        relay::clear(&self.settings.root)?;
         Ok(())
     }
     pub(super) fn local(&self, host: &Resident, req: &Value) -> Result<Value> {
@@ -171,7 +189,8 @@ fn fault(code: Code) -> Value {
     json!({"status":"error","code":code})
 }
 fn view(record: &Record) -> Value {
-    json!({"home":record.home,"active":true,"authorized":true,"generation":record.generation,"windows":true})
+    json!({"home":record.home,"active":true,"authorized":true,"generation":record.generation,"windows":true,
+           "relay":record.relay.as_ref().map(relay::Route::view)})
 }
 
 impl Link {
@@ -181,6 +200,7 @@ impl Link {
         grant: &Grant,
         socket: &Arc<wire::Socket>,
         req: Value,
+        relayed: bool,
     ) -> Result<Value> {
         let home = host.identity();
         let mut s = self.state(home)?;
@@ -197,6 +217,20 @@ impl Link {
             return Ok(fail("AUTH"));
         }
         let verifier = digest(secret.as_bytes());
+        if matches!(method, "visit" | "join") {
+            if relayed {
+                return Ok(fail("AUTH"));
+            }
+            return self.visit(host, s, &req, phone, verifier);
+        }
+        if relayed {
+            if matches!(method, "relay_key" | "relay_set" | "relay_off" | "pair") {
+                return Ok(fail("RELAYED"));
+            }
+            if s.record.as_ref().and_then(|r| r.relay.as_ref()).is_none() {
+                return Ok(fail("AUTH"));
+            }
+        }
         if method == "pair" {
             if s.record.is_some()
                 || s.invite
@@ -212,6 +246,8 @@ impl Link {
                 verifier: verifier.clone(),
                 generation: random()?,
                 binding: None,
+                relay: None,
+                visitors: Default::default(),
             };
             self.save(&mut s, record)?;
             s.invite = None;
@@ -226,8 +262,31 @@ impl Link {
         let generation = record.generation.clone();
         let data = &req["data"];
         let mut reply = match method {
-            "pair" | "inspect" => ok(view(record)),
+            "pair" | "inspect" => {
+                let mut details = view(record);
+                details["relayed"] = json!(relayed);
+                ok(details)
+            }
             _ if req["generation"] != generation => fail("CHANGED"),
+            "job_links" | "job_key" | "job_remove" | "job_add" => {
+                ok(self.jobs.manage(home, method, data)?)
+            }
+            "relay_key" if record.relay.is_none() => {
+                ok(json!({"key":relay::public_key(&self.settings.root)?}))
+            }
+            "relay_set" if record.relay.is_none() => {
+                let mut next = record.clone();
+                next.relay = Some(relay::Route::parse(data)?);
+                self.save(&mut s, next)?;
+                ok(Value::Null)
+            }
+            "relay_off" => {
+                let mut next = record.clone();
+                next.relay = None;
+                self.save(&mut s, next)?;
+                relay::clear(&self.settings.root)?;
+                ok(Value::Null)
+            }
             "revoke" => {
                 self.revoke(&mut s)?;
                 return Ok(ok(Value::Null));

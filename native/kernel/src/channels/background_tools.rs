@@ -6,8 +6,26 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub trait WorkHost: Sync {
+    fn external(&self) -> Option<&dyn RemoteJobs> {
+        None
+    }
     fn wake(&self) -> Result<()>;
     fn stop(&self, run: i64) -> Result<Phase>;
+}
+
+/// A host presents only links already authorized by both owners. No tool
+/// argument can name a login, change the recipient or request a raw tunnel.
+pub trait RemoteJobs: Send + Sync {
+    fn links(&self, target: &Target) -> Result<Vec<(String, String)>>;
+    fn submit(
+        &self,
+        target: &Target,
+        op: &str,
+        link: &str,
+        text: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value>;
+    fn status(&self, target: &Target, receipt: &str) -> Result<Value>;
 }
 
 const START: &str = "spawn_agent";

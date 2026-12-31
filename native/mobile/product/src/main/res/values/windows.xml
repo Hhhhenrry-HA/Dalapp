@@ -29,4 +29,24 @@
     <string name="pc_after">修改后</string>
     <string name="pc_stop">停止本轮</string>
     <string name="pc_stop_note">将请求电脑停止本轮工作，已经完成的操作会保留。</string>
+    <string name="pc_relay">远程连接</string>
+    <string name="pc_relay_home">当前通过服务器连接。回到与电脑相同的网络后，才能更改远程连接。</string>
+    <string name="pc_relay_direct">当前直连电脑。出门时，手机可通过自己的服务器与电脑加密通信。</string>
+    <string name="pc_relay_port">远程端口已占用，请关闭远程连接后重新开启。</string>
+    <string name="pc_relay_in_use">请先在电脑的「远程连接」中关闭中继，再解除配对或卸载服务器。</string>
+    <string name="pc_relay_down">远程连接暂时不通。请检查电脑和服务器是否在线、电脑是否安装了 OpenSSH 客户端，再刷新检查。</string>
+    <string name="pc_relay_live">远程连接已通过电脑身份核对</string>
+    <string name="pc_relay_off">关闭远程连接</string>
+    <string name="pc_relay_stop">停止电脑的远程连接，并从服务器撤回专用登录钥。直连仍然可用。</string>
+    <string name="pc_relay_start">开启远程连接</string>
+    <string name="pc_relay_note">允许这台电脑使用服务器的一个本机端口。手机和电脑仍直接加密通信。电脑需要安装 OpenSSH 客户端。</string>
+    <string name="pc_relay_choose">请选择已由这部手机管理的服务器。</string>
+    <string name="pc_relay_finish">上次设置未完成，请先撤回服务器上的专用登录钥。</string>
+    <string name="pc_jobs">委托链接</string>
+    <string name="pc_job_only">只接收委托</string>
+    <string name="pc_job_send">发出委托的电脑助手</string>
+    <string name="pc_job_take">接收委托的服务器助手</string>
+    <string name="pc_job_allow">建立委托链接</string>
+    <string name="pc_job_note">允许电脑助手在手机离线时直接交办文字任务。对方独立执行并返回文字结果，不共享私聊或文件。</string>
+    <string name="pc_job_drop">撤销这条链接，并停止它交出的进行中任务。</string>
 </resources>

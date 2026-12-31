@@ -199,11 +199,14 @@ def execute(user, req, view, payload):
             r.require(view["authorized"] and view["slot"], "AUTH")
             if action == "family":
                 return family.manage(user, view, req["data"])
+            if action == "relay":
+                return family.relay(user, req["data"])
             if action == "binding":
                 return binding(user, view, req["data"])
             if action in SETTINGS or action in ("request","web-admin"):
                 return run_host(user, view, action, req["data"])
             if action == "uninstall":
+                r.require(not any(family.relay_lines(user)), "RELAY_IN_USE")
                 state = system.managed_state(user / layout.UNIT_DIR / layout.UNIT)
                 if state["ActiveState"] == "failed" and state["MainPID"] == "0":
                     system.control("reset-failed")

@@ -167,6 +167,8 @@ fn launch(
     commands: crate::commands::Commands,
 ) -> Result<()> {
     let listeners = local::Listeners::bind(root, commands)?;
+    #[cfg(windows)]
+    let ports = ports.with_remote_jobs(listeners.jobs());
     #[cfg(target_os = "linux")]
     if super::linux::terminating() {
         return Ok(());

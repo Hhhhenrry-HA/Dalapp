@@ -85,6 +85,8 @@ internal fun FamilyScreen(resident: AndroidResident, pair: () -> Unit, exit: () 
             if (windows) {
                 PreferenceBlock {
                     Menu(R.string.pc_assistants) { assistants() }
+                    Menu(R.string.pc_relay) { remoteConnection() }
+                    Menu(R.string.pc_jobs) { jobLinks() }
                     Menu(R.string.pc_approvals) { computerApprovals() }
                     Menu(R.string.vps_providers) { providers() }
                     Menu(R.string.vps_skills) { skills() }
@@ -154,6 +156,76 @@ private fun Vps.contacts(remote: Boolean) {
     }
 }
 
+private suspend fun Vps.jobs(op: String, account: JsonObject? = null, fields: JsonObjectBuilder.() -> Unit = {}) =
+    call("pc_jobs", buildJsonObject {
+        put("op", op)
+        if (account != null) {
+            put("account", account.string("id"))
+            put("pin", account.string("pin"))
+            put("server", account.string("server"))
+        }
+        fields()
+    })
+
+private fun Vps.jobLinks() {
+    open(R.string.pc_jobs, {
+        buildJsonObject {
+            put("links", jobs("list"))
+            put("servers", guest("list").jsonObject.getValue("hosts"))
+            put("senders", people(true))
+        }
+    }) { page ->
+        val list = page.jsonObject
+        val servers = list.rows("servers")
+        val senders = list.rows("senders")
+        var from by remember { mutableStateOf<JsonObject?>(null) }
+        list.rows("links").forEach { link ->
+            val server = servers.firstOrNull { it.string("server") == link.string("server") }
+            val title = link.string("title")
+            val who = senders.firstOrNull { it.obj("target").string("assistant") == link.string("sender") }
+            SectionCard(title, who?.summary() ?: link.string("sender")) {
+                Action(R.string.peer_withdraw, server != null) {
+                    confirm(R.string.peer_withdraw, R.string.pc_job_drop, title) {
+                        change { jobs("remove", server) { put("id", link.string("id")) } }
+                    }
+                }
+            }
+        }
+        SectionCard(stringResource(R.string.pc_job_send), stringResource(R.string.pc_job_note)) {
+            senders.forEach { row -> PeerChoice(row.summary(), from == row, ready) { from = row } }
+            val sender = from
+            if (servers.isEmpty()) Text(stringResource(R.string.pc_relay_choose))
+            if (sender != null) servers.forEach { server ->
+                OutlinedButton(enabled = ready, onClick = { linkTo(sender, server) }) { Text(server.string("id")) }
+            }
+        }
+    }
+}
+
+private fun Vps.linkTo(sender: JsonObject, server: JsonObject) {
+    open(R.string.pc_job_take, { jobs("contacts", server) }) { result ->
+        var selected by remember { mutableStateOf<JsonObject?>(null) }
+        SectionCard(server.string("id"), stringResource(R.string.pc_job_note)) {
+            result.jsonArray.map { it.jsonObject }.forEach { row ->
+                PeerChoice(row.summary(), selected == row, ready) { selected = row }
+            }
+            val receiver = selected
+            if (receiver != null) Action(R.string.pc_job_allow) {
+                confirm(R.string.pc_job_allow, R.string.pc_job_note, sender.summary() + " → " + receiver.summary()) {
+                    change(up = true) {
+                        jobs("link", server) {
+                            put("name", sender.summary())
+                            put("sender", sender.obj("target").string("assistant"))
+                            put("target", receiver.obj("target"))
+                            put("title", receiver.summary())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun Vps.Reconnect() {
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -177,3 +249,55 @@ internal fun PeerChoice(label: String, checked: Boolean, enabled: Boolean, selec
 }
 
 internal fun JsonObject.summary() = string("name") + " · " + obj("target").string("assistant").takeLast(6)
+
+private fun Vps.remoteConnection() {
+    open(R.string.pc_relay, {
+        val current = inspectHost()
+        val relay = current["relay"] as? JsonObject
+        val saved = current.on("relay_saved")
+        val live = current.on("relayed") || (relay != null && saved && try {
+            call("pc_check").jsonObject.on("relayed")
+        } catch (_: HomeFailure) { false })
+        buildJsonObject {
+            put("current", current)
+            put("live", live)
+            if (relay == null && !saved) put("hosts", guest("list").jsonObject.getValue("hosts"))
+        }
+    }) { value ->
+        val state = value.jsonObject
+        val current = state.getValue("current").jsonObject
+        val relayed = current.on("relayed")
+        val configured = current["relay"] is JsonObject
+        SectionCard(stringResource(R.string.pc_relay),
+            stringResource(if (relayed) R.string.pc_relay_home else R.string.pc_relay_direct)) {
+            if (configured || current.on("relay_saved")) {
+                Text(stringResource(when {
+                    !configured -> R.string.pc_relay_finish
+                    state.on("live") -> R.string.pc_relay_live
+                    else -> R.string.pc_relay_down
+                }))
+                Action(R.string.pc_relay_off, !relayed) {
+                    confirm(R.string.pc_relay_off, R.string.pc_relay_stop) {
+                        change { call("pc_relay", buildJsonObject { put("op", "off") }) }
+                    }
+                }
+            } else {
+                Text(stringResource(R.string.pc_relay_choose))
+                state.rows("hosts").forEach { device ->
+                    val account = device.string("id")
+                    OutlinedButton(enabled = ready && !relayed, modifier = Modifier.fillMaxWidth(), onClick = {
+                        confirm(R.string.pc_relay_start, R.string.pc_relay_note, account) {
+                            change {
+                                call("pc_relay", buildJsonObject {
+                                    put("op", "on")
+                                    put("account", account)
+                                    put("pin", device.string("pin"))
+                                })
+                            }
+                        }
+                    }) { Text(account) }
+                }
+            }
+        }
+    }
+}

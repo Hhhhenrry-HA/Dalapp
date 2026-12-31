@@ -1,5 +1,7 @@
 //! Paired computers live in the phone vault, never in the SSH directory.
 //! The collaboration book follows the home, not an IP or a display name.
+mod jobs;
+mod relay;
 mod transport;
 use super::{Settings, field, load_bytes, local, save, vps};
 use dalapp_kernel::{Error, Result};
@@ -14,6 +16,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Device {
     address: Address,
+    relay: Option<relay::Route>,
     pub(super) grant: vps::Grant,
 }
 type Devices = BTreeMap<String, Device>;
@@ -55,7 +58,14 @@ impl Device {
         let old = self.address.addresses.clone();
         let mut body = frame.clone();
         body["phone"] = json!(s.home);
-        let response = transport::exchange(self, &body, cancel)?;
+        let mut response = transport::exchange(self, &body, cancel)?;
+        // PC_OFFLINE is returned only before any request byte is written.
+        if response["code"] == "PC_OFFLINE" && self.relay.is_some() {
+            response = relay::through(s, self, &body, cancel)?;
+        }
+        if frame["method"] == "inspect" && response["status"] == "ok" {
+            response["value"]["relay_saved"] = json!(self.relay.is_some());
+        }
         if response["status"] == "ok" && old != self.address.addresses {
             self.persist(s).map_err(|_| Error::Unconfirmed)?;
         }
@@ -116,6 +126,7 @@ fn pair(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn() -> bool) ->
     }
     let saved = existing.is_some();
     let mut device = Device {
+        relay: existing.as_ref().and_then(|d| d.relay.clone()),
         grant: match existing {
             Some(d) => d.grant,
             None => vps::Grant::issue(&address.home)?,
@@ -190,6 +201,9 @@ pub(super) fn request(
         return pair(s, req, cancel);
     }
     let mut device = selected(s, req)?;
+    if matches!(method, "pc_forget" | "revoke") && device.relay.is_some() {
+        return Ok(fail("RELAY_IN_USE"));
+    }
     if method == "pc_forget" {
         forget(s, &device)?;
         return Ok(ok(Value::Null));
@@ -204,6 +218,16 @@ pub(super) fn request(
             || !seen["generation"].is_string())
     {
         return Ok(fail("AUTH"));
+    }
+    if method == "pc_relay" {
+        return relay::change(s, &mut device, req, cancel);
+    }
+    if method == "pc_jobs" {
+        return jobs::manage(s, &mut device, req, cancel);
+    }
+    if method == "pc_check" {
+        let frame = json!({"method":"inspect","home":device.grant.home,"secret":device.grant.secret,"phone":s.home});
+        return relay::through(s, &device, &frame, cancel);
     }
     let read = match method {
         "inspect" => true,

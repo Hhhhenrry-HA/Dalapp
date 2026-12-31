@@ -135,6 +135,7 @@ internal fun Vps.members() {
             SectionCard(member.string("name"), member.obj("target").string("assistant")) {
                 Text(stringResource(when {
                     !member.on("active") -> R.string.peer_cleanup
+                    member.on("assignment") -> R.string.pc_job_only
                     member.on("send") -> R.string.peer_send_allowed
                     else -> R.string.peer_read
                 }))

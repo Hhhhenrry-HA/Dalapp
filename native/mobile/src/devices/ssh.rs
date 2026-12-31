@@ -289,6 +289,28 @@ impl Pipe {
         program: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
+        Self::channel(network, account, program, None, cancel)
+    }
+
+    pub(super) fn tunnel(
+        network: &Arc<Network>,
+        account: &Account,
+        port: u16,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Self, Value)> {
+        if port < 49152 {
+            return Err(Error::Denied);
+        }
+        Self::channel(network, account, None, Some(port), cancel)
+    }
+
+    fn channel(
+        network: &Arc<Network>,
+        account: &Account,
+        program: Option<&str>,
+        tunnel: Option<u16>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Self, Value)> {
         let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
         let route = network
             .proxy(&account.url(), None, &Arc::new(AtomicBool::new(false)))
@@ -326,6 +348,9 @@ impl Pipe {
             return Ok((pipe, json!({"status":"connection"})));
         }
         let mut login = account.public();
+        if let Some(port) = tunnel {
+            login["loopback"] = json!(port);
+        }
         login["key"] = json!(account.key);
         login["password"] = json!(account.password);
         let options = serde_json::to_vec(&login).map_err(|_| Error::Invalid)?;

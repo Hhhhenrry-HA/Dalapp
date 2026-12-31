@@ -1,6 +1,8 @@
 //! LAN link between the management phone and its Windows resident. The
 //! invitation is transient. A locator on its own never authorizes a request.
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop-client")]
+pub mod client;
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},

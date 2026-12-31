@@ -2,6 +2,7 @@
 import { $, h, icon, action, tool, row, modal, closeModal, replace, notice } from './view.js';
 import { pc, word as w, fileWords as f, message } from './strings.js';
 import { paintCode } from './session.js';
+import { nonce } from './workspace.js';
 
 const mark = `<svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="15" fill="#172129"/><g fill="#6d7f8e"><circle cx="25" cy="52" r="5"/><circle cx="40" cy="52" r="5"/></g><g fill="#fffbf2"><ellipse cx="22.5" cy="18" rx="4.8" ry="10.5"/><ellipse cx="41.5" cy="18" rx="4.8" ry="10.5"/><ellipse cx="32" cy="34.5" rx="15.5" ry="19.5"/></g><g fill="#354959"><ellipse cx="27" cy="28.5" rx="1.5" ry="2"/><ellipse cx="37" cy="28.5" rx="1.5" ry="2"/></g><g fill="#f4acb3"><ellipse cx="24.5" cy="34" rx="2.8" ry="1.5"/><ellipse cx="39.5" cy="34" rx="2.8" ry="1.5"/></g></svg>`;
 
@@ -329,6 +330,7 @@ export function desktopControls(shell, ctx) {
   caption(shell, ctx.error);
   const pair = pairing(ctx, shell);
   const projects = localProjects({ ...ctx, shell });
+  const visitors = guestControls(ctx);
   const pages = {
     access: [
       pc.here,
@@ -340,6 +342,7 @@ export function desktopControls(shell, ctx) {
         block(pc.scope, '<div id="pcSystem">' + w.load + '</div>'),
     ],
     commands: [pc.here, 'term', pc.commands, 'PowerShell 权限 项目 文件夹 工作区 命令', projects.page],
+    visitors: [pc.here, 'people', pc.visitors, pc.visitorNote, visitors.page],
     version: [
       pc.here,
       'info',
@@ -415,9 +418,11 @@ export function desktopControls(shell, ctx) {
   function page() {
     pair.show();
     if ($('pcProjects')) projects.load().catch(ctx.error);
+    if ($('pcGuests')) visitors.load().catch(ctx.error);
     if ($('pcVersion') || $('pcSystem')) sync();
   }
   async function command(op, id) {
+    if (op.startsWith('guest-')) return visitors.act(op.slice(6), id);
     switch (op) {
       case 'add':
         return modal(
@@ -483,4 +488,88 @@ export function desktopControls(shell, ctx) {
   window.addEventListener('dalapp-hidden', pair.end);
   sync();
   return { pages, command, page, pair, updateLink };
+}
+
+function guestControls(ctx) {
+  let dialog, reading = 0, sending = false;
+  const page = () => block(pc.visitors, '<section id="pcGuests">' + w.load + '</section>');
+  async function load() {
+    const pane = $('pcGuests');
+    if (!pane) return;
+    const data = await ctx.read('visits');
+    const people = ctx.people();
+    const controls = data.invited.map((v) => copy(
+      people.find((p) => p.id === v.assistant)?.name || v.assistant.slice(-8),
+      v.peer.slice(-8),
+      button(v.send ? 'guest-limit' : 'guest-allow', v.send ? pc.readOnly : pc.allowSend, v.id) +
+        button('guest-revoke', pc.takeBack, v.id)
+    ));
+    const other = data.clients.map((v) => copy(v.home.slice(-8), v.assistant.slice(-8),
+      button('guest-chat', pc.openGuest, v.id) + button('guest-leave', pc.leave, v.id)));
+    if (!pane.isConnected) return;
+    replace(pane, note(pc.visitorNote) + controls.join('') + button('guest-refresh', pc.visitorRefresh) +
+      (people.length ? selector(pc.manage, 'pcInviteTarget', people, people[0].id) + primary('guest-offer', pc.offer)
+                     : note(pc.empty)) +
+      block(pc.visitorHost, other.join('') + field(pc.letter,'pcLetter',4096) + primary('guest-accept', pc.join)));
+  }
+  async function open(id, after) {
+    const seq = ++reading;
+    const result = await ctx.read('visit', { id, request: { op:'dialog', after } });
+    if (reading !== seq || !$('pcGuests')?.isConnected) return;
+    const lines = result.records.flatMap((r) => r.lines.map((line) =>
+        '<p class="prefNote"><b>' + h(line.user ? w.me : pc.visitorHost) + '</b> ' + h(line.text) + '</p>'));
+    dialog = {id, ...result};
+    modal(pc.openGuest, lines.join('') + button('guest-chat', pc.visitorRefresh, id) +
+      (result.next != null ? button('guest-more', pc.visitorMore, id) : '') +
+      (result.send && result.ready && result.writable
+        ? field(pc.visitorText,'pcGuestText',8000) + primary('guest-send',pc.visitorSend)
+        : note(pc.readOnly)));
+  }
+  async function act(op, id) {
+    try {
+      if (op === 'offer') {
+        if (!(await ctx.read('pair_status')).paired) return notice(pc.needPhone);
+        const invite = await ctx.write('invite_visitor', { assistant: $('pcInviteTarget').value });
+        modal(pc.offer, note(pc.expiresSoon) + '<textarea id="pcCopyLetter" readonly></textarea>');
+        $('pcCopyLetter').value = JSON.stringify(invite);
+        $('pcCopyLetter').select();
+        return;
+      }
+      if (op === 'accept') {
+        let invite;
+        try { invite = JSON.parse($('pcLetter').value); }
+        catch { return notice(pc.visitorInvalid); }
+        await ctx.write('join_visitor', { invite });
+      }
+      if (op === 'leave') await ctx.write('forget_visit', {id});
+      if (['revoke','allow','limit'].includes(op)) {
+        if (op === 'revoke' && !confirm(pc.takeBackNote)) return;
+        await ctx.write('visitor_rights', {id, send:op === 'allow', revoke:op === 'revoke'});
+      }
+      if (op === 'chat') return await open(id);
+      if (op === 'more') return await open(id, dialog.next);
+      if (op === 'send') {
+        if (sending || !dialog?.send) return;
+        const text = $('pcGuestText').value.trim();
+        if (!text) return;
+        const {id, selection, policy, history} = dialog;
+        sending = true;
+        try {
+          await ctx.write('visit', {id, request:{op:'send', request:nonce(), selection, policy, history, text}});
+          if ($('pcGuestText')) $('pcGuestText').value = '';
+        } catch (error) {
+          if (!['uncertain','unconfirmed'].includes(error.message)) throw error;
+          dialog.send = false;
+          return notice(pc.visitorUnknown);
+        } finally { sending = false; }
+        return await open(id);
+      }
+      return await load();
+    } catch (e) {
+      if (e.message === 'denied') { dialog = null; closeModal(); return notice(pc.visitorGone); }
+      if (e.message === 'missing') return notice(pc.visitorOffline);
+      throw e;
+    }
+  }
+  return {page, load, act};
 }

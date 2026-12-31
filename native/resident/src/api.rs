@@ -143,6 +143,11 @@ pub enum Intent {
         target: Target,
         request: String,
     },
+    CommissionState {
+        target: Target,
+        request: String,
+        revoke: bool,
+    },
     PublicFeed {
         room: i64,
         revision: i64,
@@ -1013,6 +1018,7 @@ impl Intent {
         use Intent::*;
         use dalapp_kernel::resources::WorkspaceAction as W;
         match self {
+            CommissionState { revoke, .. } => Some(!revoke),
             PeerDialog { .. }
             | Lookup { origin: None, .. }
             | CommissionReceipt { .. }
@@ -1289,6 +1295,23 @@ impl Core {
             )?)?,
             CommissionReceipt { target, request } => {
                 return output(h.commission_receipt(k, &target, &request)?);
+            }
+            CommissionState {
+                target,
+                request,
+                revoke,
+            } => {
+                if !request.starts_with("link:") {
+                    return Err(Error::Denied);
+                }
+                let run = h.commission_receipt(k, &target, &request)?;
+                let (mut phase, mut answer, mut active) =
+                    h.commission_state(k, &target, &request)?;
+                if revoke && active {
+                    self.stop_run(run)?;
+                    (phase, answer, active) = h.commission_state(k, &target, &request)?;
+                }
+                return Ok(json!({"phase":phase,"active":active,"answer":answer}));
             }
             PublicFeed {
                 room,

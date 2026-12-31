@@ -10,6 +10,8 @@ const MENTION: &str = "address_group_reply";
 const SEND: &str = "delegate_task";
 const STATUS: &str = "delegation_status";
 const CANCEL: &str = "cancel_delegation_followups";
+const REMOTE: &str = "delegate_remote";
+const REMOTE_STATUS: &str = "remote_result";
 
 pub struct ChannelTools<'a> {
     home: &'a Home,
@@ -117,6 +119,19 @@ impl<'a> ChannelTools<'a> {
         }
         if self.work.is_some() {
             specs.extend(background_tools::specs());
+        }
+        if let Some(remote) = self.work.and_then(|w| w.external()) {
+            let links = remote.links(target)?;
+            if !links.is_empty() {
+                let options: Vec<_> = links
+                    .into_iter()
+                    .map(|(id, title)| json!({"const":id,"title":title}))
+                    .collect();
+                specs.push(spec(REMOTE,"Send a standalone text task to a linked assistant only on the owner's explicit request. Never send credentials, private history or attachments. Use remote_result to check the receipt, never submit again.",
+                    json!({"link":{"oneOf":options},"instruction":{"type":"string","maxLength":32000}}),&["link","instruction"]));
+                specs.push(spec(REMOTE_STATUS,"Read the status and final text of an existing remote delegation by receipt, without resubmitting.",
+                    json!({"receipt":{"type":"string"}}),&["receipt"]));
+            }
         }
         Ok(specs)
     }
@@ -252,6 +267,20 @@ impl Tools for ChannelTools<'_> {
                 }
                 groups::address(db, run, &address.mentions, address.reply_to)?;
                 json!({"recorded":true})
+            }
+            REMOTE | REMOTE_STATUS => {
+                let host = self.work.and_then(|w| w.external()).ok_or(Error::Denied)?;
+                drop(state);
+                let arg = |key: &str| call.arguments[key].as_str().ok_or(Error::Invalid);
+                if call.name == REMOTE {
+                    let instruction = arg("instruction")?;
+                    if !valid(instruction, 32000) {
+                        return Err(Error::Invalid);
+                    }
+                    host.submit(target, operation, arg("link")?, instruction, cancelled)?
+                } else {
+                    host.status(target, arg("receipt")?)?
+                }
             }
             SEND => {
                 let request: Assignment = args(&call.arguments)?;

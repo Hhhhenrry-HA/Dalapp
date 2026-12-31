@@ -63,12 +63,51 @@ def replace(user, previous, updated):
     layout.atomic_file(folder, KEYS.name, updated)
 
 
+RELAY = re.compile(rb'restrict,port-forwarding,permitlisten="127\.0\.0\.1:([0-9]{5})",'
+                   rb'permitopen="127\.0\.0\.1:1",command="/bin/false" ssh-ed25519 '
+                   rb'([A-Za-z0-9+/]{68}) dalapp-relay-([a-f0-9]{32})\n')
+
+
+def relay_lines(user):
+    for line in keys(user).splitlines(True):
+        match = RELAY.fullmatch(line)
+        if match:
+            yield line, match[3].decode(), int(match[1])
+
+
+def relay(user, data):
+    home = data["desktop"]
+    r.require(layout.HOME_ID.fullmatch(home), "INPUT")
+    previous = keys(user)
+    mine = {line for line, owner, _ in relay_lines(user) if owner == home}
+    lines = b"".join(line for line in previous.splitlines(True) if line not in mine)
+    if data["op"] == "add":
+        key, port = data["key"], data["port"]
+        r.require(type(port) is int and 49152 <= port <= 65535
+                  and not any(other == port and owner != home for _, owner, other in relay_lines(user)), "RELAY_PORT")
+        entry = (f'restrict,port-forwarding,permitlisten="127.0.0.1:{port}",permitopen="127.0.0.1:1",'
+                 f'command="/bin/false" ssh-ed25519 {key} dalapp-relay-{home}\n').encode("ascii")
+        r.require(RELAY.fullmatch(entry) and base64.b64decode(key, validate=True).startswith(
+            b"\0\0\0\x0bssh-ed25519\0\0\0 "), "INPUT")
+        if lines and not lines.endswith(b"\n"):
+            lines += b"\n"
+        lines += entry
+    else:
+        r.require(data["op"] == "remove", "INPUT")
+    replace(user, previous, lines)
+    return {"desktop": home, "enabled": data["op"] == "add"}
+
+
 def revoke(user, entries, tokens):
     # Deny first, including established SSH connections that have not
     # dispatched yet. Keep the exact line until cleanup is acknowledged.
     for token in tokens:
         entries[token]["enabled"] = False
     save(user, entries)
+    for token in tokens:
+        member = entries[token]
+        if member.get("assignment"):
+            stop_assignments(user, token, member)
     previous = keys(user)
     lines = {login(entries[token]["key"], token) for token in tokens}
     replace(user, previous, b"".join(line for line in previous.splitlines(True) if line not in lines))
@@ -89,6 +128,7 @@ def manage(user, view, data):
     op = data["op"]
     if op == "list":
         return [dict(id=k, name=v["name"], target=v["target"], send=v["send"],
+                     assignment=v.get("assignment", False),
                      active=v["enabled"] and v["generation"] == view["generation"] and
                      login(v["key"], k) in keys(user).splitlines(True))
                 for k, v in entries.items() if "key" in v]
@@ -98,7 +138,7 @@ def manage(user, view, data):
         r.require(token in entries and "key" in entries[token], "CHANGED")
         revoke(user, entries, [token])
         return None
-    r.require(op == "accept" and token not in entries, "MEMBER")
+    r.require(op in ("accept", "link") and token not in entries, "MEMBER")
     key = data["key"]
     blob = base64.b64decode(key, validate=True)
     r.require(len(blob) == 104 and blob.startswith(b"\0\0\0\x13ecdsa-sha2-nistp256\0\0\0\x08nistp256\0\0\0\x41\x04")
@@ -120,12 +160,65 @@ def manage(user, view, data):
                  "dalapp-host.service.in", "phone_switch.py", "phone.py", "family.py"):
         layout.atomic_file(directory, file, r.read_file(layout.BASE / file, LIMIT))
     entries[token] = dict(key=key, hash=digest, enabled=False, name=name, target=target,
+                          assignment=op == "link", receipts={},
                           send=data["send"], generation=view["generation"])
     save(user, entries)
     separator = b"\n" if previous and not previous.endswith(b"\n") else b""
     replace(user, previous, previous + separator + login(key, token))
     entries[token]["enabled"] = True
     save(user, entries)
+
+
+def status(user, view, member, request, revoke=False):
+    import phone
+    try:
+        return phone.run_host(user, view, "request", {
+            "action": "commission_state", "target": member["target"],
+            "request": request, "revoke": revoke,
+        })
+    except Failure as error:
+        if error.code == "missing":
+            return {"active": False, "phase": "missing", "answer": None}
+        raise
+
+
+def stop_assignments(user, token, member):
+    if not member["receipts"]:
+        return
+    import phone
+    view = phone.inspect(user, None, False)
+    view.update(active=True, failed=False)
+    for receipt in member["receipts"]:
+        result = status(user, view, member, f"link:{token}:{receipt}", revoke=True)
+        r.require(not result["active"], "STOPPING")
+
+
+def assignment(user, token, member, view, req):
+    import phone
+    number = req["request"]
+    r.require(layout.HOME_ID.fullmatch(number), "INPUT")
+    request = f"link:{token}:{number}"
+    view.update(active=True, failed=False)
+    if req["action"] == "submit":
+        text = req["text"]
+        r.require(isinstance(text, str) and 0 < len(text.encode()) <= 32000, "INPUT")
+        digest = r.digest(text.encode())
+        entries = registry(user)
+        attempts = entries[token]["receipts"]
+        if number in attempts:
+            r.require(attempts[number] == digest, "CHANGED")
+        else:
+            # Record before admission; even a lost local response cannot
+            # authorize a second dispatch, or prevent a later revocation.
+            attempts[number] = digest
+            save(user, entries)
+            target = member["target"]
+            model = phone.run_host(user, view, "request", dict(action="models", target=target))
+            phone.run_host(user, view, "request", dict(action="commission", target=target, text=text,
+                title=member["name"], request=request, selection=model["revision"], policy=model["policy"]))
+    else:
+        r.require(req["action"] == "status", "AUTH")
+    return status(user, view, member, request)
 
 
 def access(user, token, req):
@@ -138,6 +231,8 @@ def access(user, token, req):
               and req["home"] == view["home"], "MEMBER_REVOKED")
     r.require(view["slot"] and not view["pending"], "INACTIVE")
     action = req["action"]
+    if member.get("assignment"):
+        return assignment(user, token, member, view, req)
     intent = {"target": target, "action": action}
     if action == "peer_dialog":
         intent.update(after=req.get("after"))

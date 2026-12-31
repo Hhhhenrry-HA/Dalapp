@@ -125,6 +125,10 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
         fun status(code: String) = buildJsonObject {
             put("status", code)
             if (code == "probe") put("pin", observed)
+            if (code == "connected") {
+                val hostKey = checkNotNull(session).hostKey
+                put("serverKey", hostKey.type + " " + hostKey.key)
+            }
         }.toString().encodeToByteArray()
         val link = checkNotNull(session)
         link.serverAliveInterval = 12_000
@@ -158,7 +162,16 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
         }
         check(expected.isNotEmpty() && expected == observed)
         if (Thread.currentThread().isInterrupted) return status("connection")
-        val stream: Channel = if (command == null) {
+        val loopback = account["loopback"]?.jsonPrimitive?.int
+        val stream: Channel = if (loopback != null) {
+            require(command == null && loopback in 49152..65535)
+            (link.openChannel("direct-tcpip") as com.jcraft.jsch.ChannelDirectTCPIP).apply {
+                setHost("127.0.0.1")
+                setPort(loopback)
+                setOrgIPAddress("127.0.0.1")
+                setOrgPort(0)
+            }
+        } else if (command == null) {
             (link.openChannel("shell") as ChannelShell).apply {
                 setPtyType("xterm-256color")
                 setPtySize(80, 24, 0, 0)

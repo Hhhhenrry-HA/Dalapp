@@ -78,6 +78,7 @@ fn answer(
     socket: &Arc<Socket>,
     tcp: TcpStream,
 ) -> io::Result<()> {
+    let relayed = tcp.peer_addr()?.ip().is_loopback();
     let tls = ServerConnection::new(socket.tls.clone()).map_err(io::Error::other)?;
     let budget = Duration::from_secs(12);
     let stop = || host.stopping().load(Ordering::Acquire);
@@ -88,18 +89,19 @@ fn answer(
     protocol::send(&mut stream, &protocol::hello(host.identity()), 512)?;
     let frame = protocol::receive(&mut stream, protocol::REQUEST)?;
     let reply = link
-        .dispatch(host, grant, socket, frame)
+        .dispatch(host, grant, socket, frame, relayed)
         .unwrap_or_else(|e| fault(crate::error_code(e)));
     // Recheck after any blocking resident call and before disclosing data.
     if reply["status"] == "ok"
         && let Some(generation) = reply.get("generation")
     {
         let current = link.state(host.identity()).map_err(io::Error::other)?;
-        if current
-            .record
-            .as_ref()
-            .is_none_or(|r| *generation != r.generation)
-        {
+        if current.record.as_ref().is_none_or(|r| {
+            *generation != r.generation
+                || reply["visitor"]
+                    .as_str()
+                    .is_some_and(|id| !r.visitors.contains_key(id))
+        }) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
@@ -133,7 +135,10 @@ pub(super) fn listen(link: &Link, host: &Resident, grant: &Grant) {
             if Arc::strong_count(&capacity) <= 4
                 && let Ok((tcp, remote)) = sock.tcp.accept()
             {
-                if private(remote) && tcp.local_addr().is_ok_and(private) {
+                if (private(remote) && tcp.local_addr().is_ok_and(private))
+                    || (remote.ip().is_loopback()
+                        && tcp.local_addr().is_ok_and(|addr| addr.ip().is_loopback()))
+                {
                     let slot = capacity.clone();
                     let _connection = thread::Builder::new()
                         .name("dalapp-phone".into())

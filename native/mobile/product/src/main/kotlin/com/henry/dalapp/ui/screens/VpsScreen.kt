@@ -149,6 +149,10 @@ internal fun Vps.connectionIssue(code: String?) = when {
 internal fun vpsIssue(code: String?) = when (code) {
     "PC_OFFLINE" -> R.string.pc_offline
     "PC_IDENTITY" -> R.string.pc_identity
+    "RELAYED" -> R.string.pc_relay_home
+    "RELAY_PORT" -> R.string.pc_relay_port
+    "RELAY_IN_USE" -> R.string.pc_relay_in_use
+    "RELAY_DOWN" -> R.string.pc_relay_down
     "PC_QR" -> R.string.pc_rescan
     "PC_EXPIRED" -> R.string.pc_expired
     "WEB_EXPIRED" -> R.string.web_expired

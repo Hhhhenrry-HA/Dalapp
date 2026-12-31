@@ -269,6 +269,8 @@ def manage_locked(user, action):
         return {"enabled": False}
     program = verified_slot(user, token)
     if action == "uninstall":
+        import family
+        r.require(not any(family.relay_lines(user)), "RELAY_IN_USE")
         r.require(system.stopped(state) and state["UnitFileState"] == "disabled", "ACTIVE")
         r.require(set(program.parent.iterdir()) == {program, program.parent / r.MANIFEST}, "SLOT")
         revoke_phone(user)

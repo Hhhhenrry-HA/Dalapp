@@ -136,6 +136,9 @@ pub(super) struct Endpoint {
     grant: Grant,
 }
 impl Endpoint {
+    pub(super) fn jobs(&self) -> std::sync::Arc<dyn dalapp_kernel::channels::RemoteJobs> {
+        self.pairing.jobs.clone()
+    }
     pub(super) fn new(root: &Path, commands: crate::commands::Commands) -> Self {
         Self {
             pairing: pairing::Link::new(root, commands),
@@ -254,6 +257,8 @@ impl Endpoint {
                 "pair_status" | "pair_code" | "pair_cancel" | "unpair" => {
                     self.pairing.local(host, &data)?
                 }
+                "visits" | "invite_visitor" | "visitor_rights" | "join_visitor" | "visit"
+                | "forget_visit" => self.pairing.guests(host, &data)?,
                 "commands" => self
                     .pairing
                     .settings

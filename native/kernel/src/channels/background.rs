@@ -647,6 +647,28 @@ fn commissioned(
 }
 
 impl Home {
+    /// Only the initially commissioned exchange, never later owner replies
+    /// or the worker's private attachments and tool receipts.
+    pub fn commission_state(
+        &self,
+        key: &Credential,
+        target: &Target,
+        request: &str,
+    ) -> Result<(Phase, Option<String>, bool)> {
+        let state = self.state()?;
+        Grant::owner(&state.db, key)?;
+        self.check_target(&state.db, target)?;
+        let id = commissioned(&state.db, &target.assistant, request)?
+            .ok_or(Error::Missing)?
+            .0;
+        let (phase, answer): (Phase, Option<String>) = state.db.query_row(
+            "SELECT r.phase,c.answer FROM runs r JOIN ch_runs c ON c.run=r.id WHERE r.id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((phase, answer, phase.occupies_slot()))
+    }
+
     pub fn commission_receipt(
         &self,
         key: &Credential,

@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 dalapp-kernel = { path = "../kernel" }
-dalapp-resident = { path = "../resident" }
+dalapp-resident = { path = "../resident", features = ["desktop-client"] }
 jni = { version = "0.21", default-features = false }
 serde_json.workspace = true
 serde.workspace = true

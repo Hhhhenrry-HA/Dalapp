@@ -152,6 +152,7 @@ impl ResourcePort {
 }
 
 pub struct Ports {
+    jobs: Option<Arc<dyn dalapp_kernel::channels::RemoteJobs>>,
     registry: RwLock<Models>,
     resources: ResourcePort,
     place: Option<String>,
@@ -162,6 +163,7 @@ pub struct Ports {
 impl Default for Ports {
     fn default() -> Self {
         Self {
+            jobs: None,
             registry: RwLock::default(),
             resources: ResourcePort::Platform(Box::new(Unavailable)),
             place: None,
@@ -172,6 +174,10 @@ impl Default for Ports {
     }
 }
 impl Ports {
+    pub fn with_remote_jobs(mut self, jobs: Arc<dyn dalapp_kernel::channels::RemoteJobs>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
     /// Waits before automatic retries of a model step the service confirmed it
     /// did not perform. Without this the kernel waits 1, 2 and 4 seconds.
     pub fn with_retry_delays(mut self, delays: Vec<std::time::Duration>) -> Self {

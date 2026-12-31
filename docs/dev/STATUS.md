@@ -6,6 +6,8 @@
 
 ### 第七批第一步：切换前验收与修复
 
+- **38 跨端候选**：[原机交接首轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52878075419)修复旧模型上限字段读取类型后，[复验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52878476764)双架构 Linux、Web、Windows 打包和内核离线通过。随后接入[电脑跨网、受邀访问及独立委托](DECISIONS.md#319-电脑连接与委托隔离2026-12-31)，须按[升级契约](../../native/mobile/EVIDENCE.md#0038-升级验收契约)复核新成品。
+
 - **0.0.38 交接施工中**，按[分工](DECISIONS.md#317-切换前分工2026-12-31)和[决定 #318](DECISIONS.md#318-0038-一次性交接2026-12-31)。首轮候选接原机副本、号码对应、私聊与资料转换、手机启动及宿主首次接管，按[升级契约](../../native/mobile/EVIDENCE.md#0038-升级验收契约)在隔离账户复核。真实设备由主人验收。跨网中继、受邀访问与独立委托以及正式安装交接仍为发布前事项。
 
 - [首轮联合候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52797357048/job/163425816645)的 Linux ARM64 离线恢复在重新取得写锁时返回 `Locked`。修复并发启动子进程暂留同一锁句柄导致的关库重开竞态：全部连接关闭后主动解锁，仍有写者立即拒绝。保留原始失败场景，另固定旧句柄晚关的时序。

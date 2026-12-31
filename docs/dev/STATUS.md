@@ -6,6 +6,8 @@
 
 ### 0.0.41 正式发布交接
 
+- [首轮正式流程](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52962114766/job/163981655059)在安卓编译时发现新建 VPS 任务页仍用旧的返回调用。编辑器只退回任务列表，外层页面按实际入口退出，移除空回调。保留原发布验收条件，按主人要求重推后确认云端接手即交接。
+
 - [0.0.40](https://github.com/Hhhhenrry-HA/Dalapp/releases/tag/v0.0.40) 已发布。Windows 原装程序在旧库空锁文件处迁移失败；[决定 #324](DECISIONS.md#324-原机升级保留既有身份2026-12-31)的修正工具先在副本、后在本机完成迁移。已核对原件和备份，原装 40 复开并连接成功；1 位助手、1 问 1 答、4 项技能，7 项服务授权待确认。
 - [发布范围](../releases/v0.0.41.md)与[验收条件](../../native/mobile/EVIDENCE.md#40-后原机升级待验)。真实 VPS 只读核对：旧服务运行中，2 位有效助手、696 条消息，未修改目录权限或切换服务。新增旧名单补迁及服务器身份核对；真实手机升级和真实 VPS 停服迁移待验。正式构建与上架以 [Release Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/release.yml) 为准。
 

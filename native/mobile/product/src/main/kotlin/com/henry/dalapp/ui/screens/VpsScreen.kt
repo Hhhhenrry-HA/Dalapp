@@ -148,6 +148,11 @@ internal class Vps(
         job?.cancel()
         busy = false
         if (root || page === entry) return exit()
+        backToParent()
+    }
+
+    fun backToParent() {
+        if (busy || root) return
         pages.removeAt(pages.lastIndex)
         result = null
         refresh()

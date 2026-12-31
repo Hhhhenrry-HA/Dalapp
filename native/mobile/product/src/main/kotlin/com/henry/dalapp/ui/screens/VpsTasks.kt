@@ -75,7 +75,7 @@ private fun Vps.createRemoteTask() {
         TaskEditorScreen(
             original = null, options = options, assistant = options.people.singleOrNull()?.id,
             saving = !ready, failed = issue.takeIf { it != 0 },
-            remoteDevice = label, onBack = { if (!busy) back {} },
+            remoteDevice = label, onBack = { backToParent() },
             onCreateWorkspace = { target, name ->
                 launch {
                     intent("project") { put("target", target); put("name", name) }

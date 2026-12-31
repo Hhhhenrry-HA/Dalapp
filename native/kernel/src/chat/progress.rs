@@ -12,6 +12,7 @@ pub struct TurnProgress {
     batch: Option<i64>,
     input: Option<i64>,
     summarizing: bool,
+    summary_pending: bool,
     input_token: Option<String>,
     delegation: Option<crate::channels::Approval>,
     failure: Option<Failure>,
@@ -60,6 +61,7 @@ impl Home {
                     batch: r.get(2)?,
                     input: r.get(3)?,
                     summarizing: r.get(4)?,
+                    summary_pending: state.compression.blocked.get(&target.assistant) == Some(&run),
                     delegation: None,
                     failure: None,
                     input_token: if phase == Phase::Requesting {

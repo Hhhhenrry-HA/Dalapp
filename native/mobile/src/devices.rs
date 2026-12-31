@@ -6,6 +6,7 @@ mod pc;
 mod peers;
 mod ssh;
 mod terminal;
+pub(super) mod upgrade37;
 mod vps;
 use crate::{
     Bridge,
@@ -70,6 +71,8 @@ pub(super) fn reset_grants(resources: &Resources<'_>, items: &[Item]) -> Result<
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Account {
+    #[serde(default)]
+    name: String,
     host: String,
     port: u16,
     user: String,
@@ -81,6 +84,45 @@ struct Account {
 }
 
 impl Account {
+    fn new(name: &str, host: &str, port: u16, user: &str) -> Result<Self> {
+        let raw = host.trim().trim_matches(['[', ']']);
+        let host = if let Ok(ip) = raw.parse::<std::net::Ipv6Addr>() {
+            format!("[{ip}]")
+        } else {
+            if raw.is_empty()
+                || raw.len() > 253
+                || !raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            {
+                return Err(Error::Invalid);
+            }
+            url::Host::parse(raw)
+                .map_err(|_| Error::Invalid)?
+                .to_string()
+        };
+        let user = user.trim();
+
+        if port == 0
+            || user.is_empty()
+            || user.len() > 128
+            || user
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            name: name.trim().to_owned(),
+            host,
+            port,
+            user: user.to_owned(),
+            pin: String::new(),
+            key: String::new(),
+            password: String::new(),
+            management: None,
+        })
+    }
     fn url(&self) -> String {
         format!("ssh://{}:{}", self.host, self.port)
     }
@@ -88,17 +130,21 @@ impl Account {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
     fn public(&self) -> Value {
-        json!({"id":self.id(),"pin":self.pin,"host":self.host,"port":self.port,"user":self.user})
+        json!({"id":self.id(),"name":self.name,"ready":self.verified(&self.id()),"stored":self.has_secret(),"pin":self.pin,"host":self.host,"port":self.port,"user":self.user})
+    }
+    fn has_secret(&self) -> bool {
+        !self.key.is_empty() || !self.password.is_empty()
     }
     fn verified(&self, id: &str) -> bool {
+        id == self.id() && self.has_secret() && self.valid_pin()
+    }
+    fn valid_pin(&self) -> bool {
         use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-        id == self.id()
-            && (!self.key.is_empty() || !self.password.is_empty())
-            && self.pin.strip_prefix("SHA256:").is_some_and(|pin| {
-                STANDARD_NO_PAD
-                    .decode(pin)
-                    .is_ok_and(|digest| digest.len() == 32)
-            })
+        self.pin.strip_prefix("SHA256:").is_some_and(|pin| {
+            STANDARD_NO_PAD
+                .decode(pin)
+                .is_ok_and(|digest| digest.len() == 32)
+        })
     }
     fn shell_key(&self, home: &str) -> String {
         let hash = fingerprint(&format!("{home}\0{}\0{}", self.id(), self.pin));
@@ -348,7 +394,7 @@ fn local_permission(host: &str) -> Option<Value> {
 fn installed_account<'a>(accounts: &'a Accounts, plan: &Value) -> Option<&'a Account> {
     accounts
         .get(plan["account"].as_str()?)
-        .filter(|a| plan["pin"] == a.pin)
+        .filter(|a| plan["pin"] == a.pin && a.verified(&a.id()))
 }
 
 fn save(env: &mut JNIEnv, vault: &JObject, key: &str, data: &impl Serialize) -> Result<()> {
@@ -597,60 +643,29 @@ impl Settings<'_, '_, '_> {
             return if op == "files" {
                 files::request(self, editor, account, req)
             } else {
-                self.send(account, &json!({"op":"login"}))
+                Pipe::authenticate(&self.devices.0.network, account)
             };
         }
         if op == "probe" {
-            let raw = field(req, "host")?.trim().trim_matches(['[', ']']);
-            let host = if let Ok(ip) = raw.parse::<std::net::Ipv6Addr>() {
-                format!("[{ip}]")
-            } else {
-                if raw.is_empty()
-                    || raw.len() > 253
-                    || !raw
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-                {
-                    return Err(Error::Invalid);
-                }
-                url::Host::parse(raw)
-                    .map_err(|_| Error::Invalid)?
-                    .to_string()
-            };
-            let user = field(req, "user")?.trim();
-            let port = field(req, "port")?
-                .parse::<u16>()
-                .map_err(|_| Error::Invalid)?;
-            if port == 0
-                || user.is_empty()
-                || user.len() > 128
-                || user
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace() || c == '@')
-            {
-                return Err(Error::Invalid);
-            }
-            let mut account = Account {
-                host,
-                port,
-                user: user.to_owned(),
-                pin: String::new(),
-                key: String::new(),
-                password: String::new(),
-                management: None,
-            };
+            let mut account = Account::new(
+                req["name"].as_str().unwrap_or_default(),
+                field(req, "host")?,
+                field(req, "port")?.parse().map_err(|_| Error::Invalid)?,
+                field(req, "user")?,
+            )?;
             editor.probe = None;
             editor.plan = None;
-            let reply = self.send(&account, &json!({}))?;
+            let reply = Pipe::authenticate(&self.devices.0.network, &account)?;
             if reply["status"] != "probe" {
                 return Ok(reply);
             }
             account.pin = field(&reply, "pin")?.to_owned();
-            if self
-                .accounts
-                .values()
-                .any(|a| a.host == account.host && a.port == account.port && a.pin != account.pin)
-            {
+            if self.accounts.values().any(|a| {
+                a.host == account.host
+                    && a.port == account.port
+                    && !a.pin.is_empty()
+                    && a.pin != account.pin
+            }) {
                 return Ok(json!({"status":"changed"}));
             }
             editor.nonce += 1;
@@ -663,14 +678,24 @@ impl Settings<'_, '_, '_> {
                 return Err(Error::Stale);
             }
             let mut account = editor.probe.clone().ok_or(Error::Stale)?;
-            account.key = field(req, "key")?.trim().to_owned();
-            account.password = field(req, "password")?.to_owned();
+            if req["reuse"] == true {
+                let previous = self
+                    .accounts
+                    .get(&account.id())
+                    .filter(|a| a.pin.is_empty())
+                    .ok_or(Error::Stale)?;
+                account.key.clone_from(&previous.key);
+                account.password.clone_from(&previous.password);
+            } else {
+                account.key = field(req, "key")?.trim().to_owned();
+                account.password = field(req, "password")?.to_owned();
+            }
             if account.key.is_empty() && account.password.is_empty()
                 || account.key.len() > 256 * 1024
             {
                 return Err(Error::Invalid);
             }
-            let reply = self.send(&account, &json!({"op":"login"}))?;
+            let reply = Pipe::authenticate(&self.devices.0.network, &account)?;
             if reply["status"] != "ok" {
                 return Ok(reply);
             }
@@ -739,7 +764,11 @@ impl Settings<'_, '_, '_> {
             editor.probe = None;
             editor.plan = None;
             let id = field(req, "account")?;
-            let account = self.accounts.get(id).ok_or(Error::Stale)?;
+            let account = self
+                .accounts
+                .get(id)
+                .filter(|a| a.verified(id))
+                .ok_or(Error::Stale)?;
             if req["pin"] != account.pin {
                 return Err(Error::Stale);
             }
@@ -926,6 +955,7 @@ mod tests {
     fn shell_grants_do_not_follow_another_server_or_revision() {
         let pin = |byte: u8| format!("SHA256:{}", STANDARD_NO_PAD.encode([byte; 32]));
         let account = Account {
+            name: String::new(),
             host: "server.example".into(),
             port: 22,
             user: "me".into(),

@@ -13,7 +13,7 @@ import kotlinx.serialization.json.*
 
 @Composable
 internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit) {
-    val gate = remember(app) { Upgrade37(app) }
+    val gate = app.handover
     var finished by remember { mutableStateOf(false) }
     var migrating by remember { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -28,6 +28,7 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
                 migrating = true
                 app.resident.settings()
                 result = withContext(Dispatchers.IO) { gate.result() }
+                if (result == null && !gate.repairFailed) finished = true
             } else finished = true
         } catch (e: CancellationException) {
             throw e
@@ -47,6 +48,7 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
     if (!migrating && !problem) return
     val title = when {
         problem -> R.string.upgrade37_error
+        gate.repairFailed -> R.string.upgrade39_incomplete
         data != null -> R.string.upgrade37_done
         else -> R.string.upgrade37_title
     }
@@ -54,6 +56,7 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
         Column(Modifier.verticalScroll(rememberScrollState())) {
             when {
                 problem -> Text(stringResource(failure))
+                gate.repairFailed -> Text(stringResource(R.string.upgrade39_retry))
                 data != null -> {
                     data["summary"]?.jsonObject?.let { summary ->
                         Text(stringResource(R.string.upgrade37_count, summary.number("assistants"),
@@ -77,10 +80,10 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
         }
     }, confirmButton = {
         if (problem) TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.upgrade37_again)) }
-        else if (data != null) TextButton(onClick = {
+        else if (data != null || gate.repairFailed) TextButton(onClick = {
             scope.launch {
                 try {
-                    withContext(Dispatchers.IO) { gate.accept() }
+                    if (!gate.repairFailed) withContext(Dispatchers.IO) { gate.accept() }
                     finished = true
                 } catch (_: java.io.IOException) {
                     failure = R.string.upgrade37_retry

@@ -267,7 +267,7 @@ fn typed_mentions_freeze_a_shared_public_prefix_but_never_private_work() -> Resu
         selection:observed.selection, policy:observed.policy, history:observed.revision,
         compaction:Some(h.compression_preference(k)?),
     };
-    let compact = h.compact_private(k,&l.a,"manual",&stamp,&[(SERVICE,1)])?;
+    let compact = h.compact_private(k,&l.a,"manual",&stamp,&[(SERVICE,1)], false)?;
     let writer = Model(|req:&Request| {
         assert!(sees(req,"private-next"));
         assert!(!sees(req,"PUBLIC_") && !sees(req,"MEMBER_A_ONLY"));

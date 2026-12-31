@@ -14,7 +14,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import kotlinx.serialization.json.*
 
-/** One channel per connection. A null program requests the owner's interactive PTY. */
+/** Authentication checks close the session before opening any remote channel. */
 internal interface AndroidSsh : Closeable {
     fun prepare(settings: ByteArray): Boolean
     fun connect(settings: ByteArray, command: ByteArray?): ByteArray
@@ -140,7 +140,7 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
             val key = account.string("key").encodeToByteArray()
             try {
                 if (key.isEmpty()) {
-                    link.setConfig("PreferredAuthentications", "password")
+                    link.setConfig("PreferredAuthentications", "keyboard-interactive,password")
                     link.setPassword(password.copyOf())
                 } else {
                     link.setConfig("PreferredAuthentications", "publickey")
@@ -162,6 +162,7 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
         }
         check(expected.isNotEmpty() && expected == observed)
         if (Thread.currentThread().isInterrupted) return status("connection")
+        if (account["verify_only"]?.jsonPrimitive?.boolean == true) return status("ok")
         val loopback = account["loopback"]?.jsonPrimitive?.int
         val stream: Channel = if (loopback != null) {
             require(command == null && loopback in 49152..65535)

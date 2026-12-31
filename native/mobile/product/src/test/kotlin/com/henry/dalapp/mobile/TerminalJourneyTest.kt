@@ -34,11 +34,13 @@ internal class TerminalJourneyTest : OriginalScreenJourney() {
                 override fun connect(settings: ByteArray, command: ByteArray?): ByteArray {
                     val account = try { settings.json().jsonObject } finally { settings.fill(0) }
                     if (account.string("pin").isEmpty()) {
-                        check(command != null && account.string("password").isEmpty())
+                        check(command == null && account.flag("verify_only") && account.string("password").isEmpty())
                         return buildJsonObject { put("status", "probe"); put("pin", pin) }.toString().encodeToByteArray()
                     }
                     check(account.string("pin") == pin && account.string("password") == secret)
-                    pty = command == null
+                    check(command == null)
+                    if (account.flag("verify_only")) return """{"status":"ok"}""".encodeToByteArray()
+                    pty = true
                     if (pty) {
                         opened.incrementAndGet()
                         replies.add(hello.copyOfRange(0, 2))
@@ -47,11 +49,7 @@ internal class TerminalJourneyTest : OriginalScreenJourney() {
                     return """{"status":"connected"}""".encodeToByteArray()
                 }
                 override fun write(frame: ByteArray) {
-                    if (!pty) {
-                        check(frame.json().jsonObject.string("op") == "login")
-                        replies.add("{\"status\":\"ok\"}\n".encodeToByteArray())
-                        return
-                    }
+                    check(pty)
                     sent.add(frame.decodeToString())
                     if (sent.size == 1) throw IOException()
                 }
@@ -71,6 +69,12 @@ internal class TerminalJourneyTest : OriginalScreenJourney() {
                     put("nonce", probe.number("nonce")); put("password", secret); put("key", "")
                 }
                 assertEquals("ok", saved.string("status"))
+                val verified = resident.deviceMcp("test_account") {
+                    put("account", saved.string("account")); put("pin", pin)
+                }
+                assertEquals("ok", verified.string("status"))
+                assertEquals(0, opened.get())
+                assertTrue(sent.isEmpty())
             }
         }
         home(false).use { h ->

@@ -83,6 +83,17 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
         "UPDATE messages SET attachmentsJson=? WHERE id=?",
         params![attachment.to_string(), B],
     )?;
+    old.execute_batch("ALTER TABLE messages ADD COLUMN compactionJson TEXT")?;
+    old.execute(
+        "INSERT INTO messages VALUES('4',?,3,'CHECKPOINT','已完成的旧摘要',103,
+        '[]','[]',0,0,?)",
+        params![A, r#"{"archivedThrough":2}"#],
+    )?;
+    old.execute(
+        "INSERT INTO messages VALUES('5',?,4,'CHECKPOINT','失败',104,
+        '[]','[]',0,0,?)",
+        params![A, r#"{"archivedThrough":2,"skipped":true}"#],
+    )?;
     drop(old);
     let db = fs::read(root.join("dalapp.db"))?;
     let convert = || {
@@ -113,6 +124,9 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
         (2, 2, 2, 1)
     );
     assert!(matches!(convert(), Err(Error::Conflict)));
+    repair_phone(&target, &owner, root, root, |_, _| Err(Error::Denied))?;
+    repair_phone(&target, &owner, root, root, |_, _| Err(Error::Denied))?;
+    assert_eq!(db, fs::read(root.join("dalapp.db"))?);
     let home = Home::open(&target, &owner)?;
     assert_eq!(
         (report.groups, report.posts, report.drafts, report.tasks),
@@ -139,6 +153,16 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
             .db
             .prepare("SELECT 1 FROM ch_posts WHERE closed=0")?
             .exists([])?
+    );
+    assert_eq!(
+        state.db.query_row(
+            "SELECT count(*) FROM chat_checkpoints c
+        JOIN chat_memory_progress p ON p.assistant=c.assistant AND p.through_seq=c.through_seq
+        WHERE c.assistant=? AND c.summary='已完成的旧摘要' AND p.lane=0 AND p.pending IS NULL",
+            [records::local_id(A)],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
     );
     let mut check=state.db.prepare("SELECT a.persona,j.question,j.answer,j.phase,m.body,f.bytes,t.bytes
         FROM assistants a JOIN chat_history j ON j.assistant=a.id

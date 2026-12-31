@@ -140,6 +140,7 @@ pub(super) fn guest(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn()
                 return Err(Error::Invalid.into());
             }
             let mut account = Account {
+                name: String::new(),
                 host: field(endpoint, "host")?.to_owned(),
                 user: field(endpoint, "user")?.to_owned(),
                 pin: field(endpoint, "pin")?.to_owned(),

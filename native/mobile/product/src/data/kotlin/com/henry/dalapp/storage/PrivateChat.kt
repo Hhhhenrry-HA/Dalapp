@@ -78,6 +78,7 @@ data class ReplyFrame(
     val resumeStep: String?,
     val receipt: Unresolved?,
     val failure: RequestFailure? = null,
+    val summaryPending: Boolean = false,
 )
 
 class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.() -> Unit) -> JsonElement) {
@@ -282,6 +283,7 @@ class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.(
                     value.getValue("resume_step").jsonPrimitive.contentOrNull,
                     value.objectOrNull("receipt")?.unresolved(ref),
                     turn.objectOrNull("failure")?.let { ResidentJson.decodeFromJsonElement<RequestFailure>(it) },
+                    turn.flag("summary_pending"),
                 )
             )
             if (active) delay(80)
@@ -304,6 +306,7 @@ class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.(
 
     suspend fun compact(stamp: ChatStamp, request: String, settings: CompressionPreference): Long = call(stamp.owner, "compact_private") {
         put("request", request)
+        put("retry_rejected", true)
         putJsonObject("seen") { seen(stamp, settings) }
     }.jsonPrimitive.long
 

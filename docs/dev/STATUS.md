@@ -4,6 +4,11 @@
 
 ## 当前交接
 
+### 39 手机修复发布
+
+- [38 正式版](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52894184488)已发布。按[决定 #321](DECISIONS.md#321-39-先修复手机交接遗漏2026-12-31)补回 SSH 与私聊摘要，处理普通服务器登录、超限读数和手动重试。原件与备份保留，旧实现暂不清理。
+- 本机仅静态检查。正式流程按本次 main 提交核对离线压缩、终端、原机直升及经 38 升级，结果以 [Release Dalapp](https://github.com/Hhhhenrry-HA/Dalapp/actions/workflows/release.yml) 为准。主人实际账号、外部模型、手机及 VPS 验收仍按既定分工。
+
 ### 第七批第一步：切换前验收与修复
 
 - **38 安卓原位升级复验**：[正式首轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52886398841)通过双架构服务、网页、Windows 实装和内核离线验收，安卓停在升级确认前。[隔离定位](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52893112599)发现系统路径映射触发 SQLite `SQLITE_CANTOPEN_SYMLINK`。仅在新建空白临时目录时解析系统路径，仍拒绝旧资料内的链接。模拟器调试服务重连后核验身份。[隔离复验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52893726683)覆盖升级、重开问答、原库和备份摘要一致均通过。正式签发仍以本次 main 完整联验为准。

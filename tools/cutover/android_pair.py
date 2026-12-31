@@ -61,6 +61,7 @@ def labels():
     base = Path("app/src/main/res/values")
     resources = (base / "home.xml", base / "assistant_drawer.xml",
                  Path("native/mobile/product/src/main/res/values/archive.xml"),
+                 Path("native/mobile/product/src/main/res/values/external_tools.xml"),
                  Path("native/mobile/product/src/main/res/values/upgrade37.xml"))
     return {node.attrib["name"]: node.text for path in resources
             for node in xml.parse(path).findall("string")}
@@ -351,7 +352,7 @@ def guest_recovery(package, root, revision):
     return {"archive_sha256": expected, "reopened": True, "readable": result}
 
 
-def handover(package, root, old):
+def handover(package, root, old, *, via38=False):
     """Only this disposable, previously measured API-35 guest. Re-sign both inputs with its temporary key."""
     import shlex
     import uuid
@@ -383,25 +384,52 @@ def handover(package, root, old):
             attachmentsJson,thoughtsJson,toolCallsJson) VALUES
         ('{uuid.uuid4()}','{key}',0,'USER','Question-37',1735689600000,0,'[]','[]','[]'),
         ('{uuid.uuid4()}','{key}',1,'ASSISTANT','{answer}',1735689600001,0,'[]','[]','[]');
+        INSERT INTO messages(id,conversationId,position,role,content,createdAt,isError,
+            attachmentsJson,thoughtsJson,toolCallsJson,compactionJson) VALUES
+        ('{uuid.uuid4()}','{key}',2,'CHECKPOINT','Notes-37',1735689600002,0,
+            '[]','[]','[]','{{"before":5000,"after":200,"archivedThrough":2}}');
         COMMIT;
         PRAGMA wal_checkpoint(TRUNCATE);"""
     shell("sqlite3", prior, shlex.quote(seed))
-    fingerprint = shell("sha256sum", prior).split()[0]
-    require("Success" in adb("install", "--no-incremental", "-r", str(apk), timeout=150), "in-place update failed")
+    services = data + "/databases/dalapp-services.db"
+    server = "Guest-37-" + key[:8]
+    shell("sqlite3", services, shlex.quote(f"""INSERT INTO ssh_environments
+          (id,name,host,port,username,authType,encryptedPassword,encryptedPrivateKeyPem,
+           encryptedPassphrase,remoteRootDir,updatedAt) VALUES
+          ('{uuid.uuid4()}','{server}','guest.invalid',2222,'ubuntu','PASSWORD','','','','',1735689600001);
+          PRAGMA wal_checkpoint(TRUNCATE);"""))
+    originals = {path: shell("sha256sum", path).split()[0] for path in (prior, services)}
+    def update(path):
+        require("Success" in adb("install", "--no-incremental", "-r", str(path), timeout=150),
+                "in-place update failed")
+    update(root / "bridge.apk.guest.apk" if via38 else apk)
     launch(package)
     control(package, navigation["upgrade37_done"])
     tap(package, navigation["upgrade37_continue"])
     control(package, navigation["home_me"])
+    if via38:
+        shell("am", "force-stop", package)
+        update(apk)
+        launch(package)
+        control(package, navigation["home_me"])
     launch(package)
-    control(package, navigation["home_me"])
+    for name in ("home_me", "assistant_drawer_devices", "ext_ssh_accounts"):
+        tap(package, navigation[name], scroll=True)
+    control(package, server, scroll=True)
+    control(package, "ubuntu@guest.invalid:2222", scroll=True)
     shell("am", "force-stop", package)
-    for source in (prior, base + "/backup-v37-*/dalapp.db"):
-        require(shell("sha256sum", source).split()[0] == fingerprint, "source or backup changed")
+    for path, fingerprint in originals.items():
+        for source in (path, base + "/backup-v37-*/" + Path(path).name):
+            require(shell("sha256sum", source).split()[0] == fingerprint, "source or backup changed")
     sql = f"""SELECT m.content,a.text FROM messages m JOIN chat_answers a USING(run)
               WHERE m.assistant='{key.replace('-', '')}'"""
     require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(sql)) == "Question-37|" + answer,
             "lost, duplicated or misdirected conversation")
-    return {"upgrade": True, "original": True, "backup": True, "reopened": True}
+    notes = f"""SELECT summary,pending IS NULL FROM chat_checkpoints c JOIN chat_memory_progress p
+                USING(assistant,through_seq) WHERE c.assistant='{key.replace('-', '')}' AND p.lane=0"""
+    require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(notes)) == "Notes-37|1",
+            "lost checkpoint or queued duplicate memory")
+    return {"upgrade": True, "original": True, "backup": True, "reopened": True, "ssh": True, "notes": True}
 
 
 def accept():
@@ -449,6 +477,7 @@ def accept():
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     if "upgrade_apk" in json.loads(os.environ["DALAPP_MOBILE_REPORT"]):
         result["handover"] = handover(previous_package, root, old)
+        result["repair38"] = handover(previous_package, root, old, via38=True)
         (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 

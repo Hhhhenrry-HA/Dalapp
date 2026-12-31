@@ -164,7 +164,8 @@ impl Source<'_> {
         Ok(index)
     }
 }
-pub(super) fn verify(root: &Path, index: &Index) -> Result<()> {
+fn inventory(root: &Path) -> Result<Index> {
+    check(root)?;
     let mut copy = Index::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -175,8 +176,32 @@ pub(super) fn verify(root: &Path, index: &Index) -> Result<()> {
             &mut copy,
         )?;
     }
-    if copy != *index {
+    Ok(copy)
+}
+
+pub(super) fn verify(root: &Path, index: &Index) -> Result<()> {
+    if inventory(root)? != *index {
         return Err(Error::Storage);
+    }
+    Ok(())
+}
+
+// Read the sealed snapshot, never the active Room files. Copy journals
+// alongside the two databases; no need to duplicate the entire workspace.
+pub(super) fn copy_databases(root: &Path, scratch: &Path) -> Result<()> {
+    let index = inventory(root)?;
+    if root.file_name() != Some(std::ffi::OsStr::new(&backup_name(&index))) {
+        return Err(Error::Storage);
+    }
+    let mut copied = Index::new();
+    for path in index
+        .keys()
+        .filter(|path| path.components().count() == 1 && root.join(path).is_file())
+    {
+        visit(&root.join(path), path, Some(scratch), &mut copied)?;
+        if copied.get(path) != index.get(path) {
+            return Err(Error::Stale);
+        }
     }
     Ok(())
 }

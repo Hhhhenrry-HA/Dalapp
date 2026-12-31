@@ -289,7 +289,11 @@ impl Pipe {
         program: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
-        Self::channel(network, account, program, None, cancel)
+        Self::channel(network, account, program, None, false, cancel)
+    }
+
+    pub(super) fn authenticate(network: &Arc<Network>, account: &Account) -> Result<Value> {
+        Self::channel(network, account, None, None, true, &|| false).map(|(_, reply)| reply)
     }
 
     pub(super) fn tunnel(
@@ -301,7 +305,7 @@ impl Pipe {
         if port < 49152 {
             return Err(Error::Denied);
         }
-        Self::channel(network, account, None, Some(port), cancel)
+        Self::channel(network, account, None, Some(port), false, cancel)
     }
 
     fn channel(
@@ -309,6 +313,7 @@ impl Pipe {
         account: &Account,
         program: Option<&str>,
         tunnel: Option<u16>,
+        verify_only: bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
         let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
@@ -348,6 +353,7 @@ impl Pipe {
             return Ok((pipe, json!({"status":"connection"})));
         }
         let mut login = account.public();
+        login["verify_only"] = json!(verify_only);
         if let Some(port) = tunnel {
             login["loopback"] = json!(port);
         }

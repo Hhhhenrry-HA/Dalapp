@@ -364,6 +364,13 @@ jobs:
           pin=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .digest' | tr -d '\r')
           [[ "$pin" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "PREVIOUS_SHA=${pin#sha256:}" >> "$GITHUB_ENV"
+          if [[ "$SUFFIX" == ".apk" && -d "$RUNNER_TEMP/upgrade" ]]; then
+            bridge=dalapp-v0.0.38.apk
+            gh release download v0.0.38 --pattern "$bridge" --repo "$GITHUB_REPOSITORY" --output "$RUNNER_TEMP/bridge.apk"
+            pin=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.0.38" | jq -er --arg name "$bridge" '.assets[] | select(.name == $name) | .digest')
+            [[ "$pin" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "${pin#sha256:}  $RUNNER_TEMP/bridge.apk" | sha256sum --check
+          fi
       - name: Prepare disposable Android x64 and sign a private copy for this VM
         run: |
           export ANDROID_USER_HOME="$RUNNER_TEMP/dalapp-android"
@@ -396,7 +403,8 @@ jobs:
             expected=$(jq -er .upgrade_apk <<< "$DALAPP_MOBILE_REPORT")
             [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
             echo "$expected  ${upgrades[0]}" | sha256sum --check
-            for source in "$RUNNER_TEMP/previous.apk" "${upgrades[0]}"; do
+            "$signer" verify "$RUNNER_TEMP/bridge.apk"
+            for source in "$RUNNER_TEMP/previous.apk" "$RUNNER_TEMP/bridge.apk" "${upgrades[0]}"; do
               "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$source.guest.apk" "$source"
               "$signer" verify "$source.guest.apk"
             done

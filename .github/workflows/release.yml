@@ -203,7 +203,9 @@ jobs:
           jq -e '.commit == env.GITHUB_SHA and .linux_manifest == env.MANIFEST and
               ("v"+.version) == env.TAG_NAME and .windows_reinstall and .independent_homes' checks/joint.json
           jq -e '.revision == env.GITHUB_SHA and .handover.upgrade and .handover.reopened and
-              .handover.backup and .handover.original' checks/android-pair.json
+              .handover.backup and .handover.original and .handover.notes and .handover.ssh and
+              .repair38.upgrade and .repair38.reopened and .repair38.backup and .repair38.original and
+              .repair38.notes and .repair38.ssh' checks/android-pair.json
           mapfile -t apk < <(find unsigned -type f -name dalapp-upgrade-unsigned-aligned.apk)
           [[ ${#apk[@]} == 1 ]]
           echo "$(jq -er .upgrade_apk checks/joint.json)  ${apk[0]}" | sha256sum --check

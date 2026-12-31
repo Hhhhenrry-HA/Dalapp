@@ -191,8 +191,6 @@ def main():
     plan = json.loads(line)
     require(sys.platform == "linux" and sys.version_info >= (3, 8), "runtime")
     op = plan["op"]
-    if op == "login":
-        return respond("ok")
     if op == "files":
         return files(plan)
     require(len(line) <= 262144, "input")

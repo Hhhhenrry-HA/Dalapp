@@ -5,11 +5,13 @@ mod history;
 mod library;
 mod models;
 mod records;
+mod repair;
 mod snapshot;
 mod tasks;
 #[cfg(test)]
 mod tests;
 pub use models::Stage;
+pub use repair::{Ssh37, repair_phone};
 
 use crate::{Credential, Error, Home, Result};
 use rusqlite::{Connection, OpenFlags};

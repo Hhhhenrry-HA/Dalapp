@@ -35,7 +35,13 @@ internal class Upgrade37(private val app: Application) {
         !OwnerVault.absent(app.getDatabasePath("dalapp-services.db")) ||
         listOf("assistants", "skills", "attachments").any { !OwnerVault.absent(File(app.filesDir, it)) }
 
-    fun pending(): Boolean = !OwnerVault.absent(notice) || (OwnerVault.absent(active) && legacy())
+    @Volatile var repairFailed = false
+        private set
+
+    private fun repairNeeded() = !OwnerVault.absent(File(base, "handover-v37.lock")) &&
+        OwnerVault.absent(File(base, "handover-39")) && !OwnerVault.absent(active)
+
+    fun pending(): Boolean = !OwnerVault.absent(notice) || (OwnerVault.absent(active) && legacy()) || repairNeeded()
 
     fun open(): PhoneHome {
         val owner = OwnerVault(base)
@@ -84,6 +90,26 @@ internal class Upgrade37(private val app: Application) {
                 save(report.json().jsonObject)
             }
             val resources = ConnectionVault(base, "resources", "dalapp.mobile.resources.v1")
+            if (repairNeeded()) {
+                try {
+                    NativeBinding.repair37(
+                        NativeBinding.path(active), key, NativeBinding.path(checkNotNull(database.parentFile)),
+                        NativeBinding.path(app.filesDir), resources,
+                    ) { encrypted ->
+                        try {
+                            unseal37(encrypted.decodeToString()).encodeToByteArray()
+                        } catch (_: GeneralSecurityException) {
+                            null
+                        } catch (_: IllegalArgumentException) {
+                            null
+                        } finally { encrypted.fill(0) }
+                    }
+                    repairFailed = false
+                } catch (_: NativeBinding.Failure) {
+                    // Keep the current home usable; no completion marker means retry next launch.
+                    repairFailed = true
+                }
+            }
             return PhoneHome(active, key, first && !migrate, slots, resources,
                 if (app.checkSelfPermission(android.Manifest.permission.INTERNET) ==
                     android.content.pm.PackageManager.PERMISSION_GRANTED) AndroidHttp(context = app) else null)
@@ -92,6 +118,10 @@ internal class Upgrade37(private val app: Application) {
         }
     }
 
-    fun result(): JsonObject = android.util.AtomicFile(notice).readFully().json().jsonObject
+    fun result(): JsonObject? = when {
+        repairFailed -> buildJsonObject {}
+        OwnerVault.absent(notice) -> null
+        else -> android.util.AtomicFile(notice).readFully().json().jsonObject
+    }
     fun accept() = java.nio.file.Files.deleteIfExists(notice.toPath())
 }

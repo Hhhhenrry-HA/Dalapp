@@ -365,6 +365,8 @@ pub enum Intent {
         target: Target,
         request: String,
         seen: chat::Seen,
+        #[serde(default)]
+        retry_rejected: bool,
     },
     Appearance {},
     DisplaySettings {},
@@ -1644,12 +1646,14 @@ impl Core {
                 target,
                 request,
                 seen,
+                retry_rejected,
             } => output(h.compact_private(
                 k,
                 &target,
                 &request,
                 &seen,
                 &self.models()?.installed(),
+                retry_rejected,
             )?)?,
             Lookup {
                 target,

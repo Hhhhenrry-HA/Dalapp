@@ -182,6 +182,7 @@ mod tests {
             assert!(components(path, false).is_err());
         }
         let mut account = Account {
+            name: String::new(),
             user: "me".into(),
             host: "server".into(),
             port: 22,

@@ -1,6 +1,5 @@
 package com.henry.dalapp.mobile
 
-import android.app.Application
 import android.content.res.AssetManager
 import com.henry.dalapp.storage.CompressionPreference
 import com.henry.dalapp.storage.PrivateChat
@@ -18,8 +17,6 @@ import kotlinx.serialization.json.*
 
 // One application lifetime. Screens never own or close a JNI handle.
 class AndroidResident internal constructor(factory: () -> PhoneHome) {
-    constructor(app: Application) : this(Upgrade37(app)::open)
-
     private val home by lazy(factory)
     internal suspend fun <T> archiveIo(action: PhoneHome.() -> T) = withContext(Dispatchers.IO) { home.action() }
     internal suspend fun speech(request: JsonObject, audio: ByteArray? = null) = withContext(Dispatchers.IO) {

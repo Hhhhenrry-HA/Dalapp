@@ -1042,3 +1042,27 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_upgrade37(
         )
     })
 }
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_repair37(
+    env: JNIEnv,
+    _class: jni::objects::JClass,
+    root: JByteArray,
+    owner: JByteArray,
+    databases: JByteArray,
+    files: JByteArray,
+    vault: JObject,
+    unlock: JObject,
+) {
+    super::call(env, (), |env| {
+        let slot = super::slot()?;
+        slot.require_stopped()?;
+        dalapp_kernel::resources::upgrade37::repair_phone(
+            &super::path(env, &root)?,
+            &super::credential(env, &owner)?,
+            &super::path(env, &databases)?,
+            &super::path(env, &files)?,
+            |home, rows| super::devices::upgrade37::restore(env, &vault, &unlock, home, rows),
+        ).map_err(Code::from)
+    })
+}

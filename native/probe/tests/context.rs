@@ -112,7 +112,7 @@ fn manual(
     key: &str,
     writer: &dyn ChatModel,
 ) -> Result<Phase> {
-    let run = h.compact_private(k, t, key, &observed(h, k, t)?, INSTALLED)?;
+    let run = h.compact_private(k, t, key, &observed(h, k, t)?, INSTALLED, false)?;
     h.converse(run, &Runtime::new("local", writer))
 }
 
@@ -158,6 +158,51 @@ fn wide_window_sends_originals_and_an_oversized_request_never_dispatches() -> Re
             .as_deref(),
         Some(FIRST)
     );
+    Ok(())
+}
+
+// A single old reply can already exceed the entire next input. Split it
+// across requests without replaying chunks or losing the original on disk.
+#[test]
+fn oversized_private_tail_can_be_shortened_and_reopened() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    let original = format!("first-fragment{}last-fragment", "甲".repeat(7200));
+    turn(&h, &k, &t, "old", "keep-owner", &original)?;
+    let fragments = RefCell::new(Vec::new());
+    let writer = Model(|req: &Request| {
+        let wire = wire(req);
+        assert!(!wire.contains("keep-owner"));
+        fragments.borrow_mut().push(wire);
+        Ok(answer("saved digest"))
+    });
+    let run = h.compact_private(&k, &t, "fold", &observed(&h, &k, &t)?, INSTALLED, true)?;
+    assert_eq!(
+        h.converse(run, &Runtime::new("local", &writer))?,
+        Phase::Compacted
+    );
+    let all = fragments.into_inner();
+    assert!(all.len() > 1);
+    assert_eq!(
+        all.iter().filter(|s| s.contains("first-fragment")).count(),
+        1
+    );
+    assert_eq!(
+        all.iter().filter(|s| s.contains("last-fragment")).count(),
+        1
+    );
+    drop(h);
+    let h = Home::open(&dir.path().join("home"), &k)?;
+    assert_eq!(
+        h.history(&k, &t, "keep-owner", None, 1)?.records[0]
+            .answer
+            .as_deref(),
+        Some(original.as_str())
+    );
+    let next = turn(&h, &k, &t, "new", "continue", "ok")?;
+    assert!(wire(&next).contains("saved digest"));
+    assert!(!wire(&next).contains("last-fragment"));
+    assert!(next.messages.contains(&Message::User("keep-owner".into())));
     Ok(())
 }
 
@@ -361,6 +406,41 @@ fn rejected_notes_leave_the_source_intact_and_do_not_rebuy_the_same_span() -> Re
     assert_eq!(calls.get(), 2);
     let req = turn(&h, &k, &t, "after", "follow-up", "ok")?;
     assert!(wire(&req).contains(&original));
+    assert!(req.messages.contains(&Message::User("latest-owner".into())));
+    Ok(())
+}
+
+// Only the owner's new confirmation may retry rejected notes. Repeated
+// delivery of that confirmation must never create another bill.
+#[test]
+fn confirmed_retry_can_shorten_a_rejected_span_without_billing_a_duplicate() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (h, k, t) = setup(dir.path(), WINDOW)?;
+    let original = format!("source-answer{}", "a".repeat(5500));
+    turn(&h, &k, &t, "a", "latest-owner", &original)?;
+    let calls = Cell::new(0);
+    let rejected = Model(|_: &Request| {
+        calls.set(calls.get() + 1);
+        Ok(answer(""))
+    });
+    assert_eq!(manual(&h, &k, &t, "first", &rejected)?, Phase::Unchanged);
+    let seen = observed(&h, &k, &t)?;
+    let authorized = || h.compact_private(&k, &t, "approved", &seen, INSTALLED, true);
+    let retry = authorized()?;
+    assert_eq!(authorized()?, retry);
+    let shorter = Model(|req: &Request| {
+        assert!(wire(req).contains(&original));
+        calls.set(calls.get() + 1);
+        Ok(answer("source-answer"))
+    });
+    assert_eq!(
+        h.converse(retry, &Runtime::new("local", &shorter))?,
+        Phase::Compacted
+    );
+    assert_eq!(calls.get(), 3);
+    let req = turn(&h, &k, &t, "after", "follow-up", "ok")?;
+    assert!(!wire(&req).contains(&original));
+    assert!(wire(&req).contains("source-answer"));
     assert!(req.messages.contains(&Message::User("latest-owner".into())));
     Ok(())
 }

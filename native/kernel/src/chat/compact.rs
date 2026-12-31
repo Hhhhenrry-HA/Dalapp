@@ -28,6 +28,9 @@ pub struct SummaryTarget {
 pub struct Policy {
     pub percent: i32,
     pub summary: Option<SummaryTarget>,
+    // Only a fresh, confirmed private fold may revisit a rejected result.
+    #[serde(default)]
+    retry_rejected: bool,
 }
 
 impl CompactionChoice {
@@ -58,11 +61,18 @@ impl CompactionChoice {
         Ok(Policy {
             percent: self.percent,
             summary,
+            retry_rejected: false,
         })
     }
 
     pub(crate) fn bind(&self, db: &Connection, run: i64) -> Result<()> {
-        let policy = serde_json::to_string(&self.resolve(db)?).map_err(|_| Error::Storage)?;
+        self.resolve(db)?.bind(db, run)
+    }
+}
+
+impl Policy {
+    fn bind(&self, db: &Connection, run: i64) -> Result<()> {
+        let policy = serde_json::to_string(self).map_err(|_| Error::Storage)?;
         db.execute(
             "UPDATE chat_turns SET compaction=? WHERE run=?",
             params![policy, run],
@@ -177,6 +187,7 @@ impl Home {
         request: &str,
         seen: &super::Seen,
         installed: &[(&str, i64)],
+        retry_rejected: bool,
     ) -> Result<i64> {
         let mut state = self.state()?;
         Grant::owner(&state.db, owner)?;
@@ -210,7 +221,9 @@ impl Home {
         work::require_transport(&tx, assistant, installed)?;
         let run = work::reserve_run(&tx, assistant, actor.id, request, None, false)?;
         super::bind_turn(&tx, assistant, run, true)?;
-        choice.bind(&tx, run)?;
+        let mut policy = choice.resolve(&tx)?;
+        policy.retry_rejected = retry_rejected;
+        policy.bind(&tx, run)?;
         tx.execute(
             "UPDATE chat_turns SET manual_epoch=? WHERE run=?",
             params![seen.history, run],
@@ -246,6 +259,7 @@ struct Writer<'a> {
     assignment: Option<String>,
     system: String,
     optional: bool,
+    retry_rejected: bool,
 }
 
 impl Active {
@@ -286,6 +300,7 @@ impl<'a> Writer<'a> {
         active: &'a Active,
         runtime: &super::Runtime<'a>,
         optional: bool,
+        manual: bool,
     ) -> Result<Self> {
         let policy = active.compaction.as_ref().ok_or(Error::Storage)?;
         let state = home.state()?;
@@ -308,6 +323,7 @@ impl<'a> Writer<'a> {
                 format!("{}\n\n{INSTRUCTIONS}", super::prompt::persona(db, who)?)
             },
             optional,
+            retry_rejected: manual && !optional && policy.retry_rejected,
         })
     }
 
@@ -347,18 +363,29 @@ impl<'a> Writer<'a> {
                 .as_bytes(),
             )
         };
-        {
-            let state = home.state()?;
-            if state
-                .db
-                .prepare_cached(
-                    "SELECT 1 FROM chat_operations WHERE summary_key=? AND
-                 (outcome IN ('sent','unknown') OR summary_rejection IS NOT NULL)",
-                )?
-                .exists([&key])?
-            {
+        let rejected = {
+            let mut state = home.state()?;
+            let blocked = state.db.prepare_cached(
+                "SELECT 1 FROM chat_operations WHERE summary_key=? AND outcome IN ('sent','unknown')",
+            )?.exists([&key])?;
+            if blocked {
+                state
+                    .compression
+                    .blocked
+                    .insert(active.target.assistant.clone(), active.run);
                 return Ok(None);
             }
+            let rejected = state.db.prepare_cached(
+                "SELECT 1 FROM chat_operations WHERE summary_key=? AND summary_rejection IS NOT NULL",
+            )?.exists([&key])?;
+            if rejected && !self.retry_rejected {
+                return Ok(None);
+            }
+            rejected
+        };
+        let mut system = self.system.clone();
+        if rejected {
+            system.push_str("\nThe last notes did not fit. Return a shorter, nonempty digest, preserving source numbers, decisions and unresolved work.");
         }
         let mut remaining = raw.as_str();
         let mut note = prior.map(str::to_owned);
@@ -366,7 +393,7 @@ impl<'a> Writer<'a> {
         while !remaining.is_empty() {
             let mut request = Request {
                 model: model.name.clone(),
-                system: self.system.clone(),
+                system: system.clone(),
                 messages: vec![],
                 tools: vec![],
                 settings: model.settings(),

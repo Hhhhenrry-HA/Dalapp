@@ -69,13 +69,6 @@ internal fun ChatScreen(
 ) {
     val changes by chat.models.changes.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    LaunchedEffect(chat.foldUnchanged) {
-        if (chat.foldUnchanged) {
-            android.widget.Toast.makeText(context, R.string.context_unchanged, android.widget.Toast.LENGTH_SHORT).show()
-            chat.foldUnchanged = false
-        }
-    }
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) { draft.flush() }
     DisposableEffect(draft) { onDispose { draft.flush() } }
     LaunchedEffect(chat, changes) { chat.open() }
@@ -109,6 +102,11 @@ internal fun ChatScreen(
     val work = chat.work
     val job = work?.work
     val frame = chat.frame
+    val foldNotice = when {
+        frame?.phase != "Unchanged" || frame.failure != null -> null
+        frame.summaryPending -> R.string.context_pending_receipt
+        else -> R.string.context_unchanged
+    }
     val compacting = frame?.compacting == true
     val activePreset = chat.preset
     val settings = chat.settings
@@ -289,7 +287,7 @@ internal fun ChatScreen(
                         confirmButton = { TextButton({ expandedFailure = false }) { Text(stringResource(android.R.string.ok)) } },
                     )
                 }
-                val issue = chat.error ?: draft.error ?: when (frame?.phase) {
+                val issue = chat.error ?: draft.error ?: foldNotice ?: when (frame?.phase) {
                     "Unconfirmed" -> R.string.resident_uncertain
                     "Failed", "Interrupted" -> if (failure == null) R.string.work_interrupted else null
                     "Stopped" -> R.string.work_stopped
@@ -377,6 +375,10 @@ internal fun ChatScreen(
                             onReasoning = { chat.reasoning(stamp, it) },
                         ),
                         contextUsage = contextUsage,
+                        notice = frame?.failure?.takeIf { it.summary }?.explanation()
+                            ?: foldNotice?.let { stringResource(it) }
+                            ?: if (contextLimit > 0 && ((contextUsage as? ContextUsage.Ready)?.estimate ?: 0) > contextLimit)
+                                stringResource(R.string.context_overflow) else null,
                         inputLimit = contextLimit,
                         trigger = contextTrigger,
                         cache = cache,

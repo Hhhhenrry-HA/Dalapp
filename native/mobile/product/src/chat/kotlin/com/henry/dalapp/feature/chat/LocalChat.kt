@@ -50,8 +50,6 @@ internal class LocalChat(
         private set
     // A submitted run can finish before Compose subscribes to its first frame.
     private var submitted: Long? = null
-    private var manualFold: Long? = null
-    var foldUnchanged by mutableStateOf(false)
     val unknown get() = frame?.receipt
     val resumeStep get() = frame?.resumeStep
     var saving by mutableStateOf(false)
@@ -148,10 +146,6 @@ internal class LocalChat(
                 if (!next.active || prior?.position != next.position) load(following = true)
                 val local = submitted == turn.run
                 if (!next.active && local) submitted = null
-                if (!next.active && manualFold == turn.run) {
-                    manualFold = null
-                    foldUnchanged = next.phase == "Unchanged" && next.failure == null
-                }
                 if ((local || prior?.active == true) && !next.active && next.phase == "Answered" && focusSeq == null) {
                     (page?.turns ?: work?.turns)?.firstOrNull { it.version == turn.run }
                         ?.takeIf { it.lines.lastOrNull()?.role == MessageRole.ASSISTANT }?.let(answered)
@@ -315,7 +309,7 @@ internal class LocalChat(
     }
     fun compact(shown: ChatStamp, job: WorkPage?, choice: CompressionPreference) = submit {
         val request = UUID.randomUUID().toString()
-        manualFold = if (job == null) chat.compact(shown, request, choice)
+        if (job == null) chat.compact(shown, request, choice)
         else chat.compact(job, request, choice)
         load()
     }

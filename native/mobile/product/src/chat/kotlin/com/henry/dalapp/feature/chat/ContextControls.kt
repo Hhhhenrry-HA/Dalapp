@@ -87,7 +87,7 @@ import java.text.NumberFormat
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.drop
 
-private fun contextFraction(used: Int, limit: Int): Float = if (limit > 0) (used.toFloat() / limit).coerceIn(0f, 1f) else 0f
+private fun contextFraction(used: Int, limit: Int): Float = if (limit > 0) used.toFloat() / limit else 0f
 
 @Composable
 private fun number(value: Int): String {
@@ -146,7 +146,7 @@ internal fun ContextUsageButton(
         } else {
             val ready = contextUsage as? ContextUsage.Ready
             val used = ready?.estimate ?: 0
-            val fraction = contextFraction(used, limit)
+            val fraction = contextFraction(used, limit).coerceIn(0f, 1f)
             CircularProgressIndicator(
                 progress = { fraction },
                 modifier = ring,
@@ -386,7 +386,7 @@ private fun ContextBar(used: Int, limit: Int, trigger: Int?) {
     val fill = contextColor(used, limit, trigger)
     val track = contextTrackColor()
     val marker = MaterialTheme.colorScheme.onSurfaceVariant
-    val fraction = contextFraction(used, limit)
+    val fraction = contextFraction(used, limit).coerceIn(0f, 1f)
     val mark = trigger?.takeIf { it in 1 until limit }?.let { it.toFloat() / limit }
     Canvas(Modifier.fillMaxWidth().height(16.dp).clearAndSetSemantics {}) {
         val bar = 8.dp.toPx()

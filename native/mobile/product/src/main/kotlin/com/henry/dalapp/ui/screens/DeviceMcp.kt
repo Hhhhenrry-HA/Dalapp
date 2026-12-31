@@ -178,7 +178,7 @@ internal fun InstallDeviceMcp(devices: DeviceList, source: JsonObject, cancel: (
     var inspection by remember { mutableStateOf<JsonObject?>(null) }
     var entry by remember { mutableStateOf<String?>(null) }
     var accepted by remember { mutableStateOf(false) }
-    val account = devices.accounts.singleOrNull { it.string("id") == selected }
+    val account = devices.accounts.singleOrNull { it.flag("ready") && it.string("id") == selected }
     val checked = inspection
     val plan = checked?.getValue("plan")?.jsonObject
     val current = source["installed"]?.jsonPrimitive?.content
@@ -200,7 +200,7 @@ internal fun InstallDeviceMcp(devices: DeviceList, source: JsonObject, cancel: (
             DalappDialogBody {
                 Text(source.string("package") + "@" + source.string("version"), style = MaterialTheme.typography.titleSmall)
                 if (current != null) Text(stringResource(R.string.ext_ssh_current, current))
-                devices.accounts.filter { current == null || it.string("id") == selected }.forEach { row ->
+                devices.accounts.filter { it.flag("ready") && (current == null || it.string("id") == selected) }.forEach { row ->
                     val id = row.string("id")
                     Choice(id, id == selected, enabled) { selected = id; reset() }
                 }

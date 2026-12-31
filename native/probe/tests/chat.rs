@@ -778,10 +778,10 @@ fn stale_cursor_and_stale_compaction_cannot_apply_to_newer_history_or_other_assi
         Err(Error::Stale)
     ));
     assert!(matches!(
-        h.compact_private(&k,&t,"obsolete",&obsolete,&[("local",1)]),
+        h.compact_private(&k,&t,"obsolete",&obsolete,&[("local",1)], false),
         Err(Error::Stale)
     ));
-    let compact = h.compact_private(&k,&t,"manual",&observed()?,&[("local",1)])?;
+    let compact = h.compact_private(&k,&t,"manual",&observed()?,&[("local",1)], false)?;
     let writer = Model(|req:&Request| {
         let raw = serde_json::to_string(req).unwrap();
         assert!(!raw.contains(&initial[0]) && !raw.contains(initial.last().unwrap()));

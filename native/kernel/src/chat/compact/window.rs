@@ -10,6 +10,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(crate) struct CompactionGuard {
     floor: HashMap<String, (String, usize)>,
+    pub(in crate::chat) blocked: HashMap<String, i64>,
 }
 
 impl CompactionGuard {
@@ -27,6 +28,7 @@ impl CompactionGuard {
 
     pub(crate) fn reset(&mut self, who: &str) {
         self.floor.remove(who);
+        self.blocked.remove(who);
     }
 
     pub(in crate::chat) fn service_changed(&mut self, id: &str) {
@@ -471,7 +473,7 @@ impl Window {
         manual: bool,
         optional: bool,
     ) -> Result<Phase> {
-        let writer = Writer::new(home, active, runtime, optional)?;
+        let writer = Writer::new(home, active, runtime, optional, manual)?;
         let model = &active.chosen.model;
         let usable = model.window.saturating_sub(model.reserve);
         let keep = model.bytes(usable * 15 / 100);

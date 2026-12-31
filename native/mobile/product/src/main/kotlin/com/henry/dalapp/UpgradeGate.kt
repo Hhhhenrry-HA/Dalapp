@@ -12,6 +12,7 @@ import kotlinx.serialization.json.*
 internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit) {
     val gate = remember(app) { Upgrade37(app) }
     var finished by remember { mutableStateOf(false) }
+    var migrating by remember { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
     var failure by remember { mutableIntStateOf(0) }
     var result by remember { mutableStateOf<JsonObject?>(null) }
@@ -21,6 +22,7 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
         result = null
         try {
             if (withContext(Dispatchers.IO) { gate.pending() }) {
+                migrating = true
                 app.resident.settings()
                 result = withContext(Dispatchers.IO) { gate.result() }
             } else finished = true
@@ -39,6 +41,7 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
     }
     val data = result
     val problem = failure != 0
+    if (!migrating && !problem) return
     val title = when {
         problem -> R.string.upgrade37_error
         data != null -> R.string.upgrade37_done

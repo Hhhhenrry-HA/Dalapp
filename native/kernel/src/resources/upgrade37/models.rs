@@ -37,7 +37,7 @@ pub(super) fn profiles(
                     display_name: item.get(2)?,
                 }),
                 token_budget: true,
-                window: item.get::<_, usize>(3)?.max(4096),
+                window: item.get::<_, u32>(3)?.max(4096) as usize,
                 reserve: limit as usize,
                 max_output: Some(limit),
                 vision: item.get(5)?,

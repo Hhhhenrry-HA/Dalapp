@@ -2,7 +2,8 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or !$env:RUNNER_TEMP) {
+    ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -and
+        !($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/main')) -or !$env:RUNNER_TEMP) {
     throw 'Use the Android candidate job in Verify Dalapp.'
 }
 $platform = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../gradle/android-targets.json') | ConvertFrom-Json -AsHashtable
@@ -87,6 +88,9 @@ if ($env:DALAPP_VERIFY_TARGET -eq 'joint-candidate') {
     $apks = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'target/android-package/*/dalapp-product-unsigned-aligned.apk') -File)
     if ($apks.Count -ne 1) { throw 'Expected one inspected APK' }
     $result.frontend = $sample.frontend
+    $upgrade = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'target/android-package/*/dalapp-upgrade-unsigned-aligned.apk') -File)
+    if ($upgrade.Count -ne 1) { throw 'Expected one inspected upgrade APK' }
+    $result.upgrade_apk = (Get-FileHash -LiteralPath $upgrade[0].FullName).Hash.ToLowerInvariant()
     $result.apk = @{ bytes = $apks[0].Length; sha256 = (Get-FileHash -LiteralPath $apks[0].FullName).Hash.ToLowerInvariant() }
     "report=$($result | ConvertTo-Json -Compress -Depth 3)" | Out-File -Encoding utf8 -Append $env:GITHUB_OUTPUT
 }

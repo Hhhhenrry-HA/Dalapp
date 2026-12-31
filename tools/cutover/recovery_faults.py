@@ -99,6 +99,7 @@ def exercise(program, parent, payload):
 if __name__ == "__main__":
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
-            os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "disposable VM only")
+            (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" or
+             os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main"), "disposable VM only")
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
         exercise(Path(sys.argv[1]), Path(folder).resolve(), sys.stdin.buffer.read())

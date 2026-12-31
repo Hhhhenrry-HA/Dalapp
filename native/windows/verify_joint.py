@@ -77,7 +77,13 @@ def inspect_images(msi, previous):
     current, files = image(msi)
     config = Path(__file__).parent / "shell/tauri.conf.json"
     series = json.loads(config.read_bytes())["bundle"]["windows"]["wix"]["upgradeCode"]
-    require(prior["series"] != current["series"] == series.lower(), "unsafe installer family")
+    version = os.environ.get("DALAPP_VERSION")
+    if version:
+        require(current["version"] == version and prior["series"] == current["series"] != series.lower()
+                and tuple(map(int, version.split("."))) > tuple(map(int, prior["version"].split("."))),
+                "upgrade would not replace the original installer")
+    else:
+        require(prior["series"] != current["series"] == series.lower(), "unsafe installer family")
     require(prior["jar_count"] and any(name == "javaw.exe" for name, _ in old), "unexpected legacy image")
     require(sorted(name for name, _ in files) == ["dalapp-host.exe", "dalapp.exe", "microsoftedgewebview2setup.exe"],
             "unexpected desktop payload")
@@ -106,7 +112,8 @@ def check_export(program, root, sample, home):
 def accept():
     require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" or
+             os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main")
             and os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck"),
             "disposable VM only")
     temp = Path(os.environ["RUNNER_TEMP"])
@@ -196,6 +203,8 @@ def accept():
               "msi": {"bytes": msi.stat().st_size, "sha256": digest(msi)}}
     if not recheck:
         report["independent_homes"] = True
+    if os.environ.get("DALAPP_VERSION"):
+        report.update(version=os.environ["DALAPP_VERSION"], upgrade_apk=phone["upgrade_apk"])
     output = json.dumps(report, indent=2)
     (temp / "joint.json").write_text(output, encoding="utf-8")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:

@@ -78,12 +78,17 @@ val originalViews = tasks.register<Sync>("originalViews") {
 val mobileInput = providers.gradleProperty("mobileInput")
 val proxyInput = mobileInput.orNull?.let { file(it).resolve("assets") }?.takeIf { it.isDirectory }
 val withNetwork = providers.gradleProperty("withNetwork").orNull == "true"
+val releaseFloor = "0.0.38"
+val productVersion = providers.gradleProperty("handoverVersion").orNull
+val productCode = providers.gradleProperty("handoverCode").orNull?.toInt()
+require((productVersion == null) == (productCode == null))
+require(productVersion == null || productVersion.substringBeforeLast('.') == releaseFloor.substringBeforeLast('.'))
 require(!withNetwork || proxyInput != null) { "Network builds require the verified network core." }
 android {
     namespace = "com.henry.dalapp"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig {
-        applicationId = "com.henry.dalapp.localcandidate"
+        applicationId = if (productVersion == null) "com.henry.dalapp.localcandidate" else "com.henry.dalapp"
         minSdk = 26
         targetSdk = 37
         // Exact ABI set is selected and checked by android.ps1. Never silently
@@ -97,8 +102,8 @@ android {
             }
             ndk.abiFilters.addAll(targets)
         }
-        versionCode = 1
-        versionName = "0.0.1-local"
+        versionCode = productCode ?: 1
+        versionName = productVersion ?: "0.0.1-local"
     }
     sourceSets.getByName("main") {
         kotlin.directories.add(file("src/chat/kotlin").absolutePath)

@@ -1,6 +1,20 @@
 name: Verify Dalapp
 
 on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+    outputs:
+      tag_name:
+        value: ${{ jobs.version.outputs.tag_name }}
+      version_name:
+        value: ${{ jobs.version.outputs.version_name }}
+      version_code:
+        value: ${{ jobs.version.outputs.version_code }}
+      manifest:
+        value: ${{ jobs.linux-host.outputs.manifest }}
   workflow_dispatch:
     inputs:
       target:
@@ -30,6 +44,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  version:
+    if: inputs.target == 'joint-candidate'
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.version.outputs.tag_name }}
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve build version
+        id: version
+        run: |
+          BASE_VERSION=$(sed -nE 's/^[[:space:]]*val releaseFloor[[:space:]]*=.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' native/mobile/product/build.gradle.kts | head -n 1)
+          if [ -z "$BASE_VERSION" ]; then
+            echo "::error::无法从 native/mobile/product/build.gradle.kts 解析 MAJOR.MINOR.PATCH 基础版本号"
+            exit 1
+          fi
+
+          IFS='.' read -r MAJOR MINOR BASE_PATCH <<< "$BASE_VERSION"
+          MAX_PATCH=$(git tag -l "v${MAJOR}.${MINOR}.*" \
+            | sed -nE "s/^v${MAJOR}\.${MINOR}\.([0-9]+)$/\1/p" \
+            | sort -n \
+            | tail -n 1)
+
+          if [ -z "$MAX_PATCH" ]; then
+            NEXT_PATCH="$BASE_PATCH"
+          elif [ "$BASE_PATCH" -gt "$MAX_PATCH" ]; then
+            NEXT_PATCH="$BASE_PATCH"
+          else
+            NEXT_PATCH=$((MAX_PATCH + 1))
+          fi
+
+          VERSION_NAME="${MAJOR}.${MINOR}.${NEXT_PATCH}"
+          TAG_NAME="v${VERSION_NAME}"
+          VERSION_CODE=$((MAJOR * 1000000 + MINOR * 1000 + NEXT_PATCH))
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${TAG_NAME} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
+
+          if [ ! -f "docs/releases/${TAG_NAME}.md" ]; then
+            echo "::error::缺少发布说明 docs/releases/${TAG_NAME}.md"
+            exit 1
+          fi
+
   original:
     if: inputs.target == 'joint-recheck'
     permissions:
@@ -73,7 +138,8 @@ jobs:
           echo "manifest=$(jq -er .linux_manifest "$receipt")" >> "$GITHUB_OUTPUT"
 
   windows-candidate:
-    if: inputs.target == 'windows-candidate' || inputs.target == 'joint-candidate'
+    needs: version
+    if: "!cancelled() && (inputs.target == 'windows-candidate' || (inputs.target == 'joint-candidate' && needs.version.result == 'success'))"
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -86,9 +152,14 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup override set stable
           dotnet tool install --global wix --version 5.0.2
-      - name: Package isolated Windows desktop
+      - name: Package Windows desktop
+        env:
+          DALAPP_VERSION: ${{ needs.version.outputs.version_name }}
         shell: pwsh
-        run: ./native/windows/package.ps1
+        run: |
+          if ($env:DALAPP_VERSION) {
+            ./native/windows/package.ps1 -Version $env:DALAPP_VERSION
+          } else { ./native/windows/package.ps1 }
       - uses: actions/upload-artifact@v4
         with:
           name: dalapp-windows-candidate-${{ github.sha }}
@@ -179,10 +250,10 @@ jobs:
         run: ./native/mobile/jvm.ps1 -Cargo (Get-Command cargo.exe).Source
 
   android-candidate:
-    needs: linux-host
+    needs: [version, linux-host]
     outputs:
       report: ${{ steps.mobile.outputs.report }}
-    if: "!cancelled() && (inputs.target == 'android-candidate' || ((inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate') && needs.linux-host.result == 'success'))"
+    if: "!cancelled() && (inputs.target == 'android-candidate' || ((inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate') && needs.linux-host.result == 'success' && (inputs.target != 'joint-candidate' || needs.version.result == 'success')))"
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -207,6 +278,8 @@ jobs:
       - name: Build Rust resident and verify the isolated network APK
         id: mobile
         env:
+          DALAPP_VERSION: ${{ needs.version.outputs.version_name }}
+          DALAPP_VERSION_CODE: ${{ needs.version.outputs.version_code }}
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_INTEROP: ${{ runner.temp }}/exchange
           DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest }}
@@ -230,11 +303,20 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Preserve inspected in-place upgrade for installation and release
+        if: inputs.target == 'joint-candidate'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-upgrade-${{ github.sha }}
+          path: native/mobile/target/android-package/*/dalapp-upgrade-unsigned-aligned.apk
+          if-no-files-found: error
+          retention-days: 7
+
   android-pair:
     if: >-
       !cancelled() && ((inputs.target == 'joint-candidate' && needs.android-candidate.result == 'success')
       || (inputs.target == 'joint-recheck' && needs.original.result == 'success'))
-    needs: [android-candidate, original]
+    needs: [android-candidate, original, version]
     permissions:
       actions: read
       contents: read
@@ -262,6 +344,13 @@ jobs:
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/exchange
+      - uses: actions/download-artifact@v4
+        if: inputs.target == 'joint-candidate' || contains(needs.original.outputs.receipt, 'upgrade_apk')
+        with:
+          name: android-upgrade-${{ needs.original.outputs.sha || github.sha }}
+          run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/upgrade
       - &previous-release
         name: Fetch the previous Dalapp release for comparison
         shell: bash
@@ -301,6 +390,17 @@ jobs:
           echo "CANDIDATE_APK=${candidates[0]}" >> "$GITHUB_ENV"
           "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/isolated.apk" "${candidates[0]}"
           "$signer" verify "$RUNNER_TEMP/isolated.apk"
+          if [[ -d "$RUNNER_TEMP/upgrade" ]]; then
+            upgrades=("$RUNNER_TEMP"/upgrade/**/*.apk)
+            [[ ${#upgrades[@]} == 1 ]]
+            expected=$(jq -er .upgrade_apk <<< "$DALAPP_MOBILE_REPORT")
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+            echo "$expected  ${upgrades[0]}" | sha256sum --check
+            for source in "$RUNNER_TEMP/previous.apk" "${upgrades[0]}"; do
+              "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$source.guest.apk" "$source"
+              "$signer" verify "$source.guest.apk"
+            done
+          fi
       - name: Prepare the independent home-screen observer for API 35
         run: |
           api="$ANDROID_HOME/platforms/android-35/android.jar"
@@ -346,7 +446,7 @@ jobs:
       && needs.windows-candidate.result == 'success' && needs.native-offline.result == 'success'
       && needs.android-candidate.result == 'success')
       || (inputs.target == 'joint-recheck' && needs.original.result == 'success'))
-    needs: [linux-host, windows-candidate, native-offline, android-candidate, original]
+    needs: [linux-host, windows-candidate, native-offline, android-candidate, original, version]
     permissions:
       actions: read
       contents: read
@@ -379,6 +479,7 @@ jobs:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_LINUX_MANIFEST: ${{ needs.original.outputs.manifest || needs.linux-host.outputs.manifest }}
           DALAPP_MOBILE_REPORT: ${{ needs.android-candidate.outputs.report }}
+          DALAPP_VERSION: ${{ needs.version.outputs.version_name || fromJSON(needs.original.outputs.receipt || '{}').version }}
           DALAPP_ORIGINAL_RECEIPT: ${{ needs.original.outputs.receipt }}
         run: python -I -B native/windows/verify_joint.py
       - uses: actions/upload-artifact@v4
@@ -387,6 +488,17 @@ jobs:
           path: ${{ runner.temp }}/joint.json
           if-no-files-found: error
           retention-days: 7
+
+  handover:
+    if: "!cancelled() && inputs.target == 'joint-candidate'"
+    needs: [version, linux-host, native-offline, windows-candidate, android-candidate, android-pair, joint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all builds, recovery, installation and in-place upgrade checks
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length == 7 and all(.[]; . == "success")' <<< "$RESULTS"
 
   verify:
     if: inputs.target == 'app'

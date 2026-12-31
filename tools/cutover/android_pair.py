@@ -58,7 +58,8 @@ def labels():
     # Use the UI's own accessible names for navigation, not a copy contract.
     base = Path("app/src/main/res/values")
     resources = (base / "home.xml", base / "assistant_drawer.xml",
-                 Path("native/mobile/product/src/main/res/values/archive.xml"))
+                 Path("native/mobile/product/src/main/res/values/archive.xml"),
+                 Path("native/mobile/product/src/main/res/values/upgrade37.xml"))
     return {node.attrib["name"]: node.text for path in resources
             for node in xml.parse(path).findall("string")}
 
@@ -345,10 +346,60 @@ def guest_recovery(package, root, revision):
     return {"archive_sha256": expected, "reopened": True, "readable": result}
 
 
+def handover(package, root, old):
+    """Only this disposable, previously measured API-35 guest. Re-sign both inputs with its temporary key."""
+    import shlex
+    import uuid
+    apk, = (root / "upgrade").rglob("*.guest.apk")
+    require(adb("uninstall", package) == "Success", "discard measured blank account")
+    install(old.with_name(old.name + ".guest.apk"), package)
+    launch(package)
+    navigation = labels()
+    control(package, navigation["home_me"])
+    shell("am", "force-stop", package)
+    adb("root")
+    adb("wait-for-device")
+    require(shell("id", "-u") == "0" and shell("getprop", "ro.kernel.qemu") == "1", "test emulator only")
+    data = f"/data/user/0/{package}"
+    prior = data + "/databases/dalapp.db"
+    base = data + "/no_backup/dalapp-mobile"
+    key = str(uuid.uuid4())
+    answer = "Reopened-38"
+    seed = f"""BEGIN;
+        INSERT INTO conversations(id,title,reasoningLevel,approvalMode,pinned,createdAt,updatedAt)
+        VALUES('{key}','Migration-37','AUTO','ASK',0,1735689600000,1735689600001);
+        INSERT INTO local_assistants(conversationId,identity,soul,memoryKey)
+        VALUES('{key}','identity','style','{uuid.uuid4()}');
+        INSERT INTO messages(id,conversationId,position,role,content,createdAt,isError,
+            attachmentsJson,thoughtsJson,toolCallsJson) VALUES
+        ('{uuid.uuid4()}','{key}',0,'USER','Question-37',1735689600000,0,'[]','[]','[]'),
+        ('{uuid.uuid4()}','{key}',1,'ASSISTANT','{answer}',1735689600001,0,'[]','[]','[]');
+        COMMIT;
+        PRAGMA wal_checkpoint(TRUNCATE);"""
+    shell("sqlite3", prior, shlex.quote(seed))
+    fingerprint = shell("sha256sum", prior).split()[0]
+    require("Success" in adb("install", "--no-incremental", "-r", str(apk), timeout=150), "in-place update failed")
+    launch(package)
+    control(package, navigation["upgrade37_done"])
+    tap(package, navigation["upgrade37_continue"])
+    control(package, navigation["home_me"])
+    launch(package)
+    control(package, navigation["home_me"])
+    shell("am", "force-stop", package)
+    for source in (prior, base + "/backup-v37-*/dalapp.db"):
+        require(shell("sha256sum", source).split()[0] == fingerprint, "source or backup changed")
+    sql = f"""SELECT m.content,a.text FROM messages m JOIN chat_answers a USING(run)
+              WHERE m.assistant='{key.replace('-', '')}'"""
+    require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(sql)) == "Question-37|" + answer,
+            "lost, duplicated or misdirected conversation")
+    return {"upgrade": True, "original": True, "backup": True, "reopened": True}
+
+
 def accept():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
-            os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
+            (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" or
+             os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main") and
             os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck"), "disposable VM only")
     root = Path(os.environ["RUNNER_TEMP"])
     old = root / "previous.apk"
@@ -387,6 +438,9 @@ def accept():
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     result["guest_recovery"] = guest_recovery(candidate_package, root, result["revision"])
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    if "upgrade_apk" in json.loads(os.environ["DALAPP_MOBILE_REPORT"]):
+        result["handover"] = handover(previous_package, root, old)
+        (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 
 

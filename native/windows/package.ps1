@@ -17,6 +17,12 @@ $manifest = Join-Path $native 'Cargo.toml'
 $shellManifest = Join-Path $PSScriptRoot 'shell/Cargo.toml'
 $product = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'shell/tauri.conf.json') -Raw | ConvertFrom-Json
 $upgrade = $product.bundle.windows.wix.upgradeCode
+if ($Version -ne '0.0.0') {
+    # The new desktop replaces the installed product, not an isolated preview.
+    $legacy = Join-Path (Split-Path $native) 'server/windows/Dalapp.wxs'
+    $upgrade = ([xml](Get-Content -LiteralPath $legacy -Raw)).Wix.Package.UpgradeCode
+    if (![Guid]::Parse($upgrade)) { throw 'Missing prior installer family' }
+}
 $bootstrap = Join-Path $dir 'MicrosoftEdgeWebview2Setup.exe'
 Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrap
 $publisher = Get-AuthenticodeSignature -LiteralPath $bootstrap
@@ -69,7 +75,8 @@ $build = @('build','--locked','--offline','--release','--target',$target,'--targ
 & $Cargo @build --manifest-path $manifest -p dalapp-host --bin dalapp-host
 $previous = $env:TAURI_CONFIG
 try {
-    $env:TAURI_CONFIG = @{ version = $Version } | ConvertTo-Json -Compress
+    $env:TAURI_CONFIG = @{ version = $Version; bundle = @{ windows = @{ wix = @{ upgradeCode = $upgrade } } } } |
+        ConvertTo-Json -Depth 5 -Compress
     & $Cargo @build --manifest-path $shellManifest --bin dalapp
 } finally { $env:TAURI_CONFIG = $previous }
 foreach ($exe in 'dalapp.exe','dalapp-host.exe') {

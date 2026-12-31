@@ -5,7 +5,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
+    ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -and
+        !($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/main')) -or
     $env:DALAPP_VERIFY_TARGET -notin 'joint-candidate', 'joint-recheck') {
     throw 'Disposable Windows joint runner only'
 }

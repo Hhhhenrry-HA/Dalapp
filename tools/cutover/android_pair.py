@@ -360,7 +360,8 @@ def handover(package, root, old):
     navigation = labels()
     control(package, navigation["home_me"])
     shell("am", "force-stop", package)
-    adb("root")
+    # adbd may restart before it can return a success frame.
+    subprocess.run(["adb", "-s", "emulator-5554", "root"], timeout=45)
     adb("wait-for-device")
     require(shell("id", "-u") == "0" and shell("getprop", "ro.kernel.qemu") == "1", "test emulator only")
     data = f"/data/user/0/{package}"
@@ -408,7 +409,7 @@ def diagnostic(root, old):
     try:
         print(handover(package, root, old))
     except Exception:
-        print(shell("ls", "-lRZ", "/data/user/0/com.henry.dalapp/no_backup/dalapp-mobile"))
+        print(shell("ls", "-lRZ", "/data/user/0/com.henry.dalapp/no_backup"))
         print(shell("ls","-lZ","/data/user/0/com.henry.dalapp/databases"))
         print(shell("logcat","-d","-t","600","|","grep","-iE", "'sqlite|avc:|dalapp.mobile|exception'","|","tail","-45"))
         raise

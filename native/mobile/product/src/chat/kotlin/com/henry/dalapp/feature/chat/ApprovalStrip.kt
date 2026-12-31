@@ -167,29 +167,30 @@ private suspend fun ChatReview.present(
         change != null -> presentChange(names.getValue(ref.owner), change)
         file != null -> {
             val before = (file["before"] as? JsonObject)?.string("text")
-            changes(before.orEmpty(), file.string("after"))
-            (file["before"] as? JsonObject)?.let { old ->
+            val after = file.string("after")
+            if (before != null) {
                 add(Material.Label(R.string.resident_previous))
-                plain(old.string("text"))
+                plain(before)
             }
             add(Material.Label(R.string.resident_replacement))
-            plain(file.string("after"))
+            plain(after)
+            changes(before.orEmpty(), after)
         }
 
         large != null -> {
             val old = large["previous"] as? JsonObject
             val previous = old?.let { proposed(resident, it.number("size"), it.string("sha256"), "before") }
             val updated = proposed(resident, large.number("after_bytes"), large.string("after_sha256"), "after")
-            if (old == null || old.string("kind") == "text") {
-                changes(previous?.decodeToString(throwOnInvalidSequence = true).orEmpty(),
-                    updated.decodeToString(throwOnInvalidSequence = true))
-            }
             if (old != null) {
                 add(Material.Label(R.string.resident_previous))
                 preview(old.string("kind"), checkNotNull(previous))
             }
             add(Material.Label(R.string.resident_replacement))
-            preview("text", updated)
+            val after = updated.decodeToString(throwOnInvalidSequence = true)
+            plain(after)
+            if (old == null || old.string("kind") == "text") {
+                changes(previous?.decodeToString(throwOnInvalidSequence = true).orEmpty(), after)
+            }
         }
 
         reply != null -> for ((i, entry) in reply.withIndex()) {

@@ -144,6 +144,17 @@ private fun overview(name: String, args: JsonObject?, data: JsonObject?): Summar
 
 private const val MAX_EDITS = 12
 
+private fun editChanges(edits: JsonArray?): List<List<ChangeLine>> {
+    val changes = mutableListOf<List<ChangeLine>>()
+    for (pair in edits.orEmpty().take(MAX_EDITS)) {
+        val entry = pair as? JsonObject ?: continue
+        val before = entry.valueOf("old") ?: continue
+        val after = entry.valueOf("new") ?: continue
+        changes.add(lineChanges(before, after))
+    }
+    return changes
+}
+
 @Composable
 private fun FileDetails(args: JsonObject, edit: Boolean) {
     val edits = args["edits"] as? JsonArray
@@ -167,12 +178,7 @@ private fun FileDetails(args: JsonObject, edit: Boolean) {
     }
     val pairs by produceState<List<List<ChangeLine>>?>(null, args) {
         value = withContext(Dispatchers.Default) {
-            if (!edit) listOf(lineChanges("", text.orEmpty()))
-            else edits.orEmpty().take(MAX_EDITS).mapNotNull { pair ->
-                val entry = pair as? JsonObject ?: return@mapNotNull null
-                lineChanges(entry.valueOf("old") ?: return@mapNotNull null,
-                    entry.valueOf("new") ?: return@mapNotNull null)
-            }
+            if (edit) editChanges(edits) else listOf(lineChanges("", text.orEmpty()))
         }
     }
     if (pairs == null) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -187,11 +193,21 @@ private fun FileDetails(args: JsonObject, edit: Boolean) {
 }
 
 @Composable
-internal fun ToolDetails(call: ToolCall, result: AgentMessage, shell: ShellTool?): Unit = key(result.id, call) {
+internal fun ToolDetails(call: ToolCall, result: AgentMessage, shell: ShellTool?) {
+    key(result.id, call) { ToolDetailsContent(call, result, shell) }
+}
+
+@Composable
+private fun ToolDetailsContent(call: ToolCall, result: AgentMessage, shell: ShellTool?) {
     val parsed by produceState<Pair<JsonObject?, JsonObject?>?>(null, result) {
         value = withContext(Dispatchers.Default) { objectData(call.argumentsJson) to objectData(result.content) }
     }
-    val (args, data) = parsed ?: return@key LinearProgressIndicator(Modifier.fillMaxWidth())
+    val details = parsed
+    if (details == null) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        return
+    }
+    val (args, data) = details
     val plan = call.name == TASK_PLAN && result.toolStatus == ToolOutcomeStatus.SUCCEEDED
     if (plan) PlanDetails(result)
     else {

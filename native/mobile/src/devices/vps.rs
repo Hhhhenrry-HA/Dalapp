@@ -171,9 +171,11 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
             .map_err(|_| Error::Invalid)?
             .phone_read()
             .ok_or(Error::Denied)?,
-        "install" | "upgrade" | "resume" | "rollback" | "authorize" | "revoke" | "start"
-        | "stop" | "restart" | "enable" | "disable" | "uninstall" | "configure-service"
-        | "remove-service" | "configure-resource" | "remove-resource" => false,
+        "protect-local" | "install" | "upgrade" | "resume" | "rollback" | "authorize"
+        | "revoke" | "start" | "stop" | "restart" | "enable" | "disable" | "uninstall"
+        | "configure-service" | "remove-service" | "configure-resource" | "remove-resource" => {
+            false
+        }
         _ => return Err(Error::Denied),
     };
     let seen = &req["seen"];
@@ -188,7 +190,7 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
         }
         account.management = Some(Grant::issue(home)?);
         persist(s, &account)?;
-    } else if method != "inspect"
+    } else if !matches!(method, "inspect" | "protect-local")
         && !account
             .management
             .as_ref()
@@ -197,6 +199,7 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
         return Err(Error::Denied);
     }
     let body = json!({"method":method, "home":home, "slot":seen["slot"], "switch":seen["switch"],
+        "legacy":seen["legacy"],
         "generation":seen["generation"], "replace":seen["linked"], "manifest":req["manifest"],
         "secret":account.management.as_ref().map(|g| &g.secret), "data":req["data"]});
     let network = s.devices.0.network.clone();
@@ -240,18 +243,35 @@ pub(super) fn request(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value
         match method {
             "uninstall" | "revoke" => {
                 account.management = None;
+                if let Some(profile) = &mut account.profile {
+                    profile.handover = None;
+                }
                 persist(s, &account)?;
             }
             "inspect" => {
                 let value = &mut reply["value"];
+                if value["home"] == ""
+                    && let Some(roster) = account.profile.as_ref().and_then(|p| p.handover.as_ref())
+                    && value["legacy"] != roster.server
+                {
+                    return Ok(json!({"status":"error","code":"OLD_IDENTITY"}));
+                }
                 if value["authorized"] == true {
                     let grant = account.management.as_mut().ok_or(Error::Denied)?;
                     let observed = field(value, "home")?;
-                    if grant.home.is_empty() {
-                        grant.home = observed.to_owned();
-                        persist(s, &account)?;
-                    } else if grant.home != observed {
+                    if !grant.home.is_empty() && grant.home != observed {
                         value["authorized"] = json!(false);
+                    } else if grant.home.is_empty()
+                        || account
+                            .profile
+                            .as_ref()
+                            .is_some_and(|p| p.handover.is_some())
+                    {
+                        grant.home = observed.to_owned();
+                        if let Some(profile) = &mut account.profile {
+                            profile.handover = None;
+                        }
+                        persist(s, &account)?;
                     }
                 } else if account.management.is_some() {
                     account.management = None;

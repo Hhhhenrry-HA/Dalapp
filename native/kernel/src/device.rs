@@ -38,7 +38,8 @@ fn open(home: &Home, primary: &Connection) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS chat_display (
             address TEXT PRIMARY KEY,
             pinned INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0,
-            hidden INTEGER, seen INTEGER NOT NULL DEFAULT 0, position INTEGER, avatar TEXT
+            hidden INTEGER, seen INTEGER NOT NULL DEFAULT 0, position INTEGER, avatar TEXT,
+            dismissed_issue TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS drafts (
             address TEXT PRIMARY KEY, content TEXT NOT NULL
@@ -84,6 +85,12 @@ fn open(home: &Home, primary: &Connection) -> Result<Connection> {
             ON CONFLICT(address) DO UPDATE SET avatar=excluded.avatar;
             ALTER TABLE self_display DROP COLUMN avatar;")?;
         tx.commit()?;
+    }
+    if !db
+        .prepare("SELECT 1 FROM pragma_table_info('chat_display') WHERE name='dismissed_issue'")?
+        .exists([])?
+    {
+        db.execute_batch("ALTER TABLE chat_display ADD COLUMN dismissed_issue TEXT;")?;
     }
     cleanup_retired(home, primary, &db, true)?;
 

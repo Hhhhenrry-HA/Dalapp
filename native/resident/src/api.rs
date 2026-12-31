@@ -449,6 +449,12 @@ pub enum Intent {
         run: i64,
         thread: Option<i64>,
     },
+    DismissTurnIssue {
+        target: Target,
+        run: i64,
+        thread: Option<i64>,
+        issue: String,
+    },
     Run {
         target: Target,
         run: i64,
@@ -1794,6 +1800,9 @@ impl Core {
                     after.as_ref(),
                     limit,
                 )?);
+            }
+            DismissTurnIssue { target, run, thread, issue } => {
+                return output(h.dismiss_turn_issue(k, &target, run, thread, &issue)?);
             }
             TurnProgress {
                 target,

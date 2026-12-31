@@ -41,7 +41,7 @@ def owner(user, action):
     })
 
 
-def user_directory():
+def user_directory(*, protect_local=False):
     native_arch()
     import pwd
     uid = os.geteuid()
@@ -50,6 +50,24 @@ def user_directory():
     # its writable parent before the next login or systemd activation.
     def check(path):
         info = path.lstat()
+        # Ubuntu can create ~/.local as 0775. Never silently chmod a shared
+        # tree or follow a replaced path. Offer this one change only after
+        # verifying all parents and the current user's own directory.
+        if (path == user / ".local" and stat.S_ISDIR(info.st_mode)
+                and info.st_uid == uid and info.st_gid == os.getegid()
+                and stat.S_IMODE(info.st_mode) == 0o775):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                current = os.fstat(fd)
+                r.require(os.path.samestat(info, current) and current.st_uid == uid
+                          and current.st_gid == info.st_gid and current.st_mode == info.st_mode
+                          and "system.posix_acl_access" not in os.listxattr(fd), "ACCOUNT_PATH")
+                r.require(protect_local, "LOCAL_GROUP_WRITE")
+                os.fchmod(fd, stat.S_IMODE(current.st_mode) & ~stat.S_IWGRP)
+                info = path.lstat()
+                r.require(os.path.samestat(current, info), "ACCOUNT_PATH")
+            finally:
+                os.close(fd)
         r.require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, uid)
                   and not info.st_mode & 0o022, "ACCOUNT_PATH")
 
@@ -141,8 +159,28 @@ def old_host_absent(user):
                   and (user / layout.ROOT / "handover-v37.json").is_file(), "OLD_WRITER")
 
 
-def initialize_home(user, program, destination):
+def legacy_id(user):
+    # Read the original identity without loading a manager token or chat content.
+    from contextlib import closing
+    database = user / ".local/share/dalapp-server/data/server.sqlite"
+    r.require(stat.S_ISREG(database.lstat().st_mode), "OLD_WRITER")
+    try:
+        import sqlite3
+    except ImportError:
+        raise Failure("inspect", "SQLITE") from None
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT id FROM device WHERE singleton=1").fetchone()
+    except sqlite3.Error:
+        raise Failure("inspect", "OLD_WRITER") from None
+    r.require(row and isinstance(row[0], str) and row[0], "OLD_WRITER")
+    return row[0]
+
+
+def initialize_home(user, program, destination, *, expected_legacy=None):
     original = previous(user)
+    if expected_legacy is not None:
+        r.require(bool(original) == bool(expected_legacy), "CHANGED")
     if not original:
         return receipt(program, "init", destination)
     running = original["ActiveState"] == "active"
@@ -155,6 +193,8 @@ def initialize_home(user, program, destination):
             system.control("disable", LEGACY)
         info = previous(user)
         r.require(info and system.stopped(info) and info["UnitFileState"] == "disabled", "OLD_WRITER")
+        if expected_legacy:
+            r.require(legacy_id(user) == expected_legacy, "CHANGED")
         return receipt(program, "upgrade37", destination, source=user / ".local/share/dalapp-server/data")
     except (Failure, r.Invalid, OSError):
         # Destination is unpublished. Only the original service may run.
@@ -315,6 +355,7 @@ def manage_locked(user, action):
 GUIDANCE = {
     "PENDING_SWITCH": "手机安装或升级中断，请从管理 VPS 核对并完成切换。",
     "USER": "请在 Linux 上使用要运行服务的普通账号。",
+    "LOCAL_GROUP_WRITE": "当前账号的 ~/.local 允许同组写入。请在管理 VPS 中确认关闭此目录的同组写入权限。",
     "ACCOUNT_PATH": "账号目录或服务上级目录可被其他账号替换。请核对目录所有者、共享写权限和链接。",
     "EXISTING_HOME": "已有数据或服务，已停止首次初始化。重新安装时请去掉 --init。",
     "OLD_WRITER": "发现旧版数据、旧服务或不匹配的进程。请先核对原服务，保留数据，不要重建身份。",

@@ -302,6 +302,25 @@ internal class LocalChat(
         restartObservation()
     }
 
+    fun dismissIssue(shown: ReplyFrame?) {
+        error = null
+        val issue = shown?.issueId ?: return
+        if (shown.issueDismissed || frame?.issueId != issue) return
+        frame = shown.copy(issueDismissed = true)
+        scope.launch {
+            reports {
+                updates.withLock {
+                    try {
+                        chat.dismissIssue(shown.ref, issue)
+                    } catch (e: Exception) {
+                        if (frame?.issueId == issue) frame = shown
+                        throw e
+                    }
+                }
+            }
+        }
+    }
+
     fun stop() {
         val shown = ref ?: return
         scope.launch { reports { chat.stop(shown.owner, shown.run) } }

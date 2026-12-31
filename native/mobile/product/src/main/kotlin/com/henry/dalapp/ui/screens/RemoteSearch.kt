@@ -44,10 +44,14 @@ internal fun RemoteSearch(resident: AndroidResident, initial: String, close: () 
     key(ui) { VpsPages(ui) { if (host == null) close() else selected = null } }
 }
 
-internal suspend fun Vps.pairedPeople(host: JsonObject): JsonArray {
+internal suspend fun Vps.checkPairedHost(host: JsonObject) {
     val view = inspectHost()
     if (!view.on("authorized") || view.text("home") != host.text("server")) throw HomeFailure("AUTH")
     if (!view.on("active")) throw HomeFailure("INACTIVE")
+}
+
+internal suspend fun Vps.pairedPeople(host: JsonObject): JsonArray {
+    checkPairedHost(host)
     requirePhoneActions()
     return people(true)
 }

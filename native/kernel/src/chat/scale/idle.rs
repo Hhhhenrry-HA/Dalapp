@@ -108,6 +108,11 @@ fn idle_deadline_is_rechecked_and_optional_billing_does_not_block_the_owner() ->
             let progress = serde_json::to_value(home.turn_progress(&key, &t, run, None)?).unwrap();
             assert_eq!(progress["failure"]["summary"], true);
             assert_eq!(progress["failure"]["error"], "stream ended at messages[7]");
+            let issue = progress["issue_id"].as_str().ok_or(Error::Missing)?;
+            home.dismiss_turn_issue(&key, &t, run, None, issue)?;
+            let hidden = serde_json::to_value(home.turn_progress(&key, &t, run, None)?).unwrap();
+            assert_eq!(hidden["issue_dismissed"], true);
+            assert_eq!(hidden["failure"], progress["failure"]);
             let logs = home.diagnostics(&key)?;
             assert!(logs["logs"][0]["error"].is_null());
             assert_eq!(logs["logs"][1]["error"], progress["failure"]["error"]);

@@ -144,10 +144,10 @@ internal class Vps(
         refresh()
     }
 
-    fun back(exit: () -> Unit) {
+    fun back(entry: VpsPage, exit: () -> Unit) {
         job?.cancel()
         busy = false
-        if (root) return exit()
+        if (root || page === entry) return exit()
         pages.removeAt(pages.lastIndex)
         result = null
         refresh()
@@ -202,9 +202,16 @@ internal fun vpsIssue(code: String?) = when (code) {
     "CHANGED", "stale", "missing", "PENDING_SWITCH" -> R.string.vps_changed
     "AUTH", "denied" -> R.string.vps_auth
     "INACTIVE", "UNCLEAN_EXIT", "ACTIVE", "BOOT" -> R.string.vps_inactive
-    "IDENTITY", "OLD_WRITER", "FOREIGN_UNIT", "EXISTING_HOME" -> R.string.vps_identity
+    "OLD_WRITER" -> R.string.vps_old_service
+    "OLD_IDENTITY" -> R.string.vps_old_identity
+    "SQLITE" -> R.string.vps_sqlite
+    "IDENTITY", "FOREIGN_UNIT", "EXISTING_HOME" -> R.string.vps_identity
     "PACKAGE", "ARTIFACT_MISMATCH", "MANIFEST_PIN" -> R.string.vps_package
-    "USER", "ACCOUNT_PATH", "PRIVATE_DIR", "PLATFORM" -> R.string.vps_platform
+    "USER" -> R.string.vps_user
+    "LOCAL_GROUP_WRITE" -> R.string.vps_local_group_write
+    "ACCOUNT_PATH", "DIR" -> R.string.vps_account_path
+    "PRIVATE_DIR", "PRIVATE_FILE" -> R.string.vps_private_data
+    "PLATFORM" -> R.string.vps_platform
     "LINGER", "LINGER_UNKNOWN" -> R.string.vps_linger
     "BUSY", "busy" -> R.string.vps_busy
     "UPLOAD" -> R.string.vps_upload
@@ -228,9 +235,10 @@ internal fun VpsScreen(devices: DeviceList, account: JsonObject, exit: () -> Uni
 
 @Composable
 internal fun VpsPages(ui: Vps, exit: () -> Unit) {
-    val back = { ui.back(exit) }
+    val entry = remember(ui) { ui.page }
+    val back = { ui.back(entry, exit) }
     BackHandler(onBack = back)
-    LaunchedEffect(ui) { ui.refresh() }
+    LaunchedEffect(ui) { if (ui.root) ui.refresh() }
     if (ui.page.fullScreen && ui.result != null) {
         key(ui.page) { ui.page.content(ui, checkNotNull(ui.result)) }
         return
@@ -248,6 +256,9 @@ internal fun VpsPages(ui: Vps, exit: () -> Unit) {
             if (ui.issue != 0) {
                 Column(Modifier.padding(horizontal = DalappSpacing.Page)) {
                     Text(stringResource(ui.issue), color = MaterialTheme.colorScheme.error)
+                    if (ui.issue == R.string.vps_local_group_write && ui.id.isNotEmpty() && !ui.windows && ui.root) {
+                        with(ui) { Control(R.string.vps_protect, "protect-local", R.string.vps_protect_note) }
+                    }
                     TextButton(onClick = ui::refresh) {
                         Text(stringResource(if (!ui.ready && !ui.root) R.string.vps_recheck_home else R.string.vps_recheck))
                     }
@@ -298,10 +309,12 @@ private fun Vps.Overview(state: JsonObject) {
     val known = state.text("home").isNotEmpty()
     val allowed = state.on("authorized")
     val pending = state.on("pending")
+    val legacy = state.text("legacy").isNotEmpty()
     val active = state.on("active")
     val status = when {
         known && !allowed -> R.string.vps_locked
         pending -> R.string.vps_pending
+        legacy -> R.string.vps_legacy
         !installed -> if (known) R.string.vps_retained else R.string.vps_new
         state.on("failed") -> R.string.vps_failed
         active -> R.string.vps_running
@@ -321,8 +334,9 @@ private fun Vps.Overview(state: JsonObject) {
                 if (state.on("rollback")) Control(R.string.vps_rollback, "rollback", R.string.vps_rollback_info)
             }
             !installed -> {
-                Text(stringResource(R.string.vps_install_info))
-                if (state.on("bundled")) Control(R.string.vps_install, "install", R.string.vps_install_info)
+                val info = if (legacy) R.string.vps_recover_info else R.string.vps_install_info
+                Text(stringResource(info))
+                if (state.on("bundled")) Control(if (legacy) R.string.vps_recover else R.string.vps_install, "install", info)
                 else Text(stringResource(R.string.vps_package))
             }
             else -> {

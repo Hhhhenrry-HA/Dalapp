@@ -53,6 +53,8 @@ def inspect(user, secret, probe=True):
     result = {"home": home, "arch": native_arch(), "authorized": authorized, "linked": linked,
               "generation": generation, "slot": token, "pending": plan is not None,
               "switch": plan["next"] if plan else None, "rollback": bool(plan and plan["old"])}
+    if not home:
+        result["legacy"] = hostctl.legacy_id(user) if hostctl.previous(user) else ""
     if token and authorized and not plan and probe:
         state = system.managed_state(unit)
         result.update(manifest=layout.SLOT.fullmatch(token)[1], active=False,
@@ -191,7 +193,9 @@ def execute(user, req, view, payload):
             r.require((action == "upgrade") == bool(view["slot"]), "CHANGED")
             r.require(not home or view["authorized"], "AUTH")
             verifier(secret)
-            plan = switch.stage(user, view["slot"], home, req["manifest"], *payload)
+            legacy = view.get("legacy", "")
+            r.require((req.get("legacy") or "") == legacy, "CHANGED")
+            plan = switch.stage(user, view["slot"], home, req["manifest"], *payload, legacy=legacy)
             if not home:
                 authorize(user, plan["home"], secret)
             switch.finish(user, plan)
@@ -221,12 +225,12 @@ def execute(user, req, view, payload):
 def single():
     os.umask(0o077)
     try:
-        user = hostctl.user_directory()
         raw = sys.stdin.buffer.readline((6 << 20) + 1)
         signal.alarm(0)
         r.require(raw.endswith(b"\n"), "INPUT")
         req = json.loads(raw)
         action, secret = req["method"], req.get("secret")
+        user = hostctl.user_directory(protect_local=action == "protect-local")
         payload = None
         if action in ("install", "upgrade"):
             hostctl.previous(user)
@@ -235,9 +239,10 @@ def single():
         # A closed SSH session must not interrupt a committed switch or
         # leave a temporarily stopped host down after editing its settings.
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        if not os.path.lexists(user / layout.INSTALL):
+        if action == "protect-local":
+            result = None
+        elif not os.path.lexists(user / layout.INSTALL):
             r.require(action == "inspect", "CHANGED")
-            hostctl.previous(user)
             result = inspect(user, None)
         else:
             with hostctl.management_lock(user):

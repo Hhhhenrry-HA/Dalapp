@@ -77,6 +77,8 @@ pub(super) fn reset_grants(resources: &Resources<'_>, items: &[Item]) -> Result<
 struct Profile {
     key: String,
     number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handover: Option<upgrade37::Roster>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -175,6 +177,7 @@ impl Account {
                     None => peers::id()?,
                 },
                 number: 1,
+                handover: None,
             }),
         };
         let id = self.id();
@@ -192,6 +195,7 @@ impl Account {
                     self.profile = Some(Profile {
                         key: peers::id()?,
                         number,
+                        handover: None,
                     })
                 }
             }
@@ -207,6 +211,14 @@ impl Account {
     }
     fn public(&self) -> Value {
         json!({"id":self.id(),"name":self.name,"ready":self.verified(&self.id()),"stored":self.has_secret(),"pin":self.pin,"host":self.host,"port":self.port,"user":self.user})
+    }
+    fn destination(&self) -> Value {
+        let mut row = self.public();
+        row["server"] = json!(self.management.as_ref().map(|grant| &grant.home));
+        if let Some(roster) = self.profile.as_ref().and_then(|p| p.handover.as_ref()) {
+            row["handover"] = json!(roster.people);
+        }
+        row
     }
     fn has_secret(&self) -> bool {
         !self.key.is_empty() || !self.password.is_empty()
@@ -673,6 +685,14 @@ impl Settings<'_, '_, '_> {
         if op == "list" {
             return self.list(editor);
         }
+        if op == "vps_directory" {
+            return Ok(
+                json!({"accounts": self.accounts.values().map(Account::destination).collect::<Vec<_>>() }),
+            );
+        }
+        if op == "restore_rosters" {
+            return upgrade37::restore_rosters(self, req);
+        }
         if op == "vps" {
             if req["method"] == "collaborate" || req["windows"] == true {
                 return peers::request(self, editor, req);
@@ -826,6 +846,11 @@ impl Settings<'_, '_, '_> {
             // A root is a separate shell and file scope. A VPS pairing is
             // tied to the verified login and may never follow a new host.
             account.management = same_login.and_then(|a| a.management.clone());
+            if same_login.is_none()
+                && let Some(profile) = &mut account.profile
+            {
+                profile.handover = None;
+            }
             let rename_only = previous_id == id
                 && req["reuse"] == true
                 && same_login.is_some_and(|a| a.pin == account.pin);

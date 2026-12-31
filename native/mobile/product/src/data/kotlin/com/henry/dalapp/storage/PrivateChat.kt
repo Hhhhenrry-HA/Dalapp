@@ -80,6 +80,8 @@ data class ReplyFrame(
     val receipt: Unresolved?,
     val failure: RequestFailure? = null,
     val summaryPending: Boolean = false,
+    val issueId: String? = null,
+    val issueDismissed: Boolean = false,
 )
 
 class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.() -> Unit) -> JsonElement) {
@@ -259,6 +261,14 @@ class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.(
 
     suspend fun status(owner: String, run: Long) = call(owner, "run") { put("run", run) }.jsonObject
 
+    suspend fun dismissIssue(ref: TurnRef, issue: String) {
+        call(ref.owner, "dismiss_turn_issue") {
+            put("run", ref.run)
+            ref.thread?.let { put("thread", it) }
+            put("issue", issue)
+        }
+    }
+
     /** One subscription for a visible run. Leaving it never stops the worker.
      * Fetch committed lines on journal changes and once when the stream ends. */
     fun frames(ref: TurnRef): Flow<ReplyFrame> = flow {
@@ -294,6 +304,8 @@ class PrivateChat(private val call: suspend (String, String, JsonObjectBuilder.(
                     value.objectOrNull("receipt")?.unresolved(ref),
                     turn.objectOrNull("failure")?.let { ResidentJson.decodeFromJsonElement<RequestFailure>(it) },
                     turn.flag("summary_pending"),
+                    turn.getValue("issue_id").jsonPrimitive.contentOrNull,
+                    turn.flag("issue_dismissed"),
                 )
             )
             if (active) delay(80)

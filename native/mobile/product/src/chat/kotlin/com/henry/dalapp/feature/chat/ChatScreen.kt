@@ -283,7 +283,7 @@ internal fun ChatScreen(
                 }
                 val failure = frame?.failure
                 var expandedFailure by remember(frame?.ref, failure) { mutableStateOf(false) }
-                var dismissed by remember(frame?.ref, frame?.phase, failure, foldNotice) { mutableStateOf(false) }
+                val dismissed = frame?.issueDismissed == true
                 if (failure != null && expandedFailure) {
                     AlertDialog(
                         onDismissRequest = { expandedFailure = false },
@@ -319,8 +319,7 @@ internal fun ChatScreen(
                         scope.launch { chat.open() }
                     }) { Icon(Icons.Rounded.Refresh, stringResource(R.string.resident_load)) }
                     IconButton({
-                        dismissed = true
-                        chat.error = null
+                        chat.dismissIssue(frame)
                         draft.error = null
                     }) { Icon(Icons.Rounded.Close, stringResource(R.string.chat_dismiss_issue)) }
                 }

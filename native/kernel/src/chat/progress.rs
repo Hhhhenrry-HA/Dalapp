@@ -16,6 +16,8 @@ pub struct TurnProgress {
     input_token: Option<String>,
     delegation: Option<crate::channels::Approval>,
     failure: Option<Failure>,
+    issue_id: Option<String>,
+    issue_dismissed: bool,
 }
 
 #[derive(Serialize)]
@@ -37,7 +39,7 @@ impl Home {
         run: i64,
         thread: Option<i64>,
     ) -> Result<TurnProgress> {
-        let state = self.state()?;
+        let mut state = self.state()?;
         Grant::owner(&state.db, owner)?;
         self.check_target(&state.db, target)?;
         let mut query = state.db.prepare_cached(
@@ -64,6 +66,8 @@ impl Home {
                     summary_pending: state.compression.blocked.get(&target.assistant) == Some(&run),
                     delegation: None,
                     failure: None,
+                    issue_id: None,
+                    issue_dismissed: false,
                     input_token: if phase == Phase::Requesting {
                         state.inputs.get(&run).and_then(super::input::Window::token)
                     } else {
@@ -73,6 +77,7 @@ impl Home {
             })
             .optional()?
             .ok_or(Error::Missing)?;
+        drop(query);
         if view.phase == Phase::Requesting && thread.is_none() {
             view.delegation = crate::channels::delegation_review(&state.db, run)?;
         }
@@ -107,6 +112,61 @@ impl Home {
                 })
                 .optional()?;
         }
+        if view.failure.is_some()
+            || matches!(
+                view.phase,
+                Phase::Failed | Phase::Interrupted | Phase::Unconfirmed | Phase::Unchanged
+            )
+        {
+            let last: Option<String> = state.db.query_row(
+                "SELECT (SELECT id FROM chat_operations WHERE run=? ORDER BY rowid DESC LIMIT 1)",
+                [run],
+                |row| row.get(0),
+            )?;
+            // A retry in the same run owns a different operation. A dismissal
+            // only affects presentation, never the operation or its receipt.
+            let token = crate::digest(
+                format!(
+                    "{run}:{}:{}",
+                    view.phase as i64,
+                    last.as_deref().unwrap_or("")
+                )
+                .as_bytes(),
+            );
+            let address = thread
+                .map(crate::outbox::work_address)
+                .unwrap_or_else(|| target.assistant.clone());
+            view.issue_dismissed = state
+                .device(self)?
+                .prepare_cached("SELECT 1 FROM chat_display WHERE address=? AND dismissed_issue=?")?
+                .exists(params![address, token])?;
+            view.issue_id = Some(token);
+        }
         Ok(view)
+    }
+
+    pub fn dismiss_turn_issue(
+        &self,
+        owner: &Credential,
+        target: &Target,
+        run: i64,
+        thread: Option<i64>,
+        issue: &str,
+    ) -> Result<()> {
+        let turn = self.turn_progress(owner, target, run, thread)?;
+        if turn.issue_id.as_deref() != Some(issue) {
+            return Err(Error::Stale);
+        }
+        let mut state = self.state()?;
+        self.check_target(&state.db, target)?;
+        let address = thread
+            .map(crate::outbox::work_address)
+            .unwrap_or_else(|| target.assistant.clone());
+        state.device(self)?.execute(
+            "INSERT INTO chat_display(address,dismissed_issue) VALUES(?,?)
+             ON CONFLICT(address) DO UPDATE SET dismissed_issue=excluded.dismissed_issue",
+            params![address, issue],
+        )?;
+        Ok(())
     }
 }

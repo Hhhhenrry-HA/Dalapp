@@ -15,6 +15,7 @@
     <string name="upgrade_part_nickname">昵称</string>
     <string name="upgrade_part_services">服务器配置</string>
     <string name="upgrade_part_ssh">SSH 连接</string>
+    <string name="upgrade_part_vps">VPS 好友名单</string>
     <string name="upgrade_part_mcp">MCP 服务器</string>
     <string name="upgrade_part_installations">SSH 上的 MCP 工具</string>
     <string name="upgrade_part_speech">语音</string>

@@ -78,7 +78,6 @@ internal fun BoxScope.Transcript(
     val receipts = remember(chat.turns) { chat.turns.filter { it.audience != null }.associateBy { it.lines.last().id } }
     val owned = remember(chat.turns) { chat.turns.filter { it.root != null }.flatMap { it.lines }.map { it.id }.toSet() }
     val current = remember(question) { question?.lines.orEmpty().map { it.id }.toSet() }
-    val repeatAt = remember(rows, current) { rows.lastOrNull { it.message.id in current }?.message?.id }
     LaunchedEffect(focused, chat.focusRequest) {
         if (focused != null) {
             reading = true
@@ -162,17 +161,6 @@ internal fun BoxScope.Transcript(
                 ConversationAttachments(turn.exports, false, chat.resident, chat.owner, emptyMap(), load = chat::attachment)
             }
             records[msg.id]?.let { turn -> HistoryDetails(turn.seq, checkNotNull(turn.historyDetails)) }
-            if (msg.id == repeatAt && actions.canRepeat && !actions.modal && actions.expandedId?.let(current::contains) != true) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    actions.recovery?.let { recovery ->
-                        TextButton(onClick = { actions.repeat(resume = true) }) { Text(stringResource(recovery.actionLabel)) }
-                    }
-                    TextButton(onClick = { actions.repeat() }) {
-                        Icon(Icons.Rounded.Refresh, null)
-                        Text(stringResource(R.string.message_repeat))
-                    }
-                }
-            }
         }
         if (stream != null) item(stream.id) {
             ConversationIdentity(false, chat.owner, title, stream.content, stream.thoughts.isNotEmpty()) {

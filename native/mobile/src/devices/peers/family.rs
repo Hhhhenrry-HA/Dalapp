@@ -122,11 +122,8 @@ pub(super) fn guest(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn()
         "list" => {
             return Ok(
                 json!({"guests":entries.values().map(profile).collect::<Vec<_>>(),
-            "computers":pc::list(s)?, "hosts":s.accounts.values().filter_map(|a|{
-                let mut value=a.public();
-                value["server"]=json!(a.management.as_ref()?.home);
-                Some(value)
-            }).collect::<Vec<_>>()}),
+            "computers":pc::list(s)?, "hosts":s.accounts.values().filter(|a| a.management.is_some())
+                .map(|a| a.destination()).collect::<Vec<_>>()}),
             );
         }
         "preview" | "join" => {

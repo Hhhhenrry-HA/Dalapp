@@ -251,7 +251,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
             key(route) { AudioPage(resident) { com.henry.dalapp.network.ChatBrowser(resident, route, names, browserExit) {
                 when (route) {
                     Route.Messages, Route.Me, Route.Contacts -> HomeScreen(
-                        route, lists, inbox, !connecting && !failed, false, retry,
+                        route, lists, inbox, resident, !connecting && !failed, false, retry,
                         ::navigate, ::open, { navigate(Route.Persona(null)) }, { navigate(Route.Group(null)) },
                         { navigate(Route.Dsh) }, actions::move,
                         current?.takeIf { route == Route.Me }?.let { compactionSettingsSummary(it, profiles) },

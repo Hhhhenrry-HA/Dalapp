@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.feature.chat.CompactionSettingsLink
 import com.henry.dalapp.feature.chat.CompactionSettingsSummary
+import com.henry.dalapp.mobile.AndroidResident
 import com.henry.dalapp.ui.components.ChatAvatar
 import com.henry.dalapp.ui.components.dalappPageWidth
 import com.henry.dalapp.ui.navigation.Route
@@ -47,7 +48,7 @@ internal fun rememberHomeLists(): HomeLists {
 
 @Composable
 internal fun HomeScreen(
-    page: Route, lists: HomeLists, inbox: Inbox, ready: Boolean, draftFailure: Boolean, retryDrafts: () -> Unit,
+    page: Route, lists: HomeLists, inbox: Inbox, resident: AndroidResident, ready: Boolean, draftFailure: Boolean, retryDrafts: () -> Unit,
     onNavigate: (Route) -> Unit, onOpen: (String) -> Unit, onAdd: () -> Unit, onGroup: () -> Unit,
     onDsh: () -> Unit,
     onMove: (String, Boolean) -> Unit,
@@ -57,6 +58,13 @@ internal fun HomeScreen(
     val palette = MaterialTheme.colorScheme
     val selected = pages.single { it.route == page }
     val count = inbox.unread
+    val devices = if (page == Route.Contacts) rememberDevices(resident, load = false) else null
+    val remoteScope = rememberCoroutineScope()
+    var remote by remember { mutableStateOf<Vps?>(null) }
+    remote?.let { ui ->
+        VpsPages(ui) { remote = null }
+        return
+    }
     Scaffold(
         topBar = {
             Surface {
@@ -112,7 +120,8 @@ internal fun HomeScreen(
             }
             when (page) {
                 Route.Messages -> MessageList(lists.messages, inbox, ready, onOpen, onNavigate)
-                Route.Contacts -> Directory(lists.contacts, inbox, onNavigate, onOpen, onGroup, ready, onMove)
+                Route.Contacts -> Directory(lists.contacts, inbox, onNavigate, onOpen, onGroup, ready, onMove,
+                    checkNotNull(devices), remoteScope) { remote = it }
                 Route.Me -> MeList(lists.me, inbox, compactionSummary, onNavigate, onDsh, network)
                 else -> error("Not a home destination")
             }
@@ -124,6 +133,7 @@ internal fun HomeScreen(
 private fun Directory(
     list: LazyListState, inbox: Inbox, onNavigate: (Route) -> Unit, onOpen: (String) -> Unit,
     onGroup: () -> Unit, ready: Boolean, onMove: (String, Boolean) -> Unit,
+    devices: DeviceList, remoteScope: kotlinx.coroutines.CoroutineScope, openVps: (Vps) -> Unit,
 ) {
     var groups by rememberSaveable { mutableStateOf(false) }
     var counts by remember { mutableStateOf<Map<Long, Int>?>(null) }
@@ -142,6 +152,7 @@ private fun Directory(
             }
         }
     }
+    val remoteRows = if (groups || !ready) null else vpsDirectory(devices, remoteScope, openVps) { onNavigate(Route.Ssh) }
     LazyColumn(state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "filter") {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -191,6 +202,7 @@ private fun Directory(
                 }
             }
         }
+        remoteRows?.invoke(this)
     }
 }
 

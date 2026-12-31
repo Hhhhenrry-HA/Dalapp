@@ -6,7 +6,7 @@
     <string name="context_clear_confirm">永久删除</string>
     <string name="context_clear_done">聊天记录已删除，记忆已保留。</string>
     <string name="context_topic">新话题</string>
-    <string name="context_unchanged">这次没有生成新摘要，原文已保留。可更换压缩模型再试。</string>
+    <string name="context_unchanged">这次没有缩短上下文，已保留原文。</string>
     <string name="context_pending_receipt">上次压缩的结果还未确认，为避免重复扣费，已暂停重发。请到设置的「用量与请求日志」核对。</string>
     <string name="context_overflow">已超过可用上限。压缩只整理聊天历史，草稿和固定内容会保留。</string>
     <string name="context_topic_title">和 %1$s 开始新话题？</string>

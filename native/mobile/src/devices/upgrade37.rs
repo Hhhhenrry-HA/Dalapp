@@ -7,6 +7,39 @@ use dalapp_kernel::{
     resources::upgrade37::{Services37, Ssh37, SshBatch},
 };
 
+// Only the pending 35–37 directory, never a modern grant or a login secret.
+// Retire on confirmed handover or removal of the originating SSH profile.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Roster {
+    pub(super) server: String,
+    pub(super) people: Vec<String>,
+}
+
+pub(super) fn restore_rosters(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Value> {
+    let rows = req["rows"].as_array().ok_or(Error::Content)?;
+    for row in rows {
+        let id = field(row, "id")?;
+        let pin = field(row, "pin")?;
+        let Some(account) = s
+            .accounts
+            .values_mut()
+            .find(|a| a.profile_key() == Some(id))
+        else {
+            continue;
+        };
+        if account.management.is_some() || account.pin != pin || !account.valid_pin() {
+            continue;
+        }
+        let roster: Roster = serde_json::from_value(row.clone()).map_err(|_| Error::Content)?;
+        if roster.server.is_empty() || roster.people.iter().any(|name| name.trim().is_empty()) {
+            return Err(Error::Content);
+        }
+        account.profile.as_mut().ok_or(Error::Storage)?.handover = Some(roster);
+    }
+    save(s.env, s.vault, &s.key, &s.accounts)?;
+    Ok(json!({"status":"ok"}))
+}
+
 pub(crate) fn restore(
     env: &mut JNIEnv,
     vault: &JObject,
@@ -192,6 +225,7 @@ fn merge_pending(
                 current.profile = Some(Profile {
                     key: row.id,
                     number: 1,
+                    handover: None,
                 });
                 changed = true;
             }

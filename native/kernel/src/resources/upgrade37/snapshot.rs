@@ -96,7 +96,10 @@ fn visit(source: &Path, relative: &Path, dest: Option<&Path>, index: &mut Index)
     let mut hash = Sha256::new();
     let mut block = vec![0u8; 65536];
     let mut size = 0u64;
-    loop {
+    // Windows rejects even an EOF probe through a second handle to the
+    // locked, empty server.lock. Preserve the empty file and its digest
+    // without reading past the recorded length. Keep the writer lock held.
+    while size < metadata.len() {
         let n = input.read(&mut block)?;
         if n == 0 {
             break;
@@ -111,6 +114,7 @@ fn visit(source: &Path, relative: &Path, dest: Option<&Path>, index: &mut Index)
         file.sync_all()?
     }
     if size != metadata.len()
+        || input.metadata()?.len() != size
         || index
             .insert(relative.into(), (size, hash.finalize().into()))
             .is_some()

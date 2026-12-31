@@ -67,6 +67,7 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
                             "nickname" -> R.string.upgrade_part_nickname
                             "services" -> R.string.upgrade_part_services
                             "ssh" -> R.string.upgrade_part_ssh
+                            "vps" -> R.string.upgrade_part_vps
                             "mcp" -> R.string.upgrade_part_mcp
                             "installations" -> R.string.upgrade_part_installations
                             "speech" -> R.string.upgrade_part_speech

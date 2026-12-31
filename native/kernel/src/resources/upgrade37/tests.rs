@@ -344,6 +344,10 @@ fn service_ignores_deleted_identity_and_rejects_unknown_schema() -> Result<()> {
     let temp = Temp::new()?;
     let source = temp.0.join("data");
     snapshot::private_dir(&source)?;
+    // Match the launcher: an exclusive Windows lock stays live across
+    // both snapshot passes and retry. No old data may be lost on failure.
+    let writer = fs::File::create_new(source.join("server.lock"))?;
+    writer.lock()?;
     let target = temp.0.join("home");
     let owner = Credential::issue()?;
     let path = source.join("server.sqlite");
@@ -382,6 +386,7 @@ fn service_ignores_deleted_identity_and_rejects_unknown_schema() -> Result<()> {
         (1, 1, 0)
     );
     assert_eq!(fs::read(path)?, before);
+    assert_eq!(writer.metadata()?.len(), 0);
     let home = Home::open(&target, &owner)?;
     assert_eq!(home.contacts(&owner, "", 10)?.len(), 1);
     Ok(())

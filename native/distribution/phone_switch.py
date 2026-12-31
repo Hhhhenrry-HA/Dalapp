@@ -26,7 +26,7 @@ def publish(user, plan):
     layout.atomic_file(user / layout.INSTALL, layout.SWITCH.name, r.canonical(plan))
 
 
-def stage(user, old, home, pin, manifest, payload):
+def stage(user, old, home, pin, manifest, payload, *, legacy):
     # Fully verify the upload and loader before disturbing the running host.
     arch = native_arch()
     r.require(r.metadata(arch, payload) == r.read_manifest(manifest, pin)[arch]
@@ -49,7 +49,8 @@ def stage(user, old, home, pin, manifest, payload):
     if initialize:
         # No partial initialization can become the live home. Only a verified
         # receipt permits moving this private directory into place.
-        home = hostctl.initialize_home(user, program, user / layout.SLOTS / token / "initial")
+        home = hostctl.initialize_home(user, program, user / layout.SLOTS / token / "initial",
+                                       expected_legacy=legacy)
         layout.sync_dir(program.parent)
     plan = {"home": home, "next": token, "old": old, "initial": initialize,
             "enable": state["UnitFileState"] == "enabled" if old else system.linger(),

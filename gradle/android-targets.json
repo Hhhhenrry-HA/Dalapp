@@ -1,4 +1,5 @@
 {
+  "Platform": "android-37.2",
   "Ndk": "28.2.13676358",
   "BuildTools": "36.0.0",
   "ProxyVersion": "v1.19.27",

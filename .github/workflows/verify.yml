@@ -24,6 +24,7 @@ on:
         default: app
         options:
           - app
+          - android-compile
           - android-candidate
           - native-offline
           - linux-host
@@ -137,6 +138,36 @@ jobs:
           echo "receipt=$(jq -c . "$receipt")" >> "$GITHUB_OUTPUT"
           echo "manifest=$(jq -er .linux_manifest "$receipt")" >> "$GITHUB_OUTPUT"
 
+  # Compile the real product source sets immediately. The existing noBundle
+  # catalog supplies the Java type only; nothing from this job is packaged.
+  android-compile:
+    if: inputs.target == 'android-compile' || inputs.target == 'android-candidate' || inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      targets: ${{ steps.sdk.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Prepare Android compile SDK and read the supported architectures
+        id: sdk
+        run: |
+          platform=gradle/android-targets.json
+          echo "targets=$(jq -ec '.Targets | keys | select(length > 0)' "$platform")" >> "$GITHUB_OUTPUT"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdk" --licenses < <(yes) >/dev/null
+          "$sdk" --install "platforms;$(jq -er .Platform "$platform")" "build-tools;$(jq -er .BuildTools "$platform")"
+      - name: Compile Android UI, resources and Java bindings before packaging
+        run: >-
+          ./gradlew -p native/mobile/product -PverifyCandidate=true
+          --build-cache --console=plain --stacktrace :compileReleaseKotlin :compileReleaseJavaWithJavac
+
   windows-candidate:
     needs: version
     if: "!cancelled() && (inputs.target == 'windows-candidate' || (inputs.target == 'joint-candidate' && needs.version.result == 'success'))"
@@ -248,15 +279,62 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./native/mobile/jvm.ps1 -Cargo (Get-Command cargo.exe).Source
+      - name: Pass the tested JNI library to Android unit tests
+        if: inputs.target != 'native-offline'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-jni-${{ github.sha }}
+          path: native/mobile/target/jvm/release/dalapp_mobile.dll
+          if-no-files-found: error
+          retention-days: 1
 
-  android-candidate:
-    needs: [version, linux-host]
+  android-native:
+    needs: android-compile
+    if: needs.android-compile.result == 'success' && inputs.target != 'android-compile'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.android-compile.outputs.targets) }}
+    runs-on: windows-2025
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 30
+    env:
+      TRIPLE: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Look for the same verified Android native inputs
+        id: reuse
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B .github/scripts/native-artifact.py $env:TRIPLE
+      - name: Build missing library and check architecture, alignment and JNI exports
+        shell: pwsh
+        run: ./native/mobile/verify-abi.ps1 -Triple $env:TRIPLE -Reuse:$('${{ steps.reuse.outputs.hit }}' -eq 'true')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.name }}
+          path: native/mobile/target/${{ matrix.target }}/release/libdalapp_mobile.so
+          if-no-files-found: error
+          retention-days: 7
+
+  android-isolated:
+    needs: &android-inputs [version, linux-host, android-native, native-offline]
+    env:
+      DALAPP_IMAGE: candidate
     outputs:
       report: ${{ steps.mobile.outputs.report }}
-    if: "!cancelled() && (inputs.target == 'android-candidate' || ((inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate') && needs.linux-host.result == 'success' && (inputs.target != 'joint-candidate' || needs.version.result == 'success')))"
+    if: >-
+      !cancelled() && needs.android-native.result == 'success' && needs.native-offline.result == 'success'
+      && (inputs.target == 'android-candidate' || ((inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate')
+      && needs.linux-host.result == 'success' && (inputs.target != 'joint-candidate' || needs.version.result == 'success')))
     runs-on: windows-2025
     timeout-minutes: 60
-    steps:
+    steps: &android-package
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -265,6 +343,14 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: android-rust-*
+          path: ${{ runner.temp }}/dalapp-abis
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-jni-${{ github.sha }}
+          path: native/mobile/target/jvm/release
       - uses: actions/download-artifact@v4
         if: inputs.target == 'vps-candidate' || inputs.target == 'joint-candidate'
         with:
@@ -275,11 +361,9 @@ jobs:
         with:
           name: linux-synthetic-backup-${{ github.sha }}
           path: ${{ runner.temp }}/exchange
-      - name: Build Rust resident and verify the isolated network APK
+      - name: Package APK and run Android acceptance with the checked libraries
         id: mobile
         env:
-          DALAPP_VERSION: ${{ needs.version.outputs.version_name }}
-          DALAPP_VERSION_CODE: ${{ needs.version.outputs.version_code }}
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_INTEROP: ${{ runner.temp }}/exchange
           DALAPP_LINUX_MANIFEST: ${{ needs.linux-host.outputs.manifest }}
@@ -289,13 +373,14 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: android-candidate-reports-${{ github.sha }}
+          name: android-${{ env.DALAPP_IMAGE }}-reports-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             native/mobile/target/product/graphs/*.txt
             native/mobile/target/product/app/test-results/testReleaseUnitTest/TEST-*.xml
             native/mobile/target/product/app/reports/tests/testReleaseUnitTest/**
           retention-days: 3
       - name: Keep only the inspected unsigned candidate
+        if: env.DALAPP_IMAGE == 'candidate'
         uses: actions/upload-artifact@v4
         with:
           name: android-candidate-${{ github.sha }}
@@ -304,7 +389,7 @@ jobs:
           retention-days: 3
 
       - name: Preserve inspected in-place upgrade for installation and release
-        if: inputs.target == 'joint-candidate'
+        if: env.DALAPP_IMAGE == 'upgrade'
         uses: actions/upload-artifact@v4
         with:
           name: android-upgrade-${{ github.sha }}
@@ -312,17 +397,57 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  android-upgrade:
+    needs: *android-inputs
+    if: inputs.target == 'joint-candidate'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      DALAPP_IMAGE: upgrade
+      DALAPP_VERSION: ${{ needs.version.outputs.version_name }}
+      DALAPP_VERSION_CODE: ${{ needs.version.outputs.version_code }}
+    outputs:
+      report: ${{ steps.mobile.outputs.report }}
+    steps: *android-package
+
+  android-candidate:
+    needs: [android-isolated, android-upgrade]
+    if: inputs.target == 'joint-candidate'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      report: ${{ steps.combine.outputs.report }}
+    steps:
+      - name: Match both APK receipts before installation
+        id: combine
+        env:
+          CANDIDATE: ${{ needs.android-isolated.outputs.report }}
+          UPGRADE: ${{ needs.android-upgrade.outputs.report }}
+        run: |
+          report=$(jq -nec --argjson c "$CANDIDATE" --argjson u "$UPGRADE" '
+            select($c.archive_sha256 == $u.archive_sha256 and $c.frontend == $u.frontend
+              and $c.home and $u.home and $c.home != $u.home
+              and ($c.apk.sha256 | test("^[a-f0-9]{64}$"))
+              and ($u.upgrade_apk | test("^[a-f0-9]{64}$")))
+            | $u + {apk: $c.apk}')
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+
   android-pair:
     if: >-
       !cancelled() && ((inputs.target == 'joint-candidate' && needs.android-candidate.result == 'success')
       || (inputs.target == 'joint-recheck' && needs.original.result == 'success'))
     needs: [android-candidate, original, version]
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON((inputs.target == 'joint-candidate' || contains(needs.original.outputs.receipt, 'upgrade_apk')) && '["pair","handover"]' || '["pair"]') }}
     permissions:
       actions: read
       contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     env:
+      DALAPP_SUITE: ${{ matrix.suite }}
       DALAPP_MOBILE_REPORT: ${{ needs.original.outputs.receipt || needs.android-candidate.outputs.report }}
     steps:
       - uses: actions/checkout@v4
@@ -333,19 +458,21 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: actions/download-artifact@v4
+        if: matrix.suite == 'pair'
         with:
           name: android-candidate-${{ needs.original.outputs.sha || github.sha }}
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/candidate
       - uses: actions/download-artifact@v4
+        if: matrix.suite == 'pair'
         with:
           name: linux-synthetic-backup-${{ needs.original.outputs.sha || github.sha }}
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/exchange
       - uses: actions/download-artifact@v4
-        if: inputs.target == 'joint-candidate' || contains(needs.original.outputs.receipt, 'upgrade_apk')
+        if: matrix.suite == 'handover'
         with:
           name: android-upgrade-${{ needs.original.outputs.sha || github.sha }}
           run-id: ${{ needs.original.result == 'success' && inputs.source_run || github.run_id }}
@@ -392,15 +519,16 @@ jobs:
           signer="$ANDROID_HOME/build-tools/$tools/apksigner"
           "$signer" verify "$RUNNER_TEMP/previous.apk"
           shopt -s nullglob globstar
-          candidates=("$RUNNER_TEMP"/candidate/**/*.apk)
-          [[ ${#candidates[@]} == 1 ]]
-          expected=$(jq -er .apk.sha256 <<< "$DALAPP_MOBILE_REPORT")
-          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
-          echo "$expected  ${candidates[0]}" | sha256sum --check
-          echo "CANDIDATE_APK=${candidates[0]}" >> "$GITHUB_ENV"
-          "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/isolated.apk" "${candidates[0]}"
-          "$signer" verify "$RUNNER_TEMP/isolated.apk"
-          if [[ -d "$RUNNER_TEMP/upgrade" ]]; then
+          if [[ "$DALAPP_SUITE" == pair ]]; then
+            candidates=("$RUNNER_TEMP"/candidate/**/*.apk)
+            [[ ${#candidates[@]} == 1 ]]
+            expected=$(jq -er .apk.sha256 <<< "$DALAPP_MOBILE_REPORT")
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+            echo "$expected  ${candidates[0]}" | sha256sum --check
+            echo "CANDIDATE_APK=${candidates[0]}" >> "$GITHUB_ENV"
+            "$signer" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/isolated.apk" "${candidates[0]}"
+            "$signer" verify "$RUNNER_TEMP/isolated.apk"
+          else
             upgrades=("$RUNNER_TEMP"/upgrade/**/*.apk)
             [[ ${#upgrades[@]} == 1 ]]
             expected=$(jq -er .upgrade_apk <<< "$DALAPP_MOBILE_REPORT")
@@ -414,6 +542,7 @@ jobs:
             done
           fi
       - name: Prepare the independent home-screen observer for API 35
+        if: matrix.suite == 'pair'
         run: |
           api="$ANDROID_HOME/platforms/android-35/android.jar"
           bin="$ANDROID_HOME/build-tools/$(jq -er .BuildTools gradle/android-targets.json)"
@@ -425,7 +554,7 @@ jobs:
           "$bin/aapt2" link -I "$api" --manifest "$src/AndroidManifest.xml" -o "$tmp/probe.apk"
           zip -qj "$tmp/probe.apk" "$tmp/classes.dex"
           "$bin/apksigner" sign --ks "$RUNNER_TEMP/guest.p12" --ks-pass pass:isolated --out "$RUNNER_TEMP/observer.apk" "$tmp/probe.apk"
-      - name: Compare actual cold starts and foreground resumes offline
+      - name: Run installed Android checks offline (${{ matrix.suite }})
         env:
           DALAPP_VERIFY_TARGET: ${{ inputs.target }}
           DALAPP_PRODUCT_SHA: ${{ needs.original.outputs.sha || github.sha }}
@@ -447,8 +576,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: android-pair-${{ github.sha }}
-          path: ${{ runner.temp }}/android-pair.json
+          name: android-${{ matrix.suite }}-${{ github.sha }}${{ job.status != 'success' && format('-failed-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/android-${{ matrix.suite }}.json
           if-no-files-found: error
           retention-days: 7
 

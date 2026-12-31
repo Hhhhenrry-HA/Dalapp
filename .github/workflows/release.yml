@@ -191,6 +191,10 @@ jobs:
           path: checks
       - uses: actions/download-artifact@v4
         with:
+          name: android-handover-${{ github.sha }}
+          path: checks
+      - uses: actions/download-artifact@v4
+        with:
           name: dalapp-host-linux-${{ github.sha }}
           path: linux
       - name: Match the exact installed payloads and previous signing identity
@@ -202,10 +206,14 @@ jobs:
           [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           jq -e '.commit == env.GITHUB_SHA and .linux_manifest == env.MANIFEST and
               ("v"+.version) == env.TAG_NAME and .windows_reinstall and .independent_homes' checks/joint.json
-          jq -e '.revision == env.GITHUB_SHA and
+          jq -e --slurpfile joint checks/joint.json '.revision == env.GITHUB_SHA and
+              .packages["com.henry.dalapp.localcandidate"].sha256 == $joint[0].apk.sha256 and
+              .guest_recovery.reopened and .legacy_export' checks/android-pair.json
+          jq -e --slurpfile joint checks/joint.json '.revision == env.GITHUB_SHA and
+              .upgrade_apk == $joint[0].upgrade_apk and
               ([.handover, .repair38, .repair39] | all(.[];
                 .upgrade and .reopened and .backup and .original and .notes and .ssh and
-                .updater_offline and .translation))' checks/android-pair.json
+                .updater_offline and .translation))' checks/android-handover.json
           mapfile -t apk < <(find unsigned -type f -name dalapp-upgrade-unsigned-aligned.apk)
           [[ ${#apk[@]} == 1 ]]
           echo "$(jq -er .upgrade_apk checks/joint.json)  ${apk[0]}" | sha256sum --check

@@ -4,6 +4,8 @@ import com.henry.dalapp.DalappApplication
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -93,7 +95,6 @@ internal class AndroidUpdates(private val app: DalappApplication) {
     fun check(automatic: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!enabled || active?.isActive == true || automatic && now - last in 0L until 6 * 3600_000L) return
-        last = now
         state.value = state.value.copy(checking = true, issue = null, http = null, current = false)
         active = scope.launch {
             var saved: JsonObject? = null
@@ -105,6 +106,16 @@ internal class AndroidUpdates(private val app: DalappApplication) {
                     if (staged.exists() && local == null && !staged.delete()) throw IOException()
                     local
                 }
+                // Local installation remains available without a default network.
+                // A skipped automatic check must not consume the next foreground check.
+                val networks = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
+                val capabilities = networks.activeNetwork?.let(networks::getNetworkCapabilities)
+                if (capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) {
+                    state.value = UpdateStatus(offer = saved, ready = saved != null,
+                        issue = if (automatic) null else R.string.apk_check_offline)
+                    return@launch
+                }
+                last = now
                 val baseline = saved?.getValue("version")?.jsonPrimitive?.content
                 val newer = withContext(Dispatchers.IO) { routed { latest(it, baseline) } }
                 val ready = "version" !in newer && saved != null

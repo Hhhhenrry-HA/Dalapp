@@ -91,37 +91,11 @@ if ($Cloud) {
     $Gradle = $localGradle[0].FullName
 }
 $toolsDir = (Resolve-Path -LiteralPath (Join-Path $Sdk "build-tools/$Tools")).Path
-$expectedSymbols = 'upgrade37','start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
-$expectedSymbols += 'speech','portraits','documentPreview','repair37','releaseInfo'
+. (Join-Path $PSScriptRoot 'android-abi.ps1')
 $abis = $platform.Targets
-
-function Assert-AndroidElf($headers, $target, [string]$label) {
-    $machine = [regex]::Escape($target.Machine)
-    if (!($headers -match "Machine:\s+$machine\s*$") -or !($headers -match "Class:\s+ELF64\s*$")) {
-        throw "Unexpected ELF architecture: $label"
-    }
-    $segments = @($headers -match '^\s*LOAD\s')
-    if (!$segments -or ($segments -notmatch '\s0x4000\s*$')) { throw "ELF alignment: $label" }
-}
-
 foreach ($triple in $abis.Keys) {
-    $prefix = $triple.Replace('-', '_')
-    $cc = (Resolve-Path -LiteralPath (Join-Path $bin "${triple}26-clang.cmd")).Path
-    Set-Item "env:CC_$prefix" $cc
-    Set-Item "env:AR_$prefix" (Join-Path $bin 'llvm-ar.exe')
-    Set-Item "env:CARGO_TARGET_$($prefix.ToUpperInvariant())_LINKER" $cc
-    Set-Item "env:CARGO_TARGET_$($prefix.ToUpperInvariant())_RUSTFLAGS" '-C link-arg=-Wl,-z,max-page-size=16384'
-    & $Cargo build --manifest-path $manifest --offline --locked --release --target $triple -p dalapp-mobile
-    $lib = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$triple/release/libdalapp_mobile.so")
-    $elf = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --dynamic --dyn-syms --wide $lib.FullName
-    Assert-AndroidElf $elf $abis[$triple] $triple
-    $jni = @($elf -match 'Java_com_henry_dalapp_mobile_NativeBinding_')
-    if ($jni.Count -ne $expectedSymbols.Count) { throw "Unexpected JNI export count: $triple" }
-    foreach ($symbol in $expectedSymbols) {
-        if (!($jni -match "Java_com_henry_dalapp_mobile_NativeBinding_${symbol}$")) { throw "Missing JNI export: $symbol" }
-    }
-    "$triple : $($lib.Length) bytes"
-    $elf | Select-String 'Machine:|NEEDED| LOAD |Java_com_henry_dalapp_mobile_NativeBinding_'
+    if (!$Cloud) { Build-AndroidLibrary $triple $bin $Cargo $manifest }
+    Assert-AndroidLibrary $triple $bin $abis[$triple]
 }
 
 $work = Join-Path $out ([guid]::NewGuid().ToString('N'))
@@ -197,12 +171,15 @@ if ($Cloud) {
 if ($WithNetwork) { $flags += '-PwithNetwork=true' }
 if ($Tests) {
     # The host tests exercise the selected Android entry against this checkout's actual desktop JNI library.
-    & $Cargo build --manifest-path $manifest --offline --locked --release -p dalapp-mobile --target-dir (Join-Path $env:CARGO_TARGET_DIR 'jvm')
     if (!$Cloud) {
+        & $Cargo build --manifest-path $manifest --offline --locked --release -p dalapp-mobile --target-dir (Join-Path $env:CARGO_TARGET_DIR 'jvm')
         if (!$AndroidTestRuntime) {
             $AndroidTestRuntime = Join-Path $env:USERPROFILE '.m2/repository/org/robolectric/android-all-instrumented/15-robolectric-14663667-2-i7'
         }
         $flags += "-PandroidTestRuntime=$((Resolve-Path -LiteralPath $AndroidTestRuntime).Path)"
+    }
+    if (!(Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'jvm/release/dalapp_mobile.dll')).Length) {
+        throw 'Missing desktop JNI library for Android tests'
     }
     $flags += ':testReleaseUnitTest'
 }
@@ -359,5 +336,5 @@ function Publish-AndroidImage([string]$version, [string]$code) {
     $badging
     "unsigned artifact: $apk"
 }
-Publish-AndroidImage '' ''
 if ($env:DALAPP_VERSION) { Publish-AndroidImage $env:DALAPP_VERSION $env:DALAPP_VERSION_CODE }
+else { Publish-AndroidImage '' '' }

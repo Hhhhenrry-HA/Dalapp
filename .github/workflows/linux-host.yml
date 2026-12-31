@@ -25,7 +25,10 @@ env:
 jobs:
   build:
     if: inputs.source_run == ''
-    name: Rebuild and test on ${{ matrix.runner }}
+    name: Verify native host on ${{ matrix.runner }}
+    permissions:
+      actions: read
+      contents: read
     strategy: &platforms
       fail-fast: false
       matrix:
@@ -41,6 +44,11 @@ jobs:
         run: |
           rustup toolchain install "$DALAPP_RUST_TOOLCHAIN" --profile minimal --no-self-update
           cargo +"$DALAPP_RUST_TOOLCHAIN" vendor --locked --versioned-dirs "$RUNNER_TEMP/dalapp-vendor"
+      - name: Find a verified double build for these exact Linux inputs
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/scripts/native-artifact.py linux
       - name: Run Linux host and shared contracts offline
         working-directory: native
         run: |
@@ -56,6 +64,7 @@ jobs:
           python3 -E -s -B verify_user_unit.py
       - name: Independently rebuild from two clean offline trees
         id: product
+        if: steps.reuse.outputs.hit != 'true'
         working-directory: native/distribution
         run: |
           compiler="$(rustup which --toolchain "$DALAPP_RUST_TOOLCHAIN" rustc)"
@@ -64,7 +73,7 @@ jobs:
         if: failure() && steps.product.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
-          name: linux-rebuild-log-${{ runner.arch }}
+          name: linux-rebuild-log-${{ runner.arch }}-${{ github.run_attempt }}
           path: |
             native/distribution/.candidate-native/failed.txt
             native/distribution/.candidate-native/*/*.log
@@ -74,11 +83,11 @@ jobs:
           retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.product.outputs.arch }}
+          name: ${{ steps.reuse.outputs.name }}
           path: native/distribution/.candidate-native/ready/
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   assemble:
     needs: build
@@ -92,11 +101,13 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: amd64
+          pattern: linux-rust-amd64-*
+          merge-multiple: true
           path: ${{ runner.temp }}/dalapp-native/amd64
       - uses: actions/download-artifact@v4
         with:
-          name: arm64
+          pattern: linux-rust-arm64-*
+          merge-multiple: true
           path: ${{ runner.temp }}/dalapp-native/arm64
       - id: combine
         name: Verify source, lock, vendor, architecture and both build receipts

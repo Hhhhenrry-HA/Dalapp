@@ -45,6 +45,7 @@ def wait_ready():
     require(shell("getprop", "ro.product.cpu.abi") == "x86_64", "unexpected guest ABI")
     shell("cmd", "connectivity", "airplane-mode", "enable")
     shell("svc", "wifi", "disable")
+    shell("svc", "data", "disable")
     shell("wm", "dismiss-keyguard")
     shell("input", "keyevent", "KEYCODE_HOME")
 
@@ -71,7 +72,7 @@ def labels():
 def control(package, label, scroll=False):
     deadline = time.monotonic() + 40
     visible = set()
-    upgrade = {text: name for name, text in labels().items() if name.startswith("upgrade37_")}
+    diagnostic = {text: name for name, text in labels().items() if name.startswith(("upgrade37_", "apk_"))}
     while time.monotonic() < deadline:
         target = f"/data/local/tmp/dalapp-{time.monotonic_ns()}.xml"
         reply = shell("uiautomator", "dump", target)
@@ -90,8 +91,11 @@ def control(package, label, scroll=False):
             visible.add(node.get("package", "") + "/" + node.get("class", "").rsplit(".", 1)[-1])
             if node.get("package") != package or node.get("enabled") != "true":
                 continue
-            if node.get("text") in upgrade:
-                visible.add(upgrade[node.get("text")])
+            text = node.get("text", "")
+            if text in diagnostic:
+                visible.add(diagnostic[text])
+            if text.startswith(labels()["apk_check_failed"] + " (HTTP "):
+                visible.add("apk_check_failed_http")
             x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", node.get("bounds")))
             if scroll and node.get("scrollable") == "true" and y2 > y1:
                 area = ((x1 + x2) // 2, y1 + (y2 - y1) * 3 // 4, y1 + (y2 - y1) // 4)
@@ -354,11 +358,12 @@ def guest_recovery(package, root, revision):
 
 
 def handover(package, root, old, *, via=None):
-    """Only this disposable, previously measured API-35 guest. Re-sign both inputs with its temporary key."""
+    """Start each route from a clean installation in the dedicated API-35 guest."""
     import shlex
     import uuid
     apk, = (root / "upgrade").rglob("*.guest.apk")
-    require(adb("uninstall", package) == "Success", "discard measured blank account")
+    if via is not None:
+        require(adb("uninstall", package) == "Success", "discard previous upgrade fixture")
     install(old.with_name(old.name + ".guest.apk"), package)
     launch(package)
     navigation = labels()
@@ -419,12 +424,12 @@ def handover(package, root, old, *, via=None):
         tap(package, navigation[name], scroll=True)
     control(package, server, scroll=True)
     control(package, "ubuntu@guest.invalid:2222", scroll=True)
-    # An external install -r never exercises the in-app updater. Both paths
-    # must reach the current product's own button and recover from offline.
+    # Only a manual check with no Android default network produces this result.
+    # An automatic check, generic failure or HTTP error cannot satisfy it.
     launch(package)
     for name in ("home_me", "home_about", "apk_check"):
         tap(package, navigation[name], scroll=True)
-    control(package, navigation["apk_check_failed"], scroll=True)
+    control(package, navigation["apk_check_offline"], scroll=True)
     control(package, navigation["apk_check"], scroll=True)
     require("android.permission.REQUEST_INSTALL_PACKAGES" in shell("dumpsys", "package", package),
             "installed app cannot request an update")
@@ -456,11 +461,8 @@ def accept():
             os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck"), "disposable VM only")
     root = Path(os.environ["RUNNER_TEMP"])
     old = root / "previous.apk"
-    unsigned = Path(os.environ["CANDIDATE_APK"])
-    current = root / "isolated.apk"
-    require(digest(old) == os.environ["PREVIOUS_SHA"] and
-            digest(unsigned) == json.loads(os.environ["DALAPP_MOBILE_REPORT"])["apk"]["sha256"],
-            "APK payload mismatch")
+    receipt = json.loads(os.environ["DALAPP_MOBILE_REPORT"])
+    require(digest(old) == os.environ["PREVIOUS_SHA"], "previous APK payload mismatch")
     wait_ready()
     result = {"revision": os.environ["DALAPP_PRODUCT_SHA"], "inspection": os.environ["GITHUB_SHA"],
               "sdk": shell("getprop", "ro.build.version.sdk"),
@@ -469,6 +471,23 @@ def accept():
     candidate_package = previous_package + ".localcandidate"
     # Check both IDs before installing either; the candidate ID extends the previous one.
     require(not shell("pm", "list", "packages", previous_package), "fresh guest required")
+    if os.environ["DALAPP_SUITE"] == "handover":
+        upgrade, = (root / "upgrade").rglob("*-unsigned-aligned.apk")
+        result["upgrade_apk"] = digest(upgrade)
+        require(result["upgrade_apk"] == receipt["upgrade_apk"], "upgrade APK payload mismatch")
+        for via in (None, 38, 39):
+            route = "handover" if via is None else f"repair{via}"
+            print(f"Starting {route}", flush=True)
+            try:
+                result[route] = handover(previous_package, root, old, via=via)
+            finally:
+                (root / "android-handover.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        print(json.dumps(result, indent=2))
+        return
+    require(os.environ["DALAPP_SUITE"] == "pair", "unknown guest suite")
+    unsigned = Path(os.environ["CANDIDATE_APK"])
+    current = root / "isolated.apk"
+    require(digest(unsigned) == receipt["apk"]["sha256"], "candidate APK payload mismatch")
     installs = ((candidate_package, current, unsigned), (previous_package, old, old))
     result["install_order"] = [package for package, _, _ in installs]
     for package, apk, source in installs:
@@ -491,11 +510,6 @@ def accept():
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     result["guest_recovery"] = guest_recovery(candidate_package, root, result["revision"])
     (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    if "upgrade_apk" in json.loads(os.environ["DALAPP_MOBILE_REPORT"]):
-        result["handover"] = handover(previous_package, root, old)
-        for via in (38, 39):
-            result[f"repair{via}"] = handover(previous_package, root, old, via=via)
-        (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 
 

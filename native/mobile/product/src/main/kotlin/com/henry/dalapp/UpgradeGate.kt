@@ -1,6 +1,9 @@
 package com.henry.dalapp
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.res.stringResource
@@ -48,13 +51,18 @@ internal fun UpgradeGate(app: DalappApplication, content: @Composable () -> Unit
         else -> R.string.upgrade37_title
     }
     AlertDialog(onDismissRequest = {}, title = { Text(stringResource(title)) }, text = {
-        Column {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
             when {
                 problem -> Text(stringResource(failure))
                 data != null -> {
                     data["summary"]?.jsonObject?.let { summary ->
                         Text(stringResource(R.string.upgrade37_count, summary.number("assistants"),
                             summary.number("questions"), summary.number("attachments"), summary.number("files")))
+                        Text(stringResource(R.string.upgrade37_threads, summary.number("groups"), summary.number("drafts")))
+                        val tasks = summary.number("tasks")
+                        if (tasks > 0) Text(stringResource(R.string.upgrade37_tasks, tasks))
+                        val unassigned = summary.number("tasks_without_owner")
+                        if (unassigned > 0) Text(stringResource(R.string.upgrade37_unassigned, unassigned))
                     }
                     Text(stringResource(R.string.upgrade37_check))
                     val services = data.getValue("services").jsonArray

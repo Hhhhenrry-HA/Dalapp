@@ -1,5 +1,5 @@
 //! Only the OS bridge can unseal the old key and stage a new secret slot.
-use super::{Connection, Error, Report, Result};
+use super::{Connection, Error, Result};
 use crate::{
     Credential, Home,
     chat::{ModelRecord, Preset, Service},
@@ -13,7 +13,6 @@ pub(super) fn profiles(
     home: &Home,
     owner: &Credential,
     stage: &mut Stage<'_>,
-    r: &mut Report,
 ) -> Result<()> {
     let mut stmt = old.prepare(
         "SELECT id,name,provider,baseUrl,apiKey,modelListAuth,updatedAt FROM provider_profiles",
@@ -52,10 +51,6 @@ pub(super) fn profiles(
                 ))
                 .map_err(|_| Error::Content)?,
             });
-        }
-        if presets.is_empty() {
-            r.services_to_authorize += 1;
-            continue;
         }
         let metadata = serde_json::json!({"id":id,"name":row.get::<_,String>(1)?,"provider":row.get::<_,String>(2)?,
             "baseUrl":row.get::<_,String>(3)?,"apiKey":row.get::<_,String>(4)?,"modelListAuth":row.get::<_,String>(5)?,

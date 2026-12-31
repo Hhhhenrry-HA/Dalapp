@@ -293,7 +293,7 @@ pub(crate) fn export(
     Ok(item)
 }
 
-fn describe(name: String, mime_type: String, bytes: &[u8]) -> Result<Attachment> {
+pub(crate) fn describe(name: String, mime_type: String, bytes: &[u8]) -> Result<Attachment> {
     let mut id = crate::unique()?;
     for i in [20, 16, 12, 8] {
         id.insert(i, '-');

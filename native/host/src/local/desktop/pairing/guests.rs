@@ -137,7 +137,7 @@ impl Link {
         Ok(reply)
     }
 
-    pub(super) fn guests(&self, host: &Resident, data: &Value) -> Result<Value> {
+    pub(in crate::local::desktop) fn guests(&self, host: &Resident, data: &Value) -> Result<Value> {
         let home = host.identity();
         let mut state = self.state(home)?;
         let op = field(data, "op")?;

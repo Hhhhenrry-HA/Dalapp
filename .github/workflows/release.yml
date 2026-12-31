@@ -14,82 +14,30 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  version:
+  product:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/verify.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      target: joint-candidate
+
+  # Retain original regression suites through the one-time handover.
+  # Their build products are never published.
+  legacy:
     runs-on: ubuntu-latest
-    outputs:
-      tag_name: ${{ steps.version.outputs.tag_name }}
-      version_name: ${{ steps.version.outputs.version_name }}
-      version_code: ${{ steps.version.outputs.version_code }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-
-      - name: Resolve build version
-        id: version
-        run: |
-          BASE_VERSION=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' app/build.gradle.kts | head -n 1)
-          if [ -z "$BASE_VERSION" ]; then
-            echo "::error::无法从 app/build.gradle.kts 解析 MAJOR.MINOR.PATCH 基础版本号"
-            exit 1
-          fi
-
-          IFS='.' read -r MAJOR MINOR BASE_PATCH <<< "$BASE_VERSION"
-          MAX_PATCH=$(git tag -l "v${MAJOR}.${MINOR}.*" \
-            | sed -nE "s/^v${MAJOR}\.${MINOR}\.([0-9]+)$/\1/p" \
-            | sort -n \
-            | tail -n 1)
-
-          if [ -z "$MAX_PATCH" ]; then
-            NEXT_PATCH="$BASE_PATCH"
-          elif [ "$BASE_PATCH" -gt "$MAX_PATCH" ]; then
-            NEXT_PATCH="$BASE_PATCH"
-          else
-            NEXT_PATCH=$((MAX_PATCH + 1))
-          fi
-
-          VERSION_NAME="${MAJOR}.${MINOR}.${NEXT_PATCH}"
-          TAG_NAME="v${VERSION_NAME}"
-          VERSION_CODE=$((MAJOR * 1000000 + MINOR * 1000 + NEXT_PATCH))
-
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release version: ${TAG_NAME} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE})"
-
-          if [ ! -f "docs/releases/${TAG_NAME}.md" ]; then
-            echo "::error::缺少发布说明 docs/releases/${TAG_NAME}.md"
-            exit 1
-          fi
-
-  release:
-    needs: version
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
-      ORG_GRADLE_PROJECT_releaseVersionName: ${{ needs.version.outputs.version_name }}
-      ORG_GRADLE_PROJECT_releaseVersionCode: ${{ needs.version.outputs.version_code }}
-
+      ORG_GRADLE_PROJECT_verifyUnsigned: 'true'
     steps:
-      - name: Check signing secrets
-        env:
-          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
-          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
-        run: |
-          if [ -z "$KEY_BASE64" ] || [ -z "$SIGNING_CONFIG" ]; then
-            echo "::error::缺少签名 Secrets（KEY_BASE64 或 SIGNING_CONFIG）。请在仓库 Settings -> Secrets and variables -> Actions 中配置后重试。"
-            exit 1
-          fi
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -123,14 +71,6 @@ jobs:
           key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: robolectric-${{ runner.os }}-
 
-      - name: Prepare signing files
-        env:
-          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
-          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
-        run: |
-          printf '%s' "$KEY_BASE64" | base64 -d > app/app.key
-          printf '%s\n' "$SIGNING_CONFIG" > local.properties
-
       - name: Verify WebView notification events
         run: node --test app/src/test/js/dsh-task-notifications.test.mjs
 
@@ -138,15 +78,6 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew test --continue --stacktrace
-
-      - name: Assemble signed Release APK
-        env:
-          TAG_NAME: ${{ needs.version.outputs.tag_name }}
-        run: |
-          ./gradlew :app:assembleRelease --stacktrace
-          mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/dalapp-${TAG_NAME}.apk"
-          ls -lh dist
 
       - name: Upload test reports including skips
         if: ${{ !cancelled() }}
@@ -158,22 +89,9 @@ jobs:
             **/build/reports/tests/**
           retention-days: 7
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dalapp-${{ needs.version.outputs.tag_name }}
-          path: dist/dalapp-${{ needs.version.outputs.tag_name }}.apk
-          retention-days: 30
-
-  # The shared host's Windows behaviour is tested on Windows, then packaged with a clean
-  # Temurin 21 JRE (never the build JDK) and checked file by file against the tested image.
-  windows:
-    needs: version
+  legacy-windows:
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      ORG_GRADLE_PROJECT_releaseVersionName: ${{ needs.version.outputs.version_name }}
-      ORG_GRADLE_PROJECT_releaseVersionCode: ${{ needs.version.outputs.version_code }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -223,15 +141,11 @@ jobs:
       - name: Build and verify installer
         env:
           RUNTIME_HOME: ${{ steps.runtime.outputs.path }}
-          TAG_NAME: ${{ needs.version.outputs.tag_name }}
         shell: pwsh
         run: |
           . .github/scripts/windows-user-owner.ps1
           ./gradlew.bat :server:windowsInstallerTest "-PwindowsRuntimeHome=$env:RUNTIME_HOME" --stacktrace
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item server/build/distributions/Dalapp-x64.msi "dist/dalapp-$env:TAG_NAME-windows-x64.msi"
-          Get-ChildItem dist
 
       - name: Upload Windows test reports including skips
         if: ${{ !cancelled() }}
@@ -243,15 +157,92 @@ jobs:
             **/build/reports/tests/**
           retention-days: 7
 
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+  sign:
+    needs: [product, legacy, legacy-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      TAG_NAME: ${{ needs.product.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: dalapp-${{ needs.version.outputs.tag_name }}-windows
-          path: dist/dalapp-${{ needs.version.outputs.tag_name }}-windows-x64.msi
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-upgrade-${{ github.sha }}
+          path: unsigned
+      - uses: actions/download-artifact@v4
+        with:
+          name: dalapp-windows-candidate-${{ github.sha }}
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: joint-candidate-${{ github.sha }}
+          path: checks
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-pair-${{ github.sha }}
+          path: checks
+      - uses: actions/download-artifact@v4
+        with:
+          name: dalapp-host-linux-${{ github.sha }}
+          path: linux
+      - name: Match the exact installed payloads and previous signing identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.product.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          jq -e '.commit == env.GITHUB_SHA and .linux_manifest == env.MANIFEST and
+              ("v"+.version) == env.TAG_NAME and .windows_reinstall and .independent_homes' checks/joint.json
+          jq -e '.revision == env.GITHUB_SHA and .handover.upgrade and .handover.reopened and
+              .handover.backup and .handover.original' checks/android-pair.json
+          mapfile -t apk < <(find unsigned -type f -name dalapp-upgrade-unsigned-aligned.apk)
+          [[ ${#apk[@]} == 1 ]]
+          echo "$(jq -er .upgrade_apk checks/joint.json)  ${apk[0]}" | sha256sum --check
+          echo "$(jq -er .msi.sha256 checks/joint.json)  dist/dalapp-$TAG_NAME-windows-x64.msi" | sha256sum --check
+          echo "UNSIGNED=${apk[0]}" >> "$GITHUB_ENV"
+          python3 -I -B linux/manager/release.py verify-assets linux/apk "$MANIFEST" --evidence linux/evidence
+          tar -C linux -czf "dist/dalapp-$TAG_NAME-linux.tar.gz" apk manager evidence
+          echo "$MANIFEST" > "dist/dalapp-$TAG_NAME-linux.manifest.sha256"
+          tools=$(jq -er .BuildTools gradle/android-targets.json)
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;$tools"
+          signer="$ANDROID_HOME/build-tools/$tools/apksigner"
+          echo "SIGNER=$signer" >> "$GITHUB_ENV"
+          gh release download v0.0.37 -p dalapp-v0.0.37.apk -O "$RUNNER_TEMP/old.apk"
+          "$signer" verify --print-certs "$RUNNER_TEMP/old.apk" | grep -E '^Signer #1 certificate SHA-256 digest: [a-f0-9]{64}$' > "$RUNNER_TEMP/cert"
+      - name: Sign the inspected upgrade APK
+        env:
+          KEY_BASE64: ${{ secrets.KEY_BASE64 }}
+          SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}
+        run: java .github/scripts/SignAndroid.java "$SIGNER" "$UNSIGNED" "dist/dalapp-$TAG_NAME.apk"
+      - name: Verify release certificate and version
+        env:
+          CODE: ${{ needs.product.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          apk="dist/dalapp-$TAG_NAME.apk"
+          "$SIGNER" verify --print-certs "$apk" | grep '^Signer #1 certificate SHA-256 digest: ' | cmp "$RUNNER_TEMP/cert" -
+          "${SIGNER%/*}/aapt2" dump badging "$apk" > "$RUNNER_TEMP/package"
+          grep -F "package: name='com.henry.dalapp' versionCode='$CODE' versionName='${TAG_NAME#v}'" "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-delivery-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
           retention-days: 30
 
   publish:
-    needs: [version, release, windows]
+    needs: [product, sign]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -260,20 +251,23 @@ jobs:
       - name: Download packages
         uses: actions/download-artifact@v4
         with:
-          pattern: dalapp-${{ needs.version.outputs.tag_name }}*
+          name: signed-delivery-${{ github.sha }}
           path: dist
-          merge-multiple: true
+
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.version.outputs.tag_name }}
-          name: ${{ needs.version.outputs.tag_name }}
+          tag_name: ${{ needs.product.outputs.tag_name }}
+          name: ${{ needs.product.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
           draft: false
           prerelease: false
           make_latest: true
-          body_path: docs/releases/${{ needs.version.outputs.tag_name }}.md
+          body_path: docs/releases/${{ needs.product.outputs.tag_name }}.md
           fail_on_unmatched_files: true
           files: |
             dist/dalapp-*.apk
             dist/dalapp-*-windows-x64.msi
+            dist/dalapp-*-linux.tar.gz
+            dist/dalapp-*-linux.manifest.sha256

@@ -6,6 +6,8 @@
 
 ### 第七批第一步：切换前验收与修复
 
+- **38 正式交接**：[旧资料初版联验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52878476764)通过；[跨端候选](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52883537593)双架构与网页通过，Windows MSI 和离线工作区同因受邀电脑入口 `E0624` 阻断。已修正桌面模块访问范围，补齐群消息、草稿、暂停任务和空服务档案，按[决定 #320](DECISIONS.md#320-38-正式包和验收使用同一份产物2026-12-31)在正式流程复验及签发。结果按提交对应的正式工作流查验。旧端与原件保留到主人确认，真机验收沿用[分工](DECISIONS.md#317-切换前分工2026-12-31)。
+
 - **38 安装交接候选**：沿用正式版安卓身份和 Windows 升级系列，同一次联验分别检查隔离包与原位升级包。安卓在临时系统中装入同一临时签名的 37 副本和 38 升级包，核对正确归属、无重复、重开和原件/备份一致。Windows 按实际安装器表核对升级系列及版本。仍需成功运行和正式密钥核签。
 
 - **38 跨端候选**：[原机交接首轮](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52878075419)修复旧模型上限字段读取类型后，[复验](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52878476764)双架构 Linux、Web、Windows 打包和内核离线通过。随后接入[电脑跨网、受邀访问及独立委托](DECISIONS.md#319-电脑连接与委托隔离2026-12-31)，须按[升级契约](../../native/mobile/EVIDENCE.md#0038-升级验收契约)复核新成品。

@@ -1,10 +1,12 @@
 //! Local, single-use v0.0.37 reader. This module has no RPC, network or
 //! scheduling entry. Remove after the owner's 0.0.38 handover is confirmed.
+mod groups;
 mod history;
 mod library;
 mod models;
 mod records;
 mod snapshot;
+mod tasks;
 #[cfg(test)]
 mod tests;
 pub use models::Stage;
@@ -48,6 +50,11 @@ pub struct Report {
     pub memories: i64,
     pub skills: i64,
     pub files: i64,
+    pub groups: i64,
+    pub posts: i64,
+    pub drafts: i64,
+    pub tasks: i64,
+    pub tasks_without_owner: i64,
     pub services_to_authorize: i64,
 }
 
@@ -58,6 +65,12 @@ impl Report {
             ("messages", self.questions),
             ("chat_answers", self.answers),
             ("chat_attachments", self.attachments),
+            ("ch_groups", self.groups),
+            ("ch_posts WHERE profile=0", self.posts),
+            (
+                "ch_plans WHERE paused=1 AND automatic=0 AND due IS NULL",
+                self.tasks,
+            ),
             ("res_items WHERE kind='memory'", self.memories),
             ("res_skills", self.skills),
             ("res_files", self.files),
@@ -130,7 +143,7 @@ pub fn migrate(mut source: Source<'_>, root: &Path, owner: &Credential) -> Resul
         let service = scratch.join("dalapp-services.db");
         if snapshot::present(&service)? {
             let models = database(&service, 1, 0)?;
-            models::profiles(&models, &home, owner, *stage, &mut report)?;
+            models::profiles(&models, &home, owner, *stage)?;
         }
     }
     {
@@ -142,10 +155,40 @@ pub fn migrate(mut source: Source<'_>, root: &Path, owner: &Credential) -> Resul
         }
         tx.commit()?;
     }
+    let mut drafts = Vec::new();
+    if let Source::Android { .. } = &source
+        && snapshot::present(&scratch.join("dalapp.db"))?
+    {
+        let old = database(&scratch.join("dalapp.db"), 17, 0)?;
+        let rooms = {
+            let mut state = home.state()?;
+            let tx = state.db.transaction()?;
+            let rooms = groups::import(&old, &tx, &scratch, &mut report)?;
+            tx.commit()?;
+            rooms
+        };
+        drafts = groups::drafts(&old, &home, owner, &scratch, &rooms)?;
+        report.drafts = drafts.len() as i64;
+    }
     let written = receipt(&home.state()?.db)?;
     drop(home);
     let reopened = Home::open_expected(&staging, owner, Some(&identity))?;
     report.verify(&reopened.state()?.db)?;
+    for (address, expected) in drafts {
+        let draft = reopened
+            .draft(owner, &address, None)?
+            .ok_or(Error::Missing)?;
+        if serde_json::to_value(&draft).map_err(|_| Error::Content)? != expected {
+            return Err(Error::Storage);
+        }
+        for file in draft.files {
+            let item: crate::chat::attachments::Attachment =
+                serde_json::from_value(file).map_err(|_| Error::Content)?;
+            if crate::digest(&fs::read(item.path(&reopened)?)?) != item.sha256 {
+                return Err(Error::Content);
+            }
+        }
+    }
     if receipt(&reopened.state()?.db)? != written {
         return Err(Error::Storage);
     }
@@ -183,6 +226,10 @@ fn receipt(db: &Connection) -> Result<[u8; 32]> {
         "chat_turns",
         "chat_answers",
         "chat_attachments",
+        "ch_groups",
+        "ch_members",
+        "ch_posts",
+        "ch_plans",
         "res_items",
         "res_skills",
         "res_files",

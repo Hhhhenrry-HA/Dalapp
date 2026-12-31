@@ -32,6 +32,8 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
         CREATE TABLE local_assistants(conversationId,identity,soul,memoryKey,expressionJson);
         CREATE TABLE conversations(id,title,presetId,journalHomeKey,createdAt);
         CREATE TABLE assistant_home(singleton,user);
+        CREATE TABLE chat_drafts(owner,body,files);
+        CREATE TABLE scheduled_tasks(id,specJson);
         CREATE TABLE messages(id,conversationId,position,role,content,createdAt,attachmentsJson,thoughtsJson,isError,requiresReview);")?;
     for id in [A, B] {
         old.execute(
@@ -55,6 +57,25 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
     old.execute(
         "INSERT INTO messages VALUES('3',?,2,'ASSISTANT','完成',102,'[]','[]',0,0)",
         [A],
+    )?;
+    old.execute(
+        "INSERT INTO conversations VALUES(?,'旧群',NULL,NULL,103)",
+        [format!("group:{B}")],
+    )?;
+    let roster = serde_json::json!({"id":"roster","profile":{"title":"旧群","members":[{"id":A,"name":"同名"},{"id":"other:1","name":"同名"}]}});
+    let post = serde_json::json!({"id":"open","text":"历史提问","mentions":[A]});
+    for (at, body) in [roster, post].into_iter().enumerate() {
+        old.execute(
+            "INSERT INTO messages VALUES('e',?,?, 'NOTICE',?,106,'[]','[]',0,0)",
+            params![format!("group:{B}"), at as i64, body.to_string()],
+        )?;
+    }
+    old.execute("INSERT INTO chat_drafts VALUES(?,'未发送','[]')", [B])?;
+    let spec = serde_json::json!({"title":"核对","instruction":"检查目录","assistantId":A,"kind":"CHECK",
+        "timing":{"start":"2026-12-31T12:00","zone":"Asia/Shanghai","repeat":"WEEKLY"}});
+    old.execute(
+        "INSERT INTO scheduled_tasks VALUES('1',?)",
+        [spec.to_string()],
     )?;
     let attachment = serde_json::json!([{"id":B,"localPath":"/data/files/attachments/report.bin",
         "name":"报告","mimeType":"application/octet-stream","sizeBytes":3}]);
@@ -93,7 +114,32 @@ fn phone_reopens_two_namesakes_and_never_resubmits_or_imports_twice() -> Result<
     );
     assert!(matches!(convert(), Err(Error::Conflict)));
     let home = Home::open(&target, &owner)?;
+    assert_eq!(
+        (report.groups, report.posts, report.drafts, report.tasks),
+        (1, 1, 1, 1)
+    );
+    let plan = home.plans(&owner, 0, 1)?.pop().ok_or(Error::Missing)?;
+    assert!(plan.paused && plan.due.is_none() && plan.needs_confirmation);
+    assert_eq!(plan.target.assistant, records::local_id(A));
+    assert_eq!(
+        plan.timing.repeat,
+        crate::channels::Repeat::Weekly { days: vec![4] }
+    );
+    let group = home.groups(&owner, 0, 1)?.pop().ok_or(Error::Missing)?;
+    assert_eq!(group.members, vec![records::local_id(A)]);
+    assert_eq!(
+        home.draft(&owner, &records::local_id(B), None)?
+            .ok_or(Error::Missing)?
+            .text,
+        "未发送"
+    );
     let state = home.state()?;
+    assert!(
+        !state
+            .db
+            .prepare("SELECT 1 FROM ch_posts WHERE closed=0")?
+            .exists([])?
+    );
     let mut check=state.db.prepare("SELECT a.persona,j.question,j.answer,j.phase,m.body,f.bytes,t.bytes
         FROM assistants a JOIN chat_history j ON j.assistant=a.id
         JOIN res_items m ON m.owner=a.id AND m.kind='memory'
@@ -142,6 +188,7 @@ fn service_ignores_deleted_identity_and_rejects_unknown_schema() -> Result<()> {
         INSERT INTO device VALUES(1,'主人');
         CREATE TABLE assistants(id,profile);
         CREATE TABLE sharing(id,kind,payload);
+        CREATE TABLE tasks(owner,id,spec);
         CREATE TABLE messages(id,owner,journal,seq,body);",
     )?;
     old.execute(

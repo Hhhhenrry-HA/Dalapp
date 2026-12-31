@@ -121,6 +121,7 @@ impl Journal<'_> {
         files: &[FileRef],
         question: Option<i64>,
         answer: Option<i64>,
+        post: Option<i64>,
     ) -> Result<()> {
         for file in files {
             let bytes = self.source.bytes(file)?;
@@ -144,9 +145,9 @@ impl Journal<'_> {
                     key.insert(i, '-')
                 }
             }
-            self.db.execute("INSERT INTO chat_attachments(id,question,export_run,ordinal,name,mime,kind,sha256,bytes)
-                SELECT ?1,?2,?3,count(*),?4,?5,?6,?7,?8 FROM chat_attachments WHERE question=?2 OR export_run=?3",
-                params![key,question,answer,file.name,file.mime_type,kind,crate::digest(&bytes),bytes])?;
+            self.db.execute("INSERT INTO chat_attachments(id,question,export_run,post,ordinal,name,mime,kind,sha256,bytes)
+                SELECT ?1,?2,?3,?4,count(*),?5,?6,?7,?8,?9 FROM chat_attachments WHERE question=?2 OR export_run=?3 OR post=?4",
+                params![key,question,answer,post,file.name,file.mime_type,kind,crate::digest(&bytes),bytes])?;
             self.report.attachments += 1;
         }
         Ok(())
@@ -173,7 +174,7 @@ impl Journal<'_> {
                 let seq = self.db.last_insert_rowid();
                 self.latest = Some((run, seq));
                 self.report.questions += 1;
-                self.files(&msg.attachments, Some(seq), None)?;
+                self.files(&msg.attachments, Some(seq), None, None)?;
             }
             "ASSISTANT" if !msg.is_error && !msg.requires_review => {
                 if msg.content.is_empty() && msg.attachments.is_empty() {
@@ -197,13 +198,31 @@ impl Journal<'_> {
                     ON CONFLICT(run) DO UPDATE SET text=concat_ws(char(10),nullif(text,''),excluded.text),
                     reasoning=nullif(concat_ws(char(10),reasoning,excluded.reasoning),''),created_ms=excluded.created_ms",
                     params![run,msg.created_at,msg.content,thoughts])?;
-                self.files(&msg.attachments, None, Some(run))?;
+                self.files(&msg.attachments, None, Some(run), None)?;
             }
             "TOOL" | "NOTICE" | "CHECKPOINT" | "ASSISTANT" => {}
             _ => return Err(Error::Content),
         }
         Ok(())
     }
+}
+
+pub(super) fn post_files(
+    db: &Connection,
+    root: &Path,
+    report: &mut Report,
+    post: i64,
+    data: &str,
+) -> Result<()> {
+    let files: Vec<FileRef> = parse(data)?;
+    Journal {
+        db,
+        source: Origin::Phone(root),
+        id: "",
+        latest: None,
+        report,
+    }
+    .files(&files, None, None, Some(post))
 }
 
 pub(super) fn phone(
@@ -266,4 +285,22 @@ pub(super) fn host(
         journal.push(msg)?;
     }
     Ok(())
+}
+
+pub(super) fn draft_files(
+    home: &crate::Home,
+    root: &Path,
+    encoded: &str,
+) -> Result<Vec<serde_json::Value>> {
+    use std::io::Write;
+    let mut output = Vec::new();
+    for file in parse::<Vec<FileRef>>(encoded)? {
+        let bytes = Origin::Phone(root).bytes(&file)?;
+        let item = attachments::describe(file.name, file.mime_type, &bytes)?;
+        let mut out = fs::File::create_new(item.path(home)?)?;
+        out.write_all(&bytes)?;
+        out.sync_all()?;
+        output.push(serde_json::to_value(item).map_err(|_| Error::Content)?);
+    }
+    Ok(output)
 }

@@ -41,6 +41,10 @@ fn owner(db: &Connection, user: String) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn local_id(id: &str) -> String {
+    id.replace('-', "").to_ascii_lowercase()
+}
+
 fn person(db: &Connection, profile: &Profile, report: &mut Report) -> Result<String> {
     let expr = &profile.expression;
     if !crate::chat::attachments::valid_id(&profile.id)
@@ -48,7 +52,7 @@ fn person(db: &Connection, profile: &Profile, report: &mut Report) -> Result<Str
     {
         return Err(Error::Content);
     }
-    let id = profile.id.replace('-', "").to_ascii_lowercase();
+    let id = local_id(&profile.id);
     db.execute("INSERT INTO assistants(id,name,has_source,persona,style,gender,appearance,profile_revision)
         VALUES(?,?,0,?,?,?,?,1)",params![id,profile.name,profile.identity,profile.soul,expr.gender,expr.appearance])?;
     report.assistants += 1;
@@ -133,6 +137,7 @@ pub(super) fn phone(root: &Path, db: &Connection, r: &mut Report) -> Result<()> 
         {
             return Err(Error::Content);
         }
+        super::tasks::plans(&old, db, false, r)?;
     } else if snapshot::present(&homes)? {
         return Err(Error::Missing);
     }
@@ -171,6 +176,7 @@ pub(super) fn host(root: &Path, db: &Connection, r: &mut Report) -> Result<()> {
     }
     library::material(db, &homes.join("shared"), None, r)?;
     library::host_skills(db, &old, r)?;
+    super::tasks::plans(&old, db, true, r)?;
     r.services_to_authorize=old.query_row("SELECT count(*) FROM sharing WHERE kind IN ('sync','service','mcp') AND payload IS NOT NULL",[],|row|row.get(0))?;
     Ok(())
 }

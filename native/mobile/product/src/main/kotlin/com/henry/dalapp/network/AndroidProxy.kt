@@ -2,6 +2,8 @@ package com.henry.dalapp.network
 
 import android.content.Context
 import android.os.SystemClock
+import com.henry.dalapp.contract.resident.WireTransportRoute
+import com.henry.dalapp.contract.resident.WireWebGateway
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -16,6 +18,11 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
+
+internal val WireWebGateway.routeId: String get() = when (this) {
+    is WireWebGateway.System -> id
+    is WireWebGateway.Core -> id
+}
 
 /** Only the lifetime of the installed executable lives here. Rust selects the exact outbound. */
 internal object AndroidProxy {
@@ -35,12 +42,18 @@ internal object AndroidProxy {
     }
 
     // Called from an I/O thread after cancellation has been registered.
-    fun acquire(context: Context, route: JsonObject, cancelled: () -> Boolean): Lease {
-        val key = route.getValue("id").jsonPrimitive.content
+    fun acquire(context: Context, route: WireTransportRoute.Core, cancelled: () -> Boolean) =
+        acquire(context, route.id, route.config.jsonObject, cancelled)
+
+    fun acquire(context: Context, route: WireWebGateway.Core, cancelled: () -> Boolean) =
+        acquire(context, route.id, route.config.jsonObject, cancelled)
+
+    private fun acquire(context: Context, key: String, config: JsonObject, cancelled: () -> Boolean): Lease {
         val instance = synchronized(this) {
+            if (cancelled()) throw java.io.InterruptedIOException()
             val current = processes[key]
             val running = if (current != null && current.process.isAlive) current else {
-                Instance(context, route.getValue("config").jsonObject).also { processes[key] = it }
+                Instance(context, config).also { processes[key] = it }
             }
             running.users++
             running.idle?.cancel()
@@ -62,6 +75,7 @@ internal object AndroidProxy {
         }
         try {
             instance.awaitReady(cancelled)
+            if (cancelled()) throw java.io.InterruptedIOException()
             return lease
         } catch (e: Exception) {
             lease.close()

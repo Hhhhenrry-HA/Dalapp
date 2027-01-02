@@ -4,9 +4,9 @@ use crate::{Credential, Error, Grant, Home, Result, channels, home::Inner};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 mod local;
-pub use local::{Post, Posting};
+pub use local::{PendingLetter, Post, Posting};
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
     /// An opaque platform message (including durable, app-private attachment references).
@@ -26,7 +26,7 @@ pub enum Change {
     Retire,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     Detached,
@@ -57,7 +57,7 @@ pub struct Outgoing {
     pub position: i64,
     pub id: String,
     pub revision: i64,
-    pub state: Delivery,
+    pub state: crate::outbox::Delivery,
     pub packet: String,
 }
 
@@ -203,7 +203,7 @@ impl Home {
         owner: &Credential,
         address: &str,
         after: Option<i64>,
-    ) -> Result<Vec<Outgoing>> {
+    ) -> Result<Vec<PendingLetter>> {
         let mut inner = self.state()?;
         Grant::owner(&inner.db, owner)?;
         // Remote delivery requires the recipient's own receipt. A missing
@@ -246,9 +246,9 @@ impl Home {
                     tx.execute("DELETE FROM outgoing WHERE position=?", [row.position])?;
                 } else if state != row.state {
                     let failed = transition(&tx, address, &row.id, row.revision, Event::Failed)?;
-                    visible.push(failed.ok_or(Error::Storage)?);
+                    visible.push(PendingLetter::try_from(failed.ok_or(Error::Storage)?)?);
                 } else {
-                    visible.push(row);
+                    visible.push(PendingLetter::try_from(row)?);
                 }
             }
             tx.commit()?;

@@ -1,5 +1,9 @@
 use crate::{host::Host, words};
-use dalapp_host::{local::desktop::Call, workspace::Workspace};
+use dalapp_host::{
+    local::desktop::Call,
+    webui::contract::{AssistantRef, Empty, Request},
+    workspace::Workspace,
+};
 use serde_json::{Value, json};
 use std::{io, path::PathBuf};
 use windows::{
@@ -108,34 +112,45 @@ fn value(d: &Value, key: &str) -> io::Result<String> {
         .ok_or(io::ErrorKind::InvalidInput.into())
 }
 
-pub fn authorize(host: &Host, owner: HWND, data: &Value) -> io::Result<Value> {
+pub fn authorize(host: &Host, owner: HWND, data: Request) -> io::Result<Value> {
     let cancelled = json!({"error":"cancelled"});
-    let assistant = value(data, "assistant")?;
-    if data["op"] == "forget" {
-        if !confirm(owner, words::FORGET) {
-            return Ok(cancelled);
+    let required = |value: String| -> io::Result<String> {
+        if value.trim().is_empty() || value.contains('\0') {
+            Err(io::ErrorKind::InvalidInput.into())
+        } else {
+            Ok(value)
         }
-        return host.call(Call::Forget {
-            assistant,
-            id: value(data, "id")?,
-            revision: data["revision"]
-                .as_i64()
-                .ok_or(io::ErrorKind::InvalidInput)?,
-        });
-    }
-    let project = value(data, "project")?;
-    let script = value(data, "script")?;
-    let name = value(data, "name")?;
+    };
+    let registration = match data {
+        Request::Forget(d) => {
+            if !confirm(owner, words::FORGET) {
+                return Ok(cancelled);
+            }
+            return host.call(Call::Forget {
+                assistant: required(d.assistant)?,
+                id: required(d.id)?,
+                revision: d.revision,
+            });
+        }
+        Request::Register(d) => d,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let assistant = required(registration.assistant)?;
+    let project = required(registration.project)?;
+    let script = required(registration.script)?;
+    let name = required(registration.name)?;
     let Some(folder) = folder(owner).map_err(io::Error::other)? else {
         return Ok(cancelled);
     };
     let _pin = Workspace::open(&folder)?.hold()?;
     // Use the resident's names, not labels supplied by the page.
     let directory = host.call(Call::Use {
-        data: json!({"op":"directory"}),
+        data: Request::Directory(Empty {}),
     })?;
     let projects = host.call(Call::Use {
-        data: json!({"op":"projects","assistant":assistant}),
+        data: Request::Projects(AssistantRef {
+            assistant: assistant.clone(),
+        }),
     })?;
     let person = directory["ok"]["people"]
         .as_array()

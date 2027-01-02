@@ -7,7 +7,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Post {
     address: String,
@@ -21,10 +21,10 @@ impl Post {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Attempt {
-    New { packet: String },
+    New { letter: Letter },
     Retry { id: String, revision: i64 },
 }
 
@@ -35,7 +35,7 @@ pub enum Posting {
     Undelivered(Error),
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Destination {
     Private {
@@ -56,39 +56,148 @@ enum Destination {
     },
 }
 
-// Only send-time facts are relevant to the receiver. Uninterpreted display
-// state stays on the phone and is never supplied to a model.
-#[derive(Deserialize)]
-struct Letter {
+/// A fresh local send has only owner content and the choices shown on screen.
+/// A retry never receives another copy of these facts from the phone.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Letter {
     message: UserMessage,
     revision: i64,
     model: String,
-    mode: String,
+    mode: channels::ApprovalMode,
     during: Option<String>,
     later: bool,
 }
 
-#[derive(Deserialize)]
-struct UserMessage {
+#[derive(Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMessage {
     id: String,
-    role: String,
     content: String,
-    attachments: Vec<chat::attachments::Attachment>,
+    attachments: Vec<chat::Attachment>,
+    created_at: i64,
+}
+
+#[derive(serde::Serialize)]
+pub struct PendingLetter {
+    position: i64,
+    revision: i64,
+    state: PendingState,
+    letter: Letter,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingState {
+    Checking,
+    Failed,
+}
+
+impl TryFrom<super::Outgoing> for PendingLetter {
+    type Error = Error;
+    fn try_from(row: super::Outgoing) -> Result<Self> {
+        let state = match row.state {
+            Delivery::Checking => PendingState::Checking,
+            Delivery::Failed => PendingState::Failed,
+            _ => return Err(Error::Conflict),
+        };
+        Ok(Self {
+            position: row.position,
+            revision: row.revision,
+            state,
+            letter: Letter::stored(&row.packet, &row.id)?,
+        })
+    }
+}
+
+// Only the facts of a new user message enter the device journal. Reading a
+// pre-existing row projects these same facts without replacing its display
+// fields. RetryAsMessage changes only during/later on the original packet.
+#[derive(serde::Serialize, Deserialize)]
+struct Packet {
+    message: Snapshot,
+    revision: i64,
+    model: String,
+    mode: StoredMode,
+    during: Option<String>,
+    later: bool,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum StoredMode {
+    Ask,
+    Auto,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+enum Author {
+    #[serde(rename = "USER")]
+    User,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct Snapshot {
+    role: Author,
+    #[serde(flatten)]
+    facts: UserMessage,
+}
+
+impl Letter {
+    fn packet(&self) -> Result<String> {
+        let snapshot = Packet {
+            message: Snapshot {
+                role: Author::User,
+                facts: self.message.clone(),
+            },
+            revision: self.revision,
+            model: self.model.clone(),
+            mode: match self.mode {
+                channels::ApprovalMode::Ask => StoredMode::Ask,
+                channels::ApprovalMode::Automatic => StoredMode::Auto,
+            },
+            during: self.during.clone(),
+            later: self.later,
+        };
+        serde_json::to_string(&snapshot).map_err(|_| Error::Invalid)
+    }
+
+    fn stored(packet: &str, id: &str) -> Result<Self> {
+        let packet: Packet = serde_json::from_str(packet).map_err(|_| Error::Content)?;
+        if packet.message.facts.id != id {
+            return Err(Error::Conflict);
+        }
+        Ok(Self {
+            message: packet.message.facts,
+            revision: packet.revision,
+            model: packet.model,
+            mode: match packet.mode {
+                StoredMode::Ask => channels::ApprovalMode::Ask,
+                StoredMode::Auto => channels::ApprovalMode::Automatic,
+            },
+            during: packet.during,
+            later: packet.later,
+        })
+    }
 }
 
 fn stage(db: &mut Connection, address: &str, attempt: Attempt) -> Result<Letter> {
     let tx = db.transaction()?;
     let letter = match attempt {
-        Attempt::New { packet } => {
-            let letter: Letter = serde_json::from_str(&packet).map_err(|_| Error::Invalid)?;
+        Attempt::New { letter } => {
             let message = &letter.message;
-            if message.role != "USER"
-                || message.attachments.iter().any(|file| !file.valid())
+            if message.attachments.iter().any(|file| !file.valid())
                 || (message.content.trim().is_empty() && message.attachments.is_empty())
             {
                 return Err(Error::Invalid);
             }
-            store(&tx, address, &message.id, &packet, Delivery::Checking)?;
+            store(
+                &tx,
+                address,
+                &message.id,
+                &letter.packet()?,
+                Delivery::Checking,
+            )?;
             // Another editor may already have changed the draft. Compare
             // structured attachments, not the order of their JSON keys.
             let raw: Option<String> = tx
@@ -101,11 +210,7 @@ fn stage(db: &mut Connection, address: &str, attempt: Attempt) -> Result<Letter>
             if let Some(raw) = raw {
                 let draft: crate::inbox::Draft =
                     serde_json::from_str(&raw).map_err(|_| Error::Content)?;
-                let json: serde_json::Value =
-                    serde_json::from_str(&packet).map_err(|_| Error::Invalid)?;
-                if message.content == draft.text
-                    && json["message"]["attachments"].as_array() == Some(&draft.files)
-                {
+                if message.content == draft.text && message.attachments == draft.files {
                     tx.execute("DELETE FROM drafts WHERE address=?", [address])?;
                 }
             }
@@ -113,10 +218,7 @@ fn stage(db: &mut Connection, address: &str, attempt: Attempt) -> Result<Letter>
         }
         Attempt::Retry { id, revision } => {
             let saved = find(&tx, address, &id)?.ok_or(Error::Missing)?;
-            let letter: Letter = serde_json::from_str(&saved.packet).map_err(|_| Error::Content)?;
-            if letter.message.id != id {
-                return Err(Error::Conflict);
-            }
+            let letter = Letter::stored(&saved.packet, &id)?;
             let event = if letter.during.is_some() {
                 Event::RetryAsMessage
             } else {
@@ -124,7 +226,7 @@ fn stage(db: &mut Connection, address: &str, attempt: Attempt) -> Result<Letter>
             };
             let ready = transition(&tx, address, &id, revision, event)?.ok_or(Error::Stale)?;
             transition(&tx, address, &id, ready.revision, Event::Dispatch)?;
-            serde_json::from_str(&ready.packet).map_err(|_| Error::Content)?
+            Letter::stored(&ready.packet, &id)?
         }
     };
     tx.commit()?;
@@ -193,10 +295,7 @@ impl Home {
         if !selected.model.vision && message.attachments.iter().any(|a| a.is_image()) {
             return Err(Error::Denied);
         }
-        let mode = match channels::approval_mode(&state.db, &target.assistant)? {
-            channels::ApprovalMode::Ask => "ASK",
-            channels::ApprovalMode::Automatic => "AUTO",
-        };
+        let mode = channels::approval_mode(&state.db, &target.assistant)?;
         if selected.revision != letter.revision
             || letter.mode != mode
             || !selected.model.record.is_some_and(|r| r.id == letter.model)

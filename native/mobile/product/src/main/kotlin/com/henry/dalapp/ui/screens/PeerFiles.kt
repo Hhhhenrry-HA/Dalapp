@@ -6,12 +6,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.serialization.json.*
 
-private class Parcel(val name: String, val data: JsonObject)
+private class Parcel(val name: String, val data: WireTransferSource)
 
 internal fun Vps.transfer() {
     open(R.string.peer_files, { JsonNull }) {
@@ -21,23 +22,20 @@ internal fun Vps.transfer() {
     }
 }
 
-internal fun Vps.delivery(remote: Boolean, target: JsonObject, run: Long, audience: JsonElement) {
+internal fun Vps.delivery(remote: Boolean, target: WireTarget, run: Long, audience: WireAudience) {
     open(R.string.peer_output, {
-        readAt(remote, "released") {
-            put("target", target); put("run", run); put("audience", audience)
-        }
-    }) { result ->
-        val reply = result.jsonObject
-        val parts = reply.rows("parts")
-        if (parts.none { "file" in it }) Text(stringResource(R.string.peer_no_files))
+        WireReply.read(readAt(remote, Command.Released(target, run, audience)))
+    }) { reply ->
+        val parts = reply.parts
+        if (parts.none { it is WirePart.File }) Text(stringResource(R.string.peer_no_files))
         parts.forEachIndexed { index, item ->
-            val file = item["file"] as? JsonObject ?: return@forEachIndexed
-            val name = file.string("path").substringAfterLast('/')
-            SectionCard(name, file.string("path")) {
+            val file = (item as? WirePart.File)?.value ?: return@forEachIndexed
+            val name = file.path.substringAfterLast('/')
+            SectionCard(name, file.path) {
                 Action(if (remote) R.string.peer_in else R.string.peer_out) {
-                    selectDevice(!remote, Parcel(name, buildJsonObject {
-                        put("target", target); put("reply", reply); put("position", index)
-                    }))
+                    selectDevice(!remote, Parcel(name, WireTransferSource.Released(
+                        target, reply, index
+                    )))
                 }
             }
         }
@@ -47,8 +45,8 @@ internal fun Vps.delivery(remote: Boolean, target: JsonObject, run: Long, audien
 private fun Vps.selectDevice(remote: Boolean, parcel: Parcel?) {
     open(if (parcel == null) R.string.peer_source else R.string.peer_destination, { people(remote) }) { result ->
         Text(stringResource(if (remote) remoteLabel else R.string.peer_phone))
-        if (result.jsonArray.isEmpty()) Text(stringResource(R.string.vps_empty))
-        result.jsonArray.map { it.jsonObject }.forEach { row ->
+        if (result.isEmpty()) Text(stringResource(R.string.vps_empty))
+        result.forEach { row ->
             OutlinedButton(onClick = { selectSpace(remote, row, parcel) }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
                 Text(row.summary())
             }
@@ -56,37 +54,28 @@ private fun Vps.selectDevice(remote: Boolean, parcel: Parcel?) {
     }
 }
 
-private fun Vps.selectSpace(remote: Boolean, row: JsonObject, parcel: Parcel?) {
-    val target = row.obj("target")
-    open(R.string.vps_spaces, { readAt(remote, "project_permissions") { put("target", target) } }) { result ->
+private fun Vps.selectSpace(remote: Boolean, row: WireContactRow, parcel: Parcel?) {
+    val target = row.target
+    open(R.string.vps_spaces, {
+        projectPermissions(target, readAt(remote, Command.ProjectPermissions(target, destination = parcel != null)))
+    }) { spaces ->
         Text(row.summary())
-        val spaces = result.jsonArray.map { it.jsonObject }.filter { parcel == null || it.string("access") == "write" }
         if (spaces.isEmpty()) Text(stringResource(R.string.peer_no_space))
         spaces.forEach { permission ->
-            val item = permission.obj("item")
             OutlinedButton(enabled = ready, modifier = Modifier.fillMaxWidth(), onClick = {
-                val space = buildJsonObject {
-                    put("target", target); put("project", item.string("id"))
-                    put("revision", item.number("revision")); put("epoch", permission.number("epoch"))
-                }
-                pick(remote, space, row.string("name") + " · " + item.string("name"), parcel)
-            }) { Text(item.string("name")) }
+                pick(remote, permission.space, row.name + " · " + permission.name, parcel)
+            }) { Text(permission.name) }
         }
     }
 }
 
-private fun Vps.pick(remote: Boolean, space: JsonObject, label: String, parcel: Parcel?,
+private fun Vps.pick(remote: Boolean, space: WireWorkspace, label: String, parcel: Parcel?,
     path: String = "", offset: Int = 0) {
     open(if (parcel == null) R.string.peer_source else R.string.peer_destination, {
-        readAt(remote, "workspace") {
-            put("space", space)
-            putJsonObject("operation") {
-                put("op", "list"); put("path", path); put("query", ""); put("offset", offset)
-            }
-        }
+        readAt(remote, Command.Workspace(space, WireWorkspaceAction.List(path, "", offset)))
     }) { result ->
-        val listing = result.jsonObject
-        val entries = listing.rows("entries")
+        val listing = WireFolderListing.read(result)
+        val entries = listing.entries
         SectionCard(label, path.ifEmpty { "/" }) {
             Text(stringResource(if (remote) remoteLabel else R.string.peer_phone))
             if (parcel != null) {
@@ -94,15 +83,17 @@ private fun Vps.pick(remote: Boolean, space: JsonObject, label: String, parcel: 
                 var delivered by remember { mutableStateOf<String?>(null) }
                 if (delivered == null) {
                     PlainField(stringResource(R.string.vps_filename), name) { name = it }
-                    Action(R.string.peer_copy, name.isNotBlank()) {
-                        val file = name.trim()
+                    val previewName = workspaceNames.checkedName(WireWorkspaceNaming.Child(listing.directory.path), name)
+                    previewName.Feedback()
+                    val checked = previewName.value
+                    Action(R.string.peer_copy, checked != null) {
+                        val file = checkNotNull(checked)
                         confirm(R.string.peer_copy, R.string.peer_copy_tip, listOf(label, path, file).joinToString(" / ")) {
                             launch {
-                                val receipt = peer("transfer") {
-                                    put("source", parcel.data); put("remote", !remote)
-                                    put("space", space); put("directory", listing.obj("directory")); put("name", file)
-                                }
-                                delivered = receipt.jsonObject.string("path")
+                                val receipt = peer(WirePeerOperation.Transfer(
+                                    !remote, parcel.data, space, listing.directory, file
+                                ))
+                                delivered = WireFileVersion.read(receipt).path
                             }
                         }
                     }
@@ -112,20 +103,20 @@ private fun Vps.pick(remote: Boolean, space: JsonObject, label: String, parcel: 
             if (entries.isEmpty()) Text(stringResource(R.string.vps_empty))
         }
         entries.forEach { entry ->
-            val key = entry.obj("key")
-            val full = key.string("path")
-            val name = full.substringAfterLast('/')
-            if (entry.on("directory")) {
+            val key = entry.key
+            val full = entry.path
+            val name = entry.name
+            if (entry.directory) {
                 OutlinedButton(onClick = { pick(remote, space, label, parcel, full) }, enabled = ready) {
                     Text(name + "/")
                 }
             } else if (parcel == null) {
                 OutlinedButton(onClick = {
-                    selectDevice(!remote, Parcel(name, buildJsonObject { put("space", space); put("entry", key) }))
+                    selectDevice(!remote, Parcel(name, WireTransferSource.Workspace(space, key)))
                 }, enabled = ready) { Text(name) }
             } else Text(name)
         }
-        val next = offset + entries.size
-        if (next < listing.number("total")) Action(R.string.vps_next) { pick(remote, space, label, parcel, path, next) }
+        val next = listing.next
+        if (next != null) Action(R.string.vps_next) { pick(remote, space, label, parcel, path, next) }
     }
 }

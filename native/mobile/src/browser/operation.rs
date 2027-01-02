@@ -1,10 +1,133 @@
 use super::{Desk, Site};
 use dalapp_kernel::{Error, Result, resources::Review};
+use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 
 const DOM: &str = include_str!("dom.js");
 const LOCAL: &str = "https://appassets.androidplatform.net/";
+
+/// How a page reaches the network, which decides its WebView partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BrowserMode {
+    /// A local document rendered without network access.
+    Offline,
+    Static,
+    /// Fetched anonymously by Rust; page scripts may run.
+    Public,
+    /// A native WebView session; cookies follow the shared login.
+    Interactive,
+    Incognito,
+}
+impl BrowserMode {
+    fn parse(value: &str) -> Result<Self> {
+        Ok(match value {
+            "offline" => Self::Offline,
+            "static" => Self::Static,
+            "public" => Self::Public,
+            "interactive" => Self::Interactive,
+            "incognito" => Self::Incognito,
+            _ => return Err(Error::Invalid),
+        })
+    }
+    pub(super) fn native(self) -> bool {
+        matches!(self, Self::Interactive | Self::Incognito)
+    }
+}
+
+/// A step the Android view performs itself instead of running a page script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NativeAction {
+    Diagnostics,
+    Back,
+    Forward,
+    Reload,
+    /// The owner takes control of the page and gives it back.
+    Handoff,
+    Upload,
+}
+
+/// Byte and pixel limits a capture must stay within.
+#[derive(Clone, Serialize)]
+pub(super) struct CaptureBudget {
+    file: usize,
+    total: usize,
+    pixels: u64,
+}
+
+/// One admitted browser operation, exactly as the Android view must run it.
+#[derive(Clone, Serialize)]
+pub(super) struct BrowserWork {
+    pub tool: String,
+    pub operation: String,
+    pub run: i64,
+    pub assistant: String,
+    /// The operation opens a new page rather than acting on an existing one.
+    pub create: bool,
+    pub download: bool,
+    /// The page revision the owner reviewed.
+    pub revision: u64,
+    pub page: String,
+    pub mode: BrowserMode,
+    pub native_session: bool,
+    pub site: Option<Site>,
+    /// The page runs in the shared login partition.
+    pub shared: bool,
+    /// The owner may allow this site for later visits.
+    pub rememberable: bool,
+    /// The owner must allow the visit before the page loads.
+    pub consent: bool,
+    pub profile: Option<String>,
+    pub url: Option<String>,
+    pub private_network: bool,
+    pub images: bool,
+    pub desktop: bool,
+    pub dark: bool,
+    pub pdf: bool,
+    pub native: Option<NativeAction>,
+    pub wait_ms: Option<i64>,
+    pub budget: Option<CaptureBudget>,
+    pub script: Option<String>,
+    pub ready_script: Option<String>,
+    pub asset: Option<String>,
+    pub document: Option<String>,
+    pub base: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    /// Revision the page reported when the operation finished.
+    #[serde(skip)]
+    pub finished: Option<u64>,
+}
+
+/// What the Android view should do next for the attached window.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum BrowserNext {
+    Idle,
+    /// Pages Rust no longer knows; the view closes them.
+    Closed {
+        pages: Vec<String>,
+    },
+    /// Temporary WebView profiles the view must delete.
+    Retired {
+        profiles: Vec<String>,
+    },
+    Work {
+        work: BrowserWork,
+    },
+}
+
+/// How an approved address may be visited.
+pub(super) struct SiteGrant {
+    pub site: Site,
+    pub mode: BrowserMode,
+    shared: bool,
+    rememberable: bool,
+    consent: bool,
+    profile: Option<String>,
+}
 
 fn number(args: &Value, key: &str, default: i64, min: i64, max: i64) -> Result<i64> {
     match args.get(key) {
@@ -52,13 +175,13 @@ fn scope(args: &Value) -> Result<Value> {
     Ok(fields)
 }
 
-fn plan(tool: &str, args: &Value, payload: &mut Value) -> Result<()> {
+fn plan(tool: &str, args: &Value, work: &mut BrowserWork) -> Result<()> {
     let mut fields = scope(args)?;
     let op = match tool {
         "browser_read" => {
             let kind = args["kind"].as_str().unwrap_or("text");
             if kind == "diagnostics" {
-                payload["native"] = json!("diagnostics");
+                work.native = Some(NativeAction::Diagnostics);
                 return Ok(());
             }
             if !matches!(
@@ -90,7 +213,12 @@ fn plan(tool: &str, args: &Value, payload: &mut Value) -> Result<()> {
             fields["action"] = json!(action);
             match action {
                 "back" | "forward" | "reload" | "handoff" => {
-                    payload["native"] = json!(action);
+                    work.native = Some(match action {
+                        "back" => NativeAction::Back,
+                        "forward" => NativeAction::Forward,
+                        "reload" => NativeAction::Reload,
+                        _ => NativeAction::Handoff,
+                    });
                     return Ok(());
                 }
                 "scroll" => {
@@ -101,7 +229,7 @@ fn plan(tool: &str, args: &Value, payload: &mut Value) -> Result<()> {
                 "input" => fields["text"] = json!(text(args, "text", 4096, true)?),
                 "select" => fields["value"] = json!(text(args, "value", 512, true)?),
                 "drag" => fields["target"] = json!(text(args, "target", 512, false)?),
-                "wait" => payload["waitMs"] = json!(number(args, "timeoutMs", 4000, 0, 15_000)?),
+                "wait" => work.wait_ms = Some(number(args, "timeoutMs", 4000, 0, 15_000)?),
                 "click" | "hover" => (),
                 _ => return Err(Error::Invalid),
             }
@@ -142,8 +270,11 @@ fn plan(tool: &str, args: &Value, payload: &mut Value) -> Result<()> {
             "query"
         }
         "browser_capture" => {
-            payload["budget"] = json!({"file":dalapp_kernel::resources::MAX_FILE_BYTES,
-                "total":dalapp_kernel::resources::MAX_INPUT_BYTES, "pixels":12_000_000u64});
+            work.budget = Some(CaptureBudget {
+                file: dalapp_kernel::resources::MAX_FILE_BYTES,
+                total: dalapp_kernel::resources::MAX_INPUT_BYTES,
+                pixels: 12_000_000,
+            });
             if !matches!(
                 args.get("format").map(Value::as_str),
                 None | Some(Some("png" | "pdf"))
@@ -156,17 +287,18 @@ fn plan(tool: &str, args: &Value, payload: &mut Value) -> Result<()> {
             "capture"
         }
         "browser_files" => {
-            payload["native"] = json!("upload");
+            work.native = Some(NativeAction::Upload);
             return Ok(());
         }
         "browser_open" | "browser_close" => return Ok(()),
         _ => return Err(Error::Invalid),
     };
-    payload["script"] = json!(script(op, &fields));
+    work.script = Some(script(op, &fields));
     Ok(())
 }
 
-fn document(args: &Value, payload: &mut Value) -> Result<()> {
+/// A local document and the bundled script it loads, if any.
+fn document(args: &Value) -> Result<(String, Option<String>)> {
     let source = text(args, "source", 500_000, false)?;
     let kind = args["type"].as_str().unwrap_or("html");
     let html = match kind {
@@ -193,7 +325,6 @@ instance.setOption({ ...option, animation: false });"#,
                 )
             };
             let url = format!("{LOCAL}assets/dalapp-browser/{asset}");
-            payload["asset"] = json!(url);
             let literal = json!(source)
                 .to_string()
                 .replace('<', "\\u003c")
@@ -201,18 +332,16 @@ instance.setOption({ ...option, animation: false });"#,
                 .replace('&', "\\u0026")
                 .replace('\u{2028}', "\\u2028")
                 .replace('\u{2029}', "\\u2029");
-            include_str!("chart.html")
+            let html = include_str!("chart.html")
                 .replace("{script}", &url)
                 .replace("{kind}", kind)
                 .replace("{render}", render)
-                .replace("{source}", &literal)
+                .replace("{source}", &literal);
+            return Ok((html, Some(url)));
         }
         _ => return Err(Error::Invalid),
     };
-    payload["document"] = json!(html);
-    payload["base"] = json!(LOCAL);
-    payload["mode"] = json!("offline");
-    Ok(())
+    Ok((html, None))
 }
 
 pub(super) fn address(value: &str, private: bool) -> Result<Url> {
@@ -250,9 +379,8 @@ pub(super) fn site(
     desk: &Desk,
     assistant: &str,
     args: &Value,
-    payload: &mut Value,
     download: bool,
-) -> Result<()> {
+) -> Result<SiteGrant> {
     let private = args["privateNetwork"] == true;
     let uri = address(text(args, "url", 8192, false)?, private)?;
     let origin = uri.origin().ascii_serialization();
@@ -268,19 +396,19 @@ pub(super) fn site(
         if private {
             return Err(Error::Denied);
         }
-        "public"
+        BrowserMode::Public
     } else {
-        args["mode"].as_str().unwrap_or(if remembered || private {
-            "interactive"
-        } else {
-            "public"
-        })
+        match args["mode"].as_str() {
+            Some(chosen) => BrowserMode::parse(chosen)?,
+            None if remembered || private => BrowserMode::Interactive,
+            None => BrowserMode::Public,
+        }
     };
-    let native = matches!(mode, "interactive" | "incognito");
-    if !native && (!matches!(mode, "static" | "public") || private) {
+    let native = mode.native();
+    if !native && (!matches!(mode, BrowserMode::Static | BrowserMode::Public) || private) {
         return Err(Error::Invalid);
     }
-    let shared = login.enabled && mode == "interactive";
+    let shared = login.enabled && mode == BrowserMode::Interactive;
     if shared
         && login.clearing.as_ref().is_some_and(|wipe| {
             uri.domain()
@@ -289,18 +417,17 @@ pub(super) fn site(
     {
         return Err(Error::Busy);
     }
-    payload["site"] = json!(site);
-    payload["mode"] = json!(mode);
-    payload["shared"] = json!(shared);
-    payload["rememberable"] = json!(rememberable && shared);
-    payload["consent"] = json!(native && !(shared && remembered));
-    if shared {
-        payload["profile"] = json!(login.profile);
-    }
-    Ok(())
+    Ok(SiteGrant {
+        site,
+        mode,
+        shared,
+        rememberable: rememberable && shared,
+        consent: native && !(shared && remembered),
+        profile: shared.then(|| login.profile.clone()),
+    })
 }
 
-pub(super) fn prepare(desk: &mut Desk, review: &Review) -> Result<Value> {
+pub(super) fn prepare(desk: &mut Desk, review: &Review) -> Result<BrowserWork> {
     let name = review.call.name.as_str();
     let args = &review.call.arguments;
     let assistant = &review.target.assistant;
@@ -310,11 +437,43 @@ pub(super) fn prepare(desk: &mut Desk, review: &Review) -> Result<Value> {
         return Err(Error::Stale);
     }
     let create = args.get("page").is_none();
-    let mut payload = json!({"tool":name, "operation":review.operation,"run":review.run,
-        "assistant":assistant, "args":args,"create":create,"download":download,"revision":stamp.1});
     if args.get("script").is_some() || !args.is_object() {
         return Err(Error::Invalid);
     }
+    let mut work = BrowserWork {
+        tool: name.to_owned(),
+        operation: review.operation.clone(),
+        run: review.run,
+        assistant: assistant.clone(),
+        create,
+        download,
+        revision: stamp.1,
+        page: String::new(),
+        mode: BrowserMode::Offline,
+        native_session: false,
+        site: None,
+        shared: false,
+        rememberable: false,
+        consent: false,
+        profile: None,
+        url: args["url"].as_str().map(str::to_owned),
+        private_network: args["privateNetwork"] == true,
+        images: args["images"] != false,
+        desktop: args["desktop"] == true,
+        dark: args["dark"] == true,
+        pdf: args["format"] == "pdf",
+        native: None,
+        wait_ms: None,
+        budget: None,
+        script: None,
+        ready_script: None,
+        asset: None,
+        document: None,
+        base: None,
+        width: None,
+        height: None,
+        finished: None,
+    };
     if create {
         if !download && !matches!(name, "browser_open" | "browser_read" | "browser_capture") {
             return Err(Error::Invalid);
@@ -324,33 +483,40 @@ pub(super) fn prepare(desk: &mut Desk, review: &Review) -> Result<Value> {
                 + desk
                     .pending
                     .iter()
-                    .filter(|p| p.payload["create"] == true && p.payload["download"] != true)
+                    .filter(|p| p.work.create && !p.work.download)
                     .count()
                 >= dalapp_kernel::resources::MAX_BROWSER_PAGES
         {
             return Err(Error::Budget);
         }
         match (args.get("url"), args.get("source")) {
-            (Some(_), None) => site(desk, assistant, args, &mut payload, download)?,
+            (Some(_), None) => {
+                let grant = site(desk, assistant, args, download)?;
+                work.mode = grant.mode;
+                work.site = Some(grant.site);
+                work.shared = grant.shared;
+                work.rememberable = grant.rememberable;
+                work.consent = grant.consent;
+                work.profile = grant.profile;
+            }
             (None, Some(_))
                 if !download && args.get("mode").is_none() && args["privateNetwork"] != true =>
             {
-                document(args, &mut payload)?;
-                payload["args"]
-                    .as_object_mut()
-                    .ok_or(Error::Invalid)?
-                    .remove("source");
+                let (html, asset) = document(args)?;
+                work.mode = BrowserMode::Offline;
+                work.document = Some(html);
+                work.asset = asset;
+                work.base = Some(LOCAL.to_owned());
             }
             _ => return Err(Error::Invalid),
         }
         desk.serial += 1;
-        payload["page"] = json!(desk.serial.to_string());
-        payload["width"] = json!(number(args, "width", 1080, 240, 4096)?);
-        payload["height"] = json!(number(args, "height", 1600, 240, 4096)?);
+        work.page = desk.serial.to_string();
+        work.width = Some(number(args, "width", 1080, 240, 4096)?);
+        work.height = Some(number(args, "height", 1600, 240, 4096)?);
         if args.get("waitFor").is_some() {
             let selector = text(args, "waitFor", 512, false)?;
-            payload["readyScript"] =
-                json!(script("act", &json!({"action":"wait","selector":selector})));
+            work.ready_script = Some(script("act", &json!({"action":"wait","selector":selector})));
         }
     } else {
         if download
@@ -365,16 +531,15 @@ pub(super) fn prepare(desk: &mut Desk, review: &Review) -> Result<Value> {
         if page.assistant != *assistant || page.run != review.run {
             return Err(Error::Denied);
         }
-        payload["page"] = json!(id);
-        payload["mode"] = json!(page.mode);
-        if (name == "browser_files" || args["action"] == "handoff")
-            && !matches!(page.mode.as_str(), "interactive" | "incognito")
-        {
+        work.page = id.to_owned();
+        work.mode = page.mode;
+        if (name == "browser_files" || args["action"] == "handoff") && !page.mode.native() {
             return Err(Error::Denied);
         }
     }
     if !download {
-        plan(name, args, &mut payload)?;
+        plan(name, args, &mut work)?;
     }
-    Ok(payload)
+    work.native_session = work.mode.native();
+    Ok(work)
 }

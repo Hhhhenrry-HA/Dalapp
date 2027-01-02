@@ -1,5 +1,7 @@
 package com.henry.dalapp.network
 
+import com.henry.dalapp.contract.resident.WireCaptureBudget
+
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -71,13 +73,13 @@ private class Encoded(private val limit: Int) : ByteArrayOutputStream() {
 }
 
 internal suspend fun WebView.capture(
-    pdf: Boolean, geometry: JsonObject?, budget: JsonObject,
+    pdf: Boolean, geometry: JsonObject?, budget: WireCaptureBudget,
     current: suspend () -> Unit, deliver: suspend (ByteArray) -> Unit,
 ) {
-    val max = budget.getValue("file").jsonPrimitive.int
-    files.using(max.toLong(), budget.getValue("total").jsonPrimitive.long) {
+    val max = budget.file
+    files.using(max.toLong(), budget.total.toLong()) {
         current()
-        val bytes = render(pdf, geometry, max, budget.getValue("pixels").jsonPrimitive.long, current)
+        val bytes = render(pdf, geometry, max, budget.pixels.toLong(), current)
         current()
         deliver(bytes)
     }

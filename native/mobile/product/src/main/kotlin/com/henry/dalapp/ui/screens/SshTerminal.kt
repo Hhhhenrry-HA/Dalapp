@@ -19,9 +19,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
-import com.henry.dalapp.mobile.string
 import com.henry.dalapp.ui.components.*
-import kotlinx.serialization.json.JsonObject
 
 private enum class Leave { Close, Reconnect }
 
@@ -107,10 +105,10 @@ private fun TerminalKey(label: String, enabled: Boolean, click: () -> Unit) {
 }
 
 @Composable
-internal fun SshTerminal(devices: DeviceList, account: JsonObject, close: () -> Unit) {
+internal fun SshTerminal(devices: DeviceList, target: TerminalTarget, close: () -> Unit) {
     val context = LocalContext.current
-    val terminal = remember(devices, account) {
-        TerminalSession(devices, account) { folder ->
+    val terminal = remember(devices, target) {
+        TerminalSession(devices, target) { folder ->
             android.widget.Toast.makeText(context, context.getString(R.string.terminal_local_copy, folder),
                 android.widget.Toast.LENGTH_LONG).show()
         }
@@ -127,7 +125,7 @@ internal fun SshTerminal(devices: DeviceList, account: JsonObject, close: () -> 
         }, enabled = terminal.ready || !terminal.active)
     }) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding()) {
-            TerminalDisplay(terminal, account.string("id"), Modifier.weight(1f))
+            TerminalDisplay(terminal, target.title, Modifier.weight(1f))
             TerminalInput(terminal)
         }
     }

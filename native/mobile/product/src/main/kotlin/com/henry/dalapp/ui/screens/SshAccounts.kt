@@ -12,10 +12,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireAccountReply
+import com.henry.dalapp.contract.resident.WireAccountRow
+import com.henry.dalapp.contract.resident.WireDeviceCommand
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
@@ -25,15 +27,15 @@ import com.henry.dalapp.ui.navigation.Route
 
 @Composable
 internal fun DevicesScreen(resident: AndroidResident, inbox: Inbox, navigate: (Route) -> Unit, back: () -> Unit) {
-    var local by remember { mutableStateOf<JsonObject?>(null) }
-    var pending by remember { mutableStateOf<JsonObject?>(null) }
+    var local by remember { mutableStateOf<TerminalTarget.Local?>(null) }
+    var pending by remember { mutableStateOf<TerminalTarget.Local?>(null) }
     local?.let { account ->
         SshTerminal(rememberDevices(resident, load = false), account) { local = null }
         return
     }
     pending?.let { account ->
         AlertDialog(onDismissRequest = { pending = null },
-            title = { Text(stringResource(R.string.terminal_local_title, account.string("id"))) },
+            title = { Text(stringResource(R.string.terminal_local_title, account.title)) },
             text = { Text(stringResource(R.string.terminal_local_info)) },
             confirmButton = { TextButton({ pending = null; local = account }) {
                 Text(stringResource(R.string.terminal_local_open))
@@ -57,7 +59,7 @@ internal fun DevicesScreen(resident: AndroidResident, inbox: Inbox, navigate: (R
                             Text(stringResource(R.string.workspace_title_for_assistant, friend.name))
                         }
                         FilledTonalButton(onClick = {
-                            pending = buildJsonObject { put("id", friend.name); put("assistant", friend.key) }
+                            pending = TerminalTarget.Local(friend.name, friend.key)
                         }) {
                             Icon(Icons.Rounded.Terminal, null, Modifier.padding(end = 6.dp).size(20.dp))
                             Text(stringResource(R.string.devices_terminal))
@@ -73,52 +75,53 @@ internal fun DevicesScreen(resident: AndroidResident, inbox: Inbox, navigate: (R
 internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: () -> Unit) {
     val devices = rememberDevices(resident)
     val context = LocalContext.current
-    var files by remember { mutableStateOf<JsonObject?>(null) }
-    var terminal by remember { mutableStateOf<JsonObject?>(null) }
-    var vps by remember { mutableStateOf<JsonObject?>(null) }
+    var files by remember { mutableStateOf<WireAccountRow?>(null) }
+    var terminal by remember { mutableStateOf<WireAccountRow?>(null) }
+    var vps by remember { mutableStateOf<WireAccountRow?>(null) }
     vps?.let { account ->
         VpsScreen(devices, account) { vps = null }
         return
     }
     terminal?.let { server ->
-        SshTerminal(devices, server) { terminal = null }
+        SshTerminal(devices, TerminalTarget.Remote(server)) { terminal = null }
         return
     }
     files?.let { server ->
         RemoteFiles(devices, server) { files = null; devices.issue = 0 }
         return
     }
-    var editing by remember { mutableStateOf<JsonObject?>(null) }
-    var removing by remember { mutableStateOf<JsonObject?>(null) }
-    var granting by remember { mutableStateOf<JsonObject?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<WireAccountRow?>(null) }
+    var removing by remember { mutableStateOf<WireAccountRow?>(null) }
+    var granting by remember { mutableStateOf<WireAccountRow?>(null) }
     SubPageScaffold(stringResource(R.string.ext_ssh_accounts), back) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding)
             .verticalScroll(rememberScrollState()).padding(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Page)) {
             SectionCard(stringResource(R.string.ext_ssh_accounts), stringResource(R.string.ext_ssh_scope)) {
-                OutlinedButton(enabled = !devices.busy, onClick = { devices.issue = 0; editing = buildJsonObject {} }) {
+                OutlinedButton(enabled = !devices.busy, onClick = { devices.issue = 0; creating = true }) {
                     Text(stringResource(R.string.ext_ssh_new))
                 }
                 devices.Status()
                 if (devices.issue != 0 && !devices.busy) {
-                    TextButton(onClick = { devices.request("list") }) {
+                    TextButton(onClick = devices::refresh) {
                         Text(stringResource(R.string.ext_ssh_refresh))
                     }
                 }
             }
             devices.accounts.forEach { row ->
-                val name = row.string("name")
-                SectionCard(name.ifBlank { row.string("id") },
-                    listOf(row.string("id").takeIf { name.isNotBlank() }, row.string("pin").takeIf { it.isNotBlank() })
+                val name = row.name
+                SectionCard(name.ifBlank { row.id },
+                    listOf(row.id.takeIf { name.isNotBlank() }, row.pin.takeIf { it.isNotBlank() })
                         .filterNotNull().joinToString("\n")) {
-                    if (!row.flag("ready")) {
+                    if (!row.ready) {
                         Text(stringResource(when {
-                            row.flag("invalid_root") -> R.string.ssh_root_invalid
-                            row.flag("stored") -> R.string.ext_ssh_pending
+                            row.invalid_root -> R.string.ssh_root_invalid
+                            row.stored -> R.string.ext_ssh_pending
                             else -> R.string.ext_ssh_missing_secret
                         }))
                     } else {
-                        val count = row.getValue("shell").jsonObject.getValue("grant").jsonArray.size
+                        val count = row.shell.grant.size
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
                             enabled = !devices.busy,
@@ -141,9 +144,9 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
                                 Text(stringResource(R.string.devices_terminal))
                             }
                             TextButton(enabled = !devices.busy, onClick = {
-                                devices.request("test_account", { put("account", row.string("id")); put("pin", row.string("pin")) }) {
+                                devices.account(WireDeviceCommand.TestAccount(row.id, row.pin)) {
                                     android.widget.Toast.makeText(context,
-                                        context.getString(R.string.devices_ssh_test_success, row.string("id")),
+                                        context.getString(R.string.devices_ssh_test_success, row.id),
                                         android.widget.Toast.LENGTH_SHORT).show()
                                 }
                             }) { Text(stringResource(R.string.devices_ssh_test)) }
@@ -154,7 +157,7 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
                             Text(stringResource(R.string.ext_ssh_remove))
                         }
                         TextButton(enabled = !devices.busy, onClick = { devices.issue = 0; editing = row }) {
-                            Text(stringResource(if (row.flag("ready")) R.string.host_edit_connection else R.string.ext_ssh_check_host))
+                            Text(stringResource(if (row.ready) R.string.host_edit_connection else R.string.ext_ssh_check_host))
                         }
                     }
                 }
@@ -162,22 +165,23 @@ internal fun SshAccountsScreen(resident: AndroidResident, inbox: Inbox, back: ()
         }
     }
     granting?.let { ShellGrantDialog(devices, inbox, it) { granting = null } }
-    editing?.let { LoginDialog(devices, it.takeIf { row -> row.isNotEmpty() }, { editing = null }) { editing = null } }
+    if (creating) LoginDialog(devices, null, { creating = false }) { creating = false }
+    editing?.let { LoginDialog(devices, it, { editing = null }) { editing = null } }
     removing?.let { row ->
         AlertDialog(onDismissRequest = { removing = null },
-            title = { Text(stringResource(R.string.ext_ssh_remove_confirm, row.string("id"))) },
+            title = { Text(stringResource(R.string.ext_ssh_remove_confirm, row.id)) },
             confirmButton = { TextButton(onClick = {
                 removing = null
-                devices.request("forget_account", { put("account", row.string("id")); put("pin", row.string("pin")) })
+                devices.account(WireDeviceCommand.ForgetAccount(row.id, row.pin))
             }) { Text(stringResource(R.string.ext_ssh_remove)) } },
             dismissButton = { TextButton(onClick = { removing = null }) { Text(stringResource(android.R.string.cancel)) } })
     }
 }
 
 @Composable
-private fun ShellGrantDialog(devices: DeviceList, inbox: Inbox, row: JsonObject, dismiss: () -> Unit) {
-    val seen = row.getValue("shell").jsonObject
-    val granted = remember(seen) { seen.getValue("grant").jsonArray.map { it.jsonPrimitive.content }.toSet() }
+private fun ShellGrantDialog(devices: DeviceList, inbox: Inbox, row: WireAccountRow, dismiss: () -> Unit) {
+    val seen = row.shell
+    val granted = remember(seen) { seen.grant.toSet() }
     var selection by remember(seen) { mutableStateOf(granted) }
     val adding = selection.any { it !in granted }
     val ready = !devices.busy && !inbox.loading && !inbox.failed
@@ -186,8 +190,8 @@ private fun ShellGrantDialog(devices: DeviceList, inbox: Inbox, row: JsonObject,
         title = { Text(stringResource(R.string.ext_ssh_shell_title)) },
         text = {
             DalappDialogBody {
-                Text(row.string("id"))
-                Text(row.string("pin"), style = MaterialTheme.typography.bodySmall)
+                Text(row.id)
+                Text(row.pin, style = MaterialTheme.typography.bodySmall)
                 Text(stringResource(R.string.ext_ssh_shell_warning), color = MaterialTheme.colorScheme.error)
                 Text(stringResource(R.string.ext_ssh_shell_scope))
                 when {
@@ -213,12 +217,7 @@ private fun ShellGrantDialog(devices: DeviceList, inbox: Inbox, row: JsonObject,
         },
         confirmButton = {
             TextButton(enabled = ready && selection != granted, onClick = {
-                devices.request("ssh_grant", {
-                    put("account", row.string("id"))
-                    put("pin", row.string("pin"))
-                    put("seen", seen)
-                    putJsonArray("grant") { selection.forEach { add(it) } }
-                }) { dismiss() }
+                devices.account(WireDeviceCommand.SshGrant(row.id, row.pin, seen, selection.toList())) { dismiss() }
             }) {
                 val label = when {
                     adding || granted.isEmpty() -> R.string.ext_ssh_shell_allow
@@ -235,17 +234,16 @@ private fun ShellGrantDialog(devices: DeviceList, inbox: Inbox, row: JsonObject,
 }
 
 @Composable
-internal fun LoginDialog(devices: DeviceList, previous: JsonObject?, cancel: () -> Unit, saved: (String) -> Unit) {
-    var name by remember { mutableStateOf(previous?.string("name").orEmpty()) }
-    var host by remember { mutableStateOf(previous?.string("host").orEmpty()) }
-    var port by remember { mutableStateOf(previous?.string("port") ?: "22") }
-    var user by remember { mutableStateOf(previous?.string("user") ?: "root") }
-    var root by remember { mutableStateOf(previous?.string("root").orEmpty()) }
-    val canReuse = previous != null && previous.flag("stored") && host == previous.string("host") &&
-        port == previous.string("port") && user == previous.string("user")
-    var keepSecret by remember { mutableStateOf(canReuse) }
-    val reuse = keepSecret && canReuse
-    var probe by remember { mutableStateOf<JsonObject?>(null) }
+internal fun LoginDialog(devices: DeviceList, previous: WireAccountRow?, cancel: () -> Unit, saved: (String) -> Unit) {
+    var name by remember { mutableStateOf(previous?.name.orEmpty()) }
+    var host by remember { mutableStateOf(previous?.host.orEmpty()) }
+    var port by remember { mutableStateOf(previous?.port?.toString() ?: "22") }
+    var user by remember { mutableStateOf(previous?.user ?: "root") }
+    var root by remember { mutableStateOf(previous?.root.orEmpty()) }
+    // This is consent to ask, not authorization to reuse a credential.
+    val offerKeep = previous?.stored == true
+    var keep by remember { mutableStateOf(offerKeep) }
+    var probe by remember { mutableStateOf<WireAccountReply.Probe?>(null) }
     var password by remember { mutableStateOf("") }
     var privateKey by remember { mutableStateOf("") }
     var useKey by remember { mutableStateOf(false) }
@@ -289,12 +287,34 @@ internal fun LoginDialog(devices: DeviceList, previous: JsonObject?, cancel: () 
     val checked = probe
     val enabled = !devices.busy && !reading
     val validPort = (port.toIntOrNull() ?: 0) in 1..65535
+    val reuse = if (checked == null) offerKeep && keep else checked.reuse
+    val hasSecret = reuse || (if (useKey) privateKey.isNotBlank() else password.isNotEmpty())
+    @Composable
+    fun Secrets() {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(!useKey, { useKey = false; password = ""; privateKey = "" },
+                { Text(stringResource(R.string.ext_ssh_password_mode)) }, enabled = enabled)
+            FilterChip(useKey, { useKey = true; password = "" },
+                { Text(stringResource(R.string.ext_ssh_key_mode)) }, enabled = enabled)
+        }
+        if (useKey) {
+            Text(stringResource(if (privateKey.isEmpty()) R.string.ssh_key_hint else R.string.ssh_key_imported))
+            TextButton(enabled = enabled, onClick = {
+                try { picker.launch(arrayOf("*/*")) }
+                catch (_: android.content.ActivityNotFoundException) { devices.issue = R.string.ssh_key_picker_missing }
+            }) { Text(stringResource(if (privateKey.isEmpty()) R.string.ssh_key_import else R.string.ssh_key_replace)) }
+            SecretField(stringResource(R.string.ssh_key_paste), privateKey) { if (enabled) privateKey = it }
+        }
+        SecretField(stringResource(if (useKey) R.string.ext_ssh_passphrase else R.string.ext_ssh_password), password) {
+            if (enabled) password = it
+        }
+    }
     AlertDialog(onDismissRequest = { if (enabled) cancel() },
         title = { Text(stringResource(if (checked == null) R.string.ext_ssh_accounts else R.string.workspace_ssh_verify_title)) },
         text = {
             DalappDialogBody {
                 if (checked == null) {
-                    previous?.let { Text(it.string("id"), style = MaterialTheme.typography.titleSmall) }
+                    previous?.let { Text(it.id, style = MaterialTheme.typography.titleSmall) }
                     PlainField(stringResource(R.string.ext_ssh_name), name) { if (enabled) name = it }
                     Text(stringResource(R.string.ext_ssh_hint), style = MaterialTheme.typography.bodySmall)
                     PlainField(stringResource(R.string.ext_ssh_host), host) { if (enabled) host = it }
@@ -307,67 +327,46 @@ internal fun LoginDialog(devices: DeviceList, previous: JsonObject?, cancel: () 
                     }
                     PlainField(stringResource(R.string.ssh_root), root) { if (enabled) root = it }
                     Text(stringResource(R.string.ssh_root_help), style = MaterialTheme.typography.bodySmall)
-                    if (canReuse) {
+                    if (offerKeep) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(reuse, { keepSecret = it }, enabled = enabled)
+                            Checkbox(keep, { requested ->
+                                keep = requested
+                                if (requested) {
+                                    password = ""
+                                    privateKey = ""
+                                }
+                            }, enabled = enabled)
                             Text(stringResource(R.string.ext_ssh_previous))
                         }
                     }
-                    if (!reuse) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(!useKey, { useKey = false; password = ""; privateKey = "" },
-                                { Text(stringResource(R.string.ext_ssh_password_mode)) }, enabled = enabled)
-                            FilterChip(useKey, { useKey = true; password = "" },
-                                { Text(stringResource(R.string.ext_ssh_key_mode)) }, enabled = enabled)
-                        }
-                        if (useKey) {
-                            Text(stringResource(if (privateKey.isEmpty()) R.string.ssh_key_hint else R.string.ssh_key_imported))
-                            TextButton(enabled = enabled, onClick = {
-                                try { picker.launch(arrayOf("*/*")) }
-                                catch (_: android.content.ActivityNotFoundException) { devices.issue = R.string.ssh_key_picker_missing }
-                            }) { Text(stringResource(if (privateKey.isEmpty()) R.string.ssh_key_import else R.string.ssh_key_replace)) }
-                            SecretField(stringResource(R.string.ssh_key_paste), privateKey) { if (enabled) privateKey = it }
-                        }
-                        SecretField(stringResource(if (useKey) R.string.ext_ssh_passphrase else R.string.ext_ssh_password), password) {
-                            if (enabled) password = it
-                        }
-                    }
+                    if (!reuse) Secrets()
                 } else {
-                    val account = checked.getValue("account").jsonObject
-                    Text(account.string("id"))
-                    Text(account.string("pin"), style = MaterialTheme.typography.titleSmall)
+                    Text(checked.account.id)
+                    Text(checked.account.pin, style = MaterialTheme.typography.titleSmall)
                     Text(stringResource(R.string.workspace_ssh_verify_note))
-                    if (checked.flag("replace") && (!reuse || checked.flag("scope_changed"))) {
-                        Text(stringResource(R.string.ext_ssh_reset))
+                    if (checked.resets) Text(stringResource(R.string.ext_ssh_reset))
+                    if (checked.unpairs) Text(stringResource(R.string.ssh_move_paired))
+                    if (offerKeep && keep && !checked.reuse) {
+                        Text(stringResource(R.string.ext_ssh_previous_unusable), color = MaterialTheme.colorScheme.error)
+                        Secrets()
                     }
-                    if (checked.flag("paired") && checked.flag("moved")) Text(stringResource(R.string.ssh_move_paired))
                 }
                 devices.Status()
             }
         },
         confirmButton = {
             if (checked == null) {
-                val hasSecret = reuse || (if (useKey) privateKey.isNotBlank() else password.isNotEmpty())
                 TextButton(enabled = enabled && host.isNotBlank() && user.isNotBlank() && validPort && hasSecret,
                     onClick = {
-                        devices.request("probe", {
-                            put("name", name); put("host", host); put("port", port); put("user", user)
-                            put("root", root)
-                            if (previous != null) {
-                                put("previous", previous.string("id"))
-                                put("previous_pin", previous.string("pin"))
-                            }
-                        }) { probe = it }
+                        devices.account(WireDeviceCommand.Probe(name, host, port, user, root,
+                            previous?.id, previous?.pin, offerKeep && keep)) { probe = it as WireAccountReply.Probe }
                     }) { Text(stringResource(R.string.ext_ssh_check_host)) }
             } else {
-                TextButton(enabled = enabled, onClick = {
-                    devices.request("login", {
-                        put("nonce", checked.number("nonce")); put("reuse", reuse)
-                        if (!reuse) {
-                            put("password", password)
-                            put("key", if (useKey) privateKey else "")
-                        }
-                    }) { saved(it.string("account")) }
+                TextButton(enabled = enabled && hasSecret, onClick = {
+                    devices.account(WireDeviceCommand.Login(checked.nonce,
+                        if (reuse) null else password, if (reuse) null else if (useKey) privateKey else "")) {
+                        saved((it as WireAccountReply.Saved).account)
+                    }
                 }) { Text(stringResource(R.string.ext_ssh_connect_save)) }
             }
         },

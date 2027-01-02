@@ -743,6 +743,7 @@ dependencies = [
 name = "dalapp-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "dalapp-kernel",
  "dalapp-resident",
  "getrandom 0.4.4",

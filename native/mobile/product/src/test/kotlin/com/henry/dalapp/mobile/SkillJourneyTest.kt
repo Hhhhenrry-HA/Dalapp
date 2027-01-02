@@ -4,6 +4,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.*
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.session.UiMessages
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -17,6 +18,13 @@ internal class SkillJourneyTest : OriginalScreenJourney() {
         val text = "x\"\\\n".repeat((1 shl 18) - 1) + "done"
         val saved = home(true).use { h ->
             val library = SkillBinding(AndroidResident { h }, null)
+            // Starter documents belong to the owner. Deleting them must survive reopening.
+            val starters = library.catalog().entries
+            assertEquals(setOf("generate-skill", "deploy-dsh", "office"), starters.map { it.id }.toSet())
+            for (starter in starters) {
+                assertTrue(starter.enabled && library.open(starter).body.isNotBlank())
+                library.delete(starter)
+            }
             val draft = library.importMarkdown("sample.md", text)
             assertEquals(text, draft.body)
             val original = library.save(null, draft)
@@ -78,7 +86,8 @@ internal class SkillJourneyTest : OriginalScreenJourney() {
                 id
             }
             val library = SkillBinding(resident, id)
-            val prompt = runBlocking { library.catalog().generate }
+            val before = runBlocking { library.catalog() }
+            val prompt = before.generate
             screen(resident) {
                 button(name)
                 type(original)
@@ -91,16 +100,16 @@ internal class SkillJourneyTest : OriginalScreenJourney() {
                 icon(getString(R.string.composer_send))
                 button(getString(R.string.resident_review))
                 await { has(title) && has(instructions) }
-                assertTrue(runBlocking { library.catalog().entries.isEmpty() })
+                assertEquals(before.entries, runBlocking { library.catalog().entries })
                 button(getString(R.string.review_agree_change))
                 await { has("已提议保存") }
                 skills()
                 button(title)
                 await { has(instructions) }
-                assertFalse(runBlocking { library.catalog().entries.single().enabled })
+                assertFalse(runBlocking { library.catalog().entries.single { it.id == "report" }.enabled })
                 onBackPressedDispatcher.onBackPressed()
                 icon(getString(R.string.skills_enable_switch, title))
-                await { runBlocking { library.catalog().entries.single().enabled } }
+                await { runBlocking { library.catalog().entries.single { it.id == "report" }.enabled } }
                 onBackPressedDispatcher.onBackPressed()
                 type("请查年报")
                 icon(getString(R.string.composer_send))
@@ -129,7 +138,7 @@ internal class SkillJourneyTest : OriginalScreenJourney() {
                 await { has("已更新资料") }
                 skills()
                 icon(getString(R.string.skills_enable_switch, title))
-                await { runBlocking { !library.catalog().entries.single().enabled } }
+                await { runBlocking { !library.catalog().entries.single { it.id == "report" }.enabled } }
             }
         }
         home(false).use { h ->
@@ -169,11 +178,10 @@ internal class GroupProfileJourneyTest : OriginalScreenJourney() {
                 models.choose(resident.chat.page(id).stamp, models.directory(id).first.single().toPresets().single())
                 id
             }
-            val room = h.command("create_group") {
-                put("title", title)
-                put("moderated", false)
-                putJsonArray("members") { add(h.target(id)); add(h.target(runBlocking { models.create("小宁") })) }
-            }.jsonObject.number("id")
+            val other = runBlocking { models.create("小宁") }
+            val room = h.command(Command.CreateGroup(
+                title, members = listOf(h.recipient(id), h.recipient(other)), moderated = false,
+            )).jsonObject.number("id")
             screen(resident) {
                 button(title)
                 for (attempt in 1..2) {
@@ -183,29 +191,30 @@ internal class GroupProfileJourneyTest : OriginalScreenJourney() {
                     icon(getString(R.string.composer_send))
                     button(getString(R.string.group_approval, name, getString(R.string.resident_review)))
                     await { has(proposed) && has(role) }
-                    val tool = h.command("approvals").jsonObject.getValue("tools").jsonArray.single().jsonObject
-                    fun approve(action: String) = h.command(action) {
-                        put("target", h.target(id))
-                        put("operation", tool.string("operation"))
-                        put("run", tool.number("run"))
-                        if (action == "review") put("approve", true)
-                    }
+                    val tool = WireApprovalBoard.read(h.command(Command.Approvals)).tools.single()
+                    val target = h.recipient(id)
+                    val operation = tool.operation
+                    val run = tool.run
                     if (attempt == 1) {
-                        assertEquals("denied", assertThrows(HomeFailure::class.java) { approve("review") }.code)
+                        assertEquals("denied", assertThrows(HomeFailure::class.java) {
+                            h.command(Command.Review(target, run, operation, approve = true))
+                        }.code)
                         button(getString(R.string.resident_refuse))
                     } else {
                         runBlocking { resident.saveProfile(resident.ownerProfile(), replacement) }
-                        assertEquals("stale", assertThrows(HomeFailure::class.java) { approve("approve_change") }.code)
+                        assertEquals("stale", assertThrows(HomeFailure::class.java) {
+                            h.command(Command.ApproveChange(target, run, operation))
+                        }.code)
                     }
-                    await { !h.command("group_activity") { put("room", room) }.jsonObject.flag("running") && !has(proposed) }
+                    await { !WireGroupWork.read(h.command(Command.GroupActivity(room))).running && !has(proposed) }
                     if (attempt == 1) assertEquals("", runBlocking { resident.ownerProfile().body })
                 }
             }
-            assertFalse(h.command("posts") { put("room", room) }.toString().contains(proposed))
+            assertFalse(h.command(Command.Posts(room)).toString().contains(proposed))
             id
         }
         home(false).use { h ->
-            assertEquals("", h.command("profile") { put("target", h.target(friend)) }.jsonObject.string("persona"))
+            assertEquals("", h.command(Command.Profile(h.recipient(friend))).jsonObject.string("persona"))
             assertEquals(replacement, runBlocking { AndroidResident { h }.ownerProfile().body })
         }
     }

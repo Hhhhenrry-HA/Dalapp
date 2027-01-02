@@ -280,8 +280,8 @@ const FIELDS: &[(&str, &str, &str)] = &[
     ("GRPC_SERVICE", "grpc-opts", "grpc-service-name"),
     ("OBFS_PASSWORD", "", "obfs-password"),
 ];
-pub(super) fn fields(c: &Value) -> Value {
-    let mut out = json!({});
+pub(super) fn fields(c: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     for &(name, group, key) in FIELDS {
         let value = if group.is_empty() {
             &c[key]
@@ -311,23 +311,28 @@ pub(super) fn fields(c: &Value) -> Value {
         {
             continue;
         }
-        out[name] = match value {
-            Value::Null => json!(""),
-            Value::String(_) => value.clone(),
-            Value::Number(n) => json!(n.to_string()),
+        let text = match value {
+            Value::Null => String::new(),
+            Value::String(text) => text.clone(),
+            Value::Number(n) => n.to_string(),
             _ => continue,
         };
+        out.insert(name.to_owned(), text);
     }
     out
 }
-pub(super) fn edited(original: &Value, req: &Value) -> Bridge<Value> {
-    if let Some(link) = req["link"].as_str() {
+pub(super) fn edited(
+    original: &Value,
+    edit: &BTreeMap<String, String>,
+    link: Option<&str>,
+) -> Bridge<Value> {
+    if let Some(link) = link {
         return share(link.trim()).ok_or(Code::Invalid);
     }
     let mut next = original.clone();
     let available = fields(original);
-    for (k, v) in req["fields"].as_object().ok_or(Code::Invalid)? {
-        if available[k].is_null() {
+    for (k, text) in edit {
+        if !available.contains_key(k) {
             return Err(Code::Invalid);
         }
         let &(_, group, key) = FIELDS
@@ -339,7 +344,6 @@ pub(super) fn edited(original: &Value, req: &Value) -> Bridge<Value> {
         } else {
             &mut next[group]
         };
-        let text = v.as_str().ok_or(Code::Invalid)?;
         if text.is_empty() {
             if let Some(obj) = parent.as_object_mut() {
                 obj.remove(key);
@@ -347,7 +351,7 @@ pub(super) fn edited(original: &Value, req: &Value) -> Bridge<Value> {
         } else if key == "port" {
             parent[key] = json!(text.parse::<u16>().map_err(|_| Code::Invalid)?);
         } else {
-            parent[key] = v.clone();
+            parent[key] = json!(text);
         }
     }
     Ok(next)

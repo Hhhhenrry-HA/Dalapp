@@ -1,8 +1,6 @@
 //! Device-local input and playback settings. Only the encrypted device vault holds secrets.
 mod protocol;
-mod upgrade37;
 mod voice;
-pub(crate) use upgrade37::restore as restore37;
 pub(super) use voice::Voice;
 
 use super::{
@@ -10,13 +8,13 @@ use super::{
     assembly::{load_bytes, stage, transport},
     length, output, slot,
 };
+use dalapp_kernel::{chat::TtsProvider, resources::Audience};
 use jni::{
     JNIEnv,
     objects::{JByteArray, JObject},
     sys::jbyteArray,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -26,12 +24,192 @@ use std::{
     },
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+enum AsrProvider {
+    SYSTEM,
+    OPENAI,
+    DEEPSEEK,
+}
+
+#[derive(Serialize)]
+struct SpeechSegments<'a> {
+    parts: Vec<&'a str>,
+}
+
+// Android supplies the local audio events in the same presentation vocabulary.
+#[allow(non_camel_case_types, dead_code)]
+#[derive(Serialize)]
+enum SpeechError {
+    WRONG_VOICE,
+    NOT_CONFIGURED,
+    INVALID_CREDENTIALS,
+    STORAGE,
+    NETWORK,
+    HTTP,
+    INVALID_RESPONSE,
+    STALE,
+    UNCONFIRMED,
+    BUSY,
+    LIMIT,
+    INVALID_REQUEST,
+    BINDING,
+    PLAYBACK,
+    AUDIO_FOCUS,
+    MICROPHONE_UNAVAILABLE,
+    PERMISSION_DENIED,
+    NO_AUDIO,
+}
+
+#[derive(Serialize)]
+pub(super) struct SpeechFailure {
+    error: SpeechError,
+    code: Code,
+}
+
+impl From<Code> for SpeechFailure {
+    fn from(code: Code) -> Self {
+        use SpeechError::*;
+        let error = match code {
+            Code::Storage | Code::Locked => STORAGE,
+            Code::Stale => STALE,
+            Code::Conflict => WRONG_VOICE,
+            Code::Missing => NOT_CONFIGURED,
+            Code::WebHttp(401 | 403) => INVALID_CREDENTIALS,
+            Code::WebHttp(_) => HTTP,
+            Code::Unavailable
+            | Code::WebDns
+            | Code::WebTls
+            | Code::WebTimeout
+            | Code::WebRedirect
+            | Code::WebSocks => NETWORK,
+            Code::Content | Code::Format => INVALID_RESPONSE,
+            Code::Unconfirmed => UNCONFIRMED,
+            Code::Busy | Code::Retryable => BUSY,
+            Code::Budget => LIMIT,
+            Code::Invalid | Code::Denied | Code::Unsupported => INVALID_REQUEST,
+        };
+        Self { error, code }
+    }
+}
+
 const KEY: &str = "!speech";
 const BUDGET: usize = 256 << 10;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeechRequest {
+    request: String,
+    revision: u64,
+    operation: SpeechOperation,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum SpeechOperation {
+    Begin,
+    Stop,
+    ClearCache,
+    Load,
+    Save {
+        value: VoiceSettings,
+    },
+    Clear,
+    Favorites {
+        names: BTreeMap<String, String>,
+    },
+    Transcribe,
+    Playback {
+        assistant: Option<String>,
+        auto: bool,
+    },
+    Segments {
+        system_limit: Option<usize>,
+        assistant: Option<String>,
+        delivery: Option<SpeechDelivery>,
+    },
+    Speak {
+        text: String,
+        assistant: Option<String>,
+        delivery: Option<SpeechDelivery>,
+        speaker: i64,
+    },
+    Preview {
+        text: String,
+        provider: TtsProvider,
+        preview: VoiceProfile,
+    },
+    Voices {
+        page: usize,
+        query: VoiceQuery,
+        preview: VoiceProfile,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeechDelivery {
+    run: i64,
+    audience: Audience,
+}
+
+/// What one playback needs: the settings revision and the assistant's voice version.
+#[derive(Serialize)]
+struct SpeechPlayback {
+    revision: u64,
+    speaker: i64,
+    output: TtsProvider,
+    rate: f32,
+}
+
+/// One voice in the Fish Audio directory.
+#[derive(Serialize)]
+struct FishVoice {
+    id: String,
+    title: String,
+    description: String,
+    tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct VoicePage {
+    voices: Vec<FishVoice>,
+    has_more: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum FishVoiceType {
+    ALL,
+    FEMALE,
+    MALE,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum FishLanguage {
+    CHINESE,
+    ANY,
+    JAPANESE,
+    ENGLISH,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum FishSort {
+    POPULAR,
+    SCORE,
+    NEWEST,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceQuery {
+    keyword: String,
+    category: FishVoiceType,
+    language: FishLanguage,
+    sort: FishSort,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-struct Profile {
+struct VoiceProfile {
     base_url: String,
     api_key: String,
     model: String,
@@ -40,8 +218,8 @@ struct Profile {
     has_key: bool,
 }
 
-impl Profile {
-    fn resolve(&mut self, prior: Option<&Self>) -> Bridge<()> {
+impl VoiceProfile {
+    fn resolve(&mut self, prior: Option<&Self>, provider: protocol::Provider) -> Bridge<url::Url> {
         for field in [
             &mut self.model,
             &mut self.api_key,
@@ -54,38 +232,42 @@ impl Profile {
                 return Err(Code::Invalid);
             }
         }
+        let endpoint = protocol::endpoint(self, provider)?;
         if self.api_key.is_empty() && self.has_key {
             let saved = prior
-                .filter(|old| old.base_url == self.base_url && !old.api_key.is_empty())
+                .filter(|old| !old.api_key.is_empty())
                 .ok_or(Code::Denied)?;
+            if protocol::endpoint(saved, provider)? != endpoint {
+                return Err(Code::Denied);
+            }
             self.api_key = saved.api_key.clone();
         }
         self.has_key = false;
         if !self.api_key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Code::Invalid);
         }
-        Ok(())
+        Ok(endpoint)
     }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-struct Settings {
+struct VoiceSettings {
     revision: u64,
-    input: String,
-    output: String,
-    inputs: BTreeMap<String, Profile>,
-    voices: BTreeMap<String, Profile>,
+    input: AsrProvider,
+    output: TtsProvider,
+    inputs: BTreeMap<AsrProvider, VoiceProfile>,
+    voices: BTreeMap<TtsProvider, VoiceProfile>,
     fish_favorites: BTreeMap<String, String>,
     auto_speak: bool,
     rate: f32,
 }
-impl Default for Settings {
+impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
             revision: 0,
-            input: "SYSTEM".into(),
-            output: "SYSTEM".into(),
+            input: AsrProvider::SYSTEM,
+            output: TtsProvider::SYSTEM,
             inputs: Default::default(),
             voices: Default::default(),
             fish_favorites: Default::default(),
@@ -94,7 +276,7 @@ impl Default for Settings {
         }
     }
 }
-impl Settings {
+impl VoiceSettings {
     fn resolve(&mut self, old: &Self) -> Bridge<()> {
         if !(0.6..=2.0).contains(&self.rate)
             || self.fish_favorites.iter().any(|(id, name)| {
@@ -107,20 +289,24 @@ impl Settings {
         {
             return Err(Code::Invalid);
         }
-        for (inputs, profiles, prior, selected) in [
-            (true, &mut self.inputs, &old.inputs, &self.input),
-            (false, &mut self.voices, &old.voices, &self.output),
-        ] {
-            for (kind, profile) in profiles.iter_mut() {
-                profile.resolve(prior.get(kind))?;
-                protocol::endpoint(profile, kind, inputs)?;
-            }
-            if selected != "SYSTEM"
-                && (inputs || selected != "DISABLED")
-                && profiles.get(selected).is_none_or(|p| p.api_key.is_empty())
-            {
-                return Err(Code::Invalid);
-            }
+        for (kind, profile) in &mut self.inputs {
+            profile.resolve(old.inputs.get(kind), protocol::Provider::Input(*kind))?;
+        }
+        for (kind, profile) in &mut self.voices {
+            profile.resolve(old.voices.get(kind), protocol::Provider::Output(*kind))?;
+        }
+        if (self.input != AsrProvider::SYSTEM
+            && self
+                .inputs
+                .get(&self.input)
+                .is_none_or(|p| p.api_key.is_empty()))
+            || (self.output.cloud()
+                && self
+                    .voices
+                    .get(&self.output)
+                    .is_none_or(|p| p.api_key.is_empty()))
+        {
+            return Err(Code::Missing);
         }
         Ok(())
     }
@@ -165,15 +351,16 @@ impl Audio {
     }
 }
 
-fn delivery(resident: &dalapp_resident::Resident, req: &Value) -> Bridge<Option<String>> {
-    let Some(source) = req.get("delivery") else {
+fn delivery(
+    resident: &dalapp_resident::Resident,
+    assistant: Option<&str>,
+    source: Option<&SpeechDelivery>,
+) -> Bridge<Option<String>> {
+    let Some(source) = source else {
         return Ok(None);
     };
-    let assistant = req["assistant"].as_str().ok_or(Code::Invalid)?;
-    let run = source["run"].as_i64().ok_or(Code::Invalid)?;
-    let audience = serde_json::from_value(source["audience"].clone()).map_err(|_| Code::Invalid)?;
     resident
-        .written_reply(assistant, run, audience)
+        .written_reply(assistant.ok_or(Code::Invalid)?, source.run, source.audience)
         .map(Some)
         .map_err(|e| match e {
             // This is a withdrawn local reply, not a rejected service credential.
@@ -194,18 +381,27 @@ pub(super) fn request(
         return Err(Code::Budget);
     }
     let raw = env.convert_byte_array(request).map_err(|_| Code::Invalid)?;
-    let mut req: Value = serde_json::from_slice(&raw).map_err(|_| Code::Invalid)?;
-    let job = req
-        .as_object_mut()
-        .and_then(|m| m.remove("request"))
-        .ok_or(Code::Invalid)?;
-    let id = job
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 80)
-        .ok_or(Code::Invalid)?;
-    let action = req["action"].as_str().ok_or(Code::Invalid)?;
-    if action == "segments" {
-        let written = delivery(slot()?.resident(handle)?, &req)?;
+    use SpeechOperation::*;
+    let SpeechRequest {
+        request,
+        revision,
+        operation,
+    } = serde_json::from_slice(&raw).map_err(|_| Code::Invalid)?;
+    let id = request.as_str();
+    if id.is_empty() || id.len() > 80 {
+        return Err(Code::Invalid);
+    }
+    if let Segments {
+        system_limit,
+        assistant,
+        delivery: source,
+    } = &operation
+    {
+        let written = delivery(
+            slot()?.resident(handle)?,
+            assistant.as_deref(),
+            source.as_ref(),
+        )?;
         if data.is_null() || length(env, data)? > dalapp_kernel::resources::MAX_FILE_BYTES {
             return Err(Code::Budget);
         }
@@ -217,23 +413,24 @@ pub(super) fn request(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(body);
-        let limit = req
-            .get("systemLimit")
-            .map(|v| {
-                v.as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or(Code::Invalid)
-            })
-            .transpose()?;
-        let parts = voice::segments(text, limit)?;
-        return output(env, &serde_json::to_vec(&parts).map_err(|_| Code::Invalid)?);
+        let parts = voice::segments(text, *system_limit)?;
+        return output(
+            env,
+            &serde_json::to_vec(&SpeechSegments { parts }).map_err(|_| Code::Invalid)?,
+        );
     }
-    let cache_key = (action == "speak").then(|| <[u8; 32]>::from(Sha256::digest(req.to_string())));
+    let cache_key = if matches!(operation, Speak { .. } | Preview { .. }) {
+        Some(<[u8; 32]>::from(Sha256::digest(
+            serde_json::to_vec(&(revision, &operation)).map_err(|_| Code::Invalid)?,
+        )))
+    } else {
+        None
+    };
     let (old, http, cancel) = {
         let mut slot = slot()?;
         slot.resident(handle)?;
-        match action {
-            "begin" => {
+        match &operation {
+            Begin => {
                 if slot.audio.jobs.contains_key(id) || slot.audio.jobs.len() >= 16 {
                     return Err(Code::Busy);
                 }
@@ -242,66 +439,79 @@ pub(super) fn request(
                     .insert(id.to_owned(), Arc::new(AtomicBool::new(false)));
                 return output(env, b"");
             }
-            "stop" => {
+            Stop => {
                 if let Some(cancel) = slot.audio.jobs.remove(id) {
                     cancel.store(true, Ordering::Release)
                 }
                 return output(env, b"");
             }
-            "clear_cache" => {
+            ClearCache => {
                 slot.audio.reset();
                 return output(env, b"");
             }
             _ => {}
         }
         let prior = load_bytes(env, vault, KEY).map_err(Code::from)?;
-        let mut old: Settings = match prior {
-            None => Settings::default(),
+        let mut old: VoiceSettings = match prior {
+            None => VoiceSettings::default(),
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| Code::Storage)?,
         };
-        if action == "playback" || action == "speak" && req.get("preview").is_none() {
-            if action == "playback"
-                && req["auto"] == true
-                && (!old.auto_speak || old.output == "DISABLED")
+        if let Playback { assistant, .. } | Speak { assistant, .. } = &operation {
+            if matches!(operation, Playback { auto: true, .. })
+                && (!old.auto_speak || old.output == TtsProvider::DISABLED)
             {
                 return output(env, b"null");
             }
-            let (revision, voice) = match req.get("assistant") {
-                Some(id) => slot
-                    .resident(handle)?
-                    .contact_voice(id.as_str().ok_or(Code::Invalid)?)?,
+            if old.output == TtsProvider::DISABLED {
+                return Err(Code::Missing);
+            }
+            let (current, voice) = match assistant {
+                Some(id) => slot.resident(handle)?.contact_voice(id)?,
                 None => (0, None),
             };
-            if action == "playback" {
+            if let Speak {
+                speaker,
+                delivery: source,
+                ..
+            } = &operation
+            {
+                if *speaker != current {
+                    return Err(Code::Stale);
+                }
+                delivery(
+                    slot.resident(handle)?,
+                    assistant.as_deref(),
+                    source.as_ref(),
+                )?;
                 old.select_voice(voice.as_ref())?;
-                let view = serde_json::json!({"revision":old.revision,"speaker":revision,
-                    "output":old.output,"rate":old.rate});
-                return output(env, view.to_string().as_bytes());
+            } else {
+                old.select_voice(voice.as_ref())?;
+                let view = SpeechPlayback {
+                    revision: old.revision,
+                    speaker: current,
+                    output: old.output,
+                    rate: old.rate,
+                };
+                let view = serde_json::to_vec(&view).map_err(|_| Code::Storage)?;
+                return output(env, &view);
             }
-            if req["speaker"] != revision || req.get("provider").is_some() {
-                return Err(Code::Stale);
-            }
-            delivery(slot.resident(handle)?, &req)?;
-            old.select_voice(voice.as_ref())?;
         }
-        if action == "load" {
+        if matches!(operation, Load) {
             return output(env, &old.view()?);
         }
-        if req["revision"].as_u64() != Some(old.revision) {
+        if revision != old.revision {
             return Err(Code::Stale);
         }
-        if matches!(action, "save" | "clear" | "favorites") {
-            let mut next: Settings = match action {
-                "save" => {
-                    serde_json::from_value(req["value"].clone()).map_err(|_| Code::Invalid)?
-                }
-                "clear" => Settings::default(),
-                _ => Settings {
-                    fish_favorites: serde_json::from_value(req["value"].clone())
-                        .map_err(|_| Code::Invalid)?,
-                    ..old.clone()
-                },
-            };
+        let edit = match &operation {
+            Save { value } => Some(value.clone()),
+            Clear => Some(VoiceSettings::default()),
+            Favorites { names } => Some(VoiceSettings {
+                fish_favorites: names.clone(),
+                ..old.clone()
+            }),
+            _ => None,
+        };
+        if let Some(mut next) = edit {
             next.resolve(&old)?;
             next.revision = old.revision.checked_add(1).ok_or(Code::Budget)?;
             let bytes = serde_json::to_vec(&next).map_err(|_| Code::Invalid)?;
@@ -320,7 +530,7 @@ pub(super) fn request(
         }
         (old, transport(env, channel, slot.network.clone())?, cancel)
     };
-    let audio = if action == "transcribe" {
+    let audio = if matches!(operation, Transcribe) {
         if data.is_null() || !(45..=8 << 20).contains(&length(env, data)?) {
             return Err(Code::Invalid);
         }
@@ -328,24 +538,25 @@ pub(super) fn request(
     } else {
         Vec::new()
     };
-    let result = protocol::run(http.as_ref(), &cancel, &old, action, &req, &audio)?;
+    let result = protocol::run(http.as_ref(), &cancel, &old, &operation, &audio)?;
     let mut slot = slot()?;
     let resident = slot.resident(handle)?;
     if cancel.load(Ordering::Acquire) {
         return Err(Code::Stale);
     }
-    if action == "speak" && req.get("preview").is_none() {
-        delivery(resident, &req)?;
-    }
-    if action == "speak"
-        && req.get("preview").is_none()
-        && let Some(author) = req.get("assistant")
-        && req["speaker"]
-            != resident
-                .contact_voice(author.as_str().ok_or(Code::Invalid)?)?
-                .0
+    if let Speak {
+        assistant,
+        delivery: source,
+        speaker,
+        ..
+    } = &operation
     {
-        return Err(Code::Stale);
+        delivery(resident, assistant.as_deref(), source.as_ref())?;
+        if let Some(author) = assistant
+            && *speaker != resident.contact_voice(author)?.0
+        {
+            return Err(Code::Stale);
+        }
     }
     let bytes = output(env, &result)?;
     if let Some(key) = cache_key {

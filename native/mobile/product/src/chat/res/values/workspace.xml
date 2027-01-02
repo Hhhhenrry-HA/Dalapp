@@ -32,7 +32,9 @@
     <string name="ws_new_name">新名字</string>
     <string name="ws_body">初始内容</string>
     <string name="ws_create_at">将建在 %1$s</string>
-    <string name="ws_name_invalid">名字不能为空，也不能包含 / 或 \\</string>
+    <string name="ws_name_invalid">请换一个较短的名字，不要使用斜杠、冒号或末尾的句点。</string>
+    <string name="ws_path_invalid">请填写工作区内的相对路径，例如 资料/笔记.md。不能移到自身目录中。</string>
+    <string name="ws_name_check_failed">暂时无法检查名称。输入已保留，请重试。</string>
     <string name="ws_create_failed">创建失败。请检查文件名和所在目录，已有同名文件时请换一个名字。</string>
     <string name="ws_create">创建</string>
     <string name="ws_cancel">取消</string>

@@ -22,18 +22,20 @@ use std::{
 
 const MAX_WORKERS: usize = 4;
 const RECHECK_CLOCK: Duration = Duration::from_secs(60);
-#[derive(Default, Serialize)]
+/// The live reply text since the last confirmed tool batch.
+#[derive(Serialize)]
+pub struct LiveDraft {
+    text: String,
+    confirmed_tools: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Live {
-    #[serde(skip)]
     maintenance: bool,
-    #[serde(skip)]
     background: bool,
-    #[serde(skip)]
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    #[serde(skip)]
     yield_task: Arc<std::sync::atomic::AtomicBool>,
     text: String,
-    #[serde(skip)]
     reasoning: String,
     confirmed_tools: usize,
 }
@@ -51,6 +53,12 @@ impl Live {
                 self.text.clear();
                 self.reasoning.clear();
             }
+        }
+    }
+    pub(super) fn draft(&self) -> LiveDraft {
+        LiveDraft {
+            text: self.text.clone(),
+            confirmed_tools: self.confirmed_tools,
         }
     }
     pub(super) fn thought(&self) -> Option<&str> {

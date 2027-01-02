@@ -1,8 +1,19 @@
-# Dalapp 隔离候选工作区
+# Dalapp Rust 工作区
+
+[应用结构](../docs/dev/ARCHITECTURE.md#当前实现) · [当前交接](../docs/dev/STATUS.md#当前交接) · [构建与发布](../AGENTS.md#构建与验证)
+
+- [共享内核](kernel/src)管理助手、私聊、群聊、记忆、工具、工作区、计划、委托和可移交的资料；[常驻执行器](resident/src)负责调度、审批、停机和重开。
+- [Android](mobile/README.md)由 Kotlin 原生界面、系统能力和 JNI 绑定连接 Rust；两种 64 位架构打入同一个正式 APK。
+- [Linux 与 Windows 宿主](host/src)复用同一套用例，平台实现各自处理凭据、进程和文件访问。[Linux 管理入口](host/src/management)提供安装与服务管理，[Windows](windows/README.md)由 Tauri 2 外壳接入本机宿主。
+- [跨语言契约](../contracts)生成各端绑定，[Windows / VPS 共享前端](../web)生成一份网页产物，随两个平台的宿主交付。
+
+## 历史验证索引
+
+以下 P1–P3 记录在隔离工作区得到的结果，保留其测试条件、原始结果和缺口。命令和模块名只适用于当时的[源码快照](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/README.md)；现行构建、验收与单包安装请从上面的各平台入口进入。
 
 ## P3 平台宿主
 
-[施工关口](../docs/dev/IMPLEMENTATION_PLAN.md#p3-让三个家独立运行) · [隔离边界](../docs/dev/DECISIONS.md#240-三端宿主与平台入口只在隔离候选接合2026-12-28)。**进行中，不是三个平台均已通过。** 以下均使用临时样本，不把 P1 的模拟器或 WSL 结果转记为当前实现的运行证据。
+[原隔离范围](../docs/dev/DECISIONS.md#240-三端宿主与平台入口只在隔离候选接合2026-12-28)。当时各平台均使用临时样本，下面的结果不计作当前版本真实设备联合验收。
 
 | 责任与实际入口 | 已核对 | 仍缺 |
 |---|---|---|

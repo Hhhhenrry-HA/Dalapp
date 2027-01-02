@@ -13,8 +13,263 @@ use crate::{
     digest,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+
+/// A reviewed resource with the stable identity and owner-visible label.
+#[derive(Serialize)]
+pub struct ReviewSummaryResource {
+    pub id: String,
+    pub revision: i64,
+    pub name: String,
+    pub kind: Kind,
+    pub shared: bool,
+}
+
+/// Rust has already validated the approval preview; clients only render it.
+#[derive(Serialize)]
+pub struct ReviewSummary {
+    pub tool: String,
+    pub change: Option<super::proposals::ReviewedChange>,
+    pub resources: Vec<ReviewSummaryResource>,
+    pub detail: ReviewDetail,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ReviewedProject {
+    pub id: String,
+    pub name: String,
+    pub shared: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ReviewedDevice {
+    pub account: String,
+    pub package: String,
+    pub version: String,
+    pub entry: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewedPart {
+    Text { bytes: usize },
+    File { version: FileVersion },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedTransfer {
+    Upload,
+    Download,
+    WriteDownload,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewDetail {
+    Import {
+        project: String,
+        path: String,
+        file: reader::ReviewedAttachment,
+    },
+    Write {
+        project: ReviewedProject,
+        path: String,
+        previous: Option<FileVersion>,
+        proposed_bytes: Option<usize>,
+        inline_preview: bool,
+        omitted_reason: Option<String>,
+    },
+    Delete {
+        project: ReviewedProject,
+        path: String,
+        target: FileVersion,
+    },
+    Delivery {
+        audience: Audience,
+        parts: Vec<ReviewedPart>,
+        total_bytes: usize,
+        inline_preview: bool,
+    },
+    Office {
+        project: String,
+        path: String,
+        service: String,
+        format: String,
+        preview: bool,
+        previous: Option<FileVersion>,
+        source: Option<FileVersion>,
+    },
+    Speech {
+        path: String,
+        text: String,
+        options: Vec<String>,
+    },
+    Generate {
+        project: String,
+        path: String,
+        scene: Option<super::portraits::ReviewedScene>,
+        references: Vec<super::references::ReviewedReference>,
+        service: String,
+        preview: bool,
+        previous: Option<FileVersion>,
+        prompt: Option<String>,
+        options: Option<String>,
+    },
+    Shell {
+        review: shell::ShellReview,
+    },
+    Command {
+        project: String,
+        service: String,
+        has_input: bool,
+        source: Option<FileVersion>,
+        arguments_count: usize,
+    },
+    Mcp {
+        remote: String,
+        device: Option<ReviewedDevice>,
+    },
+    Browser {
+        page: Option<String>,
+        url: Option<String>,
+        interactive: bool,
+        incognito: bool,
+        private_network: bool,
+        transfer: Option<ReviewedTransfer>,
+        path: Option<String>,
+        source: Option<String>,
+        options: Option<String>,
+    },
+    Fetch {
+        urls: Vec<String>,
+    },
+    Query {
+        service: String,
+        query: String,
+        max_results: Option<usize>,
+    },
+    Other {
+        previous: Option<FileVersion>,
+        source: Option<FileVersion>,
+    },
+}
+
+impl ReviewDetail {
+    fn labels_visible(&self) -> bool {
+        use super::review_text::{command, label};
+        match self {
+            Self::Shell { review } => match review {
+                shell::ShellReview::Launch { account, command: line, .. } => label(account) && command(line),
+                shell::ShellReview::Stop { account, command_id } => label(account) && label(command_id),
+            },
+            Self::Write { project, path, .. } | Self::Delete { project, path, .. } => label(&project.name) && label(path),
+            Self::Import { path, .. } | Self::Speech { path, .. } | Self::Office { path, .. } => label(path),
+            Self::Browser { path, .. } => path.as_deref().is_none_or(label),
+            Self::Mcp { remote, device } => label(remote) && device.as_ref().is_none_or(|d| {
+                [&d.account, &d.package, &d.version, &d.entry].into_iter().all(|s| label(s))
+            }),
+            Self::Generate { path, references, scene, .. } => label(path)
+                && references.iter().all(|r| label(&r.name))
+                && scene.as_ref().is_none_or(|s| s.people.iter().all(|p| label(&p.name))),
+            Self::Delivery { parts, .. } => parts.iter().all(|p| match p {
+                ReviewedPart::File { version } => label(&version.path),
+                ReviewedPart::Text { .. } => true,
+            }),
+            Self::Command { .. } | Self::Fetch { .. } | Self::Query { .. } | Self::Other { .. } => true,
+        }
+    }
+}
+
+fn remaining_options(input: &Value, shown: &[&str]) -> Result<Option<String>> {
+    let mut options = input.as_object().ok_or(Error::Invalid)?.clone();
+    for key in shown {
+        options.remove(*key);
+    }
+    Ok((!options.is_empty()).then(|| Value::Object(options).to_string()))
+}
+
+fn preview_text(value: &Value) -> Result<String> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        Value::Number(_) | Value::Bool(_) | Value::Null => Ok(value.to_string()),
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// The stored text a small write would replace.
+#[derive(Serialize)]
+pub struct TextVersion {
+    revision: i64,
+    text: String,
+}
+
+/// A small text write the owner can read in full before allowing it.
+#[derive(Serialize)]
+pub struct WritePreview {
+    project: String,
+    shared: bool,
+    path: String,
+    before: Option<TextVersion>,
+    after: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LargeReason {
+    TooLarge,
+    NonText,
+}
+
+/// The sealed version a large write would replace, fetched by digest.
+#[derive(Serialize)]
+pub struct PreviousFile {
+    pub id: String,
+    revision: i64,
+    size: usize,
+    kind: String,
+    sha256: String,
+}
+
+/// A write too large or binary for inline text; both sides are read by digest.
+#[derive(Serialize)]
+pub struct LargeWrite {
+    project: String,
+    shared: bool,
+    path: String,
+    pub previous: Option<PreviousFile>,
+    after_bytes: usize,
+    pub after_sha256: String,
+    reason: LargeReason,
+}
+
+/// Where a reply file part is stored.
+#[derive(Serialize, Deserialize)]
+pub struct PartFile {
+    pub id: String,
+    pub project: String,
+    pub path: String,
+    pub revision: i64,
+}
+
+/// One reply part, identified by its position and digest.
+#[derive(Serialize, Deserialize)]
+pub struct MediaPart {
+    pub position: usize,
+    pub kind: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub file: Option<PartFile>,
+}
+
+/// A reply that cannot be shown inline; approval binds to `parts_sha256`.
+#[derive(Serialize)]
+pub struct MediaPreview {
+    parts: Vec<MediaPart>,
+    total_bytes: usize,
+    pub parts_sha256: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -377,7 +632,7 @@ pub(crate) fn vision_evidence(call: &ToolCall) -> bool {
 }
 const MAX_PREVIEW: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteSide {
     Before,
@@ -427,7 +682,7 @@ impl Resources<'_> {
 
     /// Owner projection for one pending local text write. Never replace a large or
     /// non-text base with an empty/partial preview that could be approved as new.
-    pub fn inspect_write(&self, view: &Review) -> Result<Option<Value>> {
+    pub fn inspect_write(&self, view: &Review) -> Result<Option<WritePreview>> {
         if view.call.name != FILE_WRITE && view.call.name != FILE_EDIT {
             return Ok(None);
         }
@@ -476,14 +731,20 @@ impl Resources<'_> {
             let Ok(original) = String::from_utf8(file.bytes) else {
                 return Ok(None);
             };
-            Some(json!({"revision":old.revision,"text":original}))
+            Some(TextVersion {
+                revision: old.revision,
+                text: original,
+            })
         } else {
             None
         };
-        Ok(Some(
-            json!({"project":grant.item.name,"shared":grant.item.owner.is_none(),
-            "path":destination.path,"before":before,"after":text}),
-        ))
+        Ok(Some(WritePreview {
+            project: grant.item.name,
+            shared: grant.item.owner.is_none(),
+            path: destination.path,
+            before,
+            after: text,
+        }))
     }
 
     fn resolve_write(
@@ -532,7 +793,7 @@ impl Resources<'_> {
     /// inline as <=64 KiB plain text (either >64 KiB or replacing non-UTF-8 bytes).
     /// Returns exact destination metadata and content digests for chunked inspection
     /// and hash-pinned dedicated approval (`approve_large_write`).
-    pub fn inspect_large_write(&self, view: &Review) -> Result<Option<Value>> {
+    pub fn inspect_large_write(&self, view: &Review) -> Result<Option<LargeWrite>> {
         let state = self.home.state()?;
         let db = &state.db;
         let Some((grant, write)) = self.resolve_write(db, view)? else {
@@ -552,25 +813,27 @@ impl Resources<'_> {
         if !too_large && !prev_non_text {
             return Ok(None);
         }
-        let reason = if too_large { "too_large" } else { "non_text" };
-        let previous = view.previous.as_ref().map(|old| {
-            json!({
-                "id": old.id,
-                "revision": old.revision,
-                "size": old.size,
-                "kind": old.kind,
-                "sha256": old.digest,
-            })
+        let reason = if too_large {
+            LargeReason::TooLarge
+        } else {
+            LargeReason::NonText
+        };
+        let previous = view.previous.as_ref().map(|old| PreviousFile {
+            id: old.id.clone(),
+            revision: old.revision,
+            size: old.size,
+            kind: old.kind.clone(),
+            sha256: old.digest.clone(),
         });
-        Ok(Some(json!({
-            "project": grant.item.name,
-            "shared": grant.item.owner.is_none(),
-            "path": write.destination.path,
-            "previous": previous,
-            "after_bytes": write.text.len(),
-            "after_sha256": digest(write.text.as_bytes()),
-            "reason": reason,
-        })))
+        Ok(Some(LargeWrite {
+            project: grant.item.name,
+            shared: grant.item.owner.is_none(),
+            path: write.destination.path,
+            previous,
+            after_bytes: write.text.len(),
+            after_sha256: digest(write.text.as_bytes()),
+            reason,
+        }))
     }
 
     /// Read a verified chunk (`<= 64 KiB`) of the original (`Before`) or proposed
@@ -606,7 +869,7 @@ impl Resources<'_> {
 
     /// Structured preview of every scoped delivery and private media. Small
     /// private text replies use the inline projection instead.
-    pub fn inspect_media(&self, view: &Review) -> Result<Option<Value>> {
+    pub fn inspect_media(&self, view: &Review) -> Result<Option<MediaPreview>> {
         if view.call.name != RELEASE_REPLY {
             return Ok(None);
         }
@@ -628,12 +891,13 @@ impl Resources<'_> {
                     let hash = digest(text.as_bytes());
                     total_bytes = total_bytes.saturating_add(text.len());
                     commit_input.push_str(&format!("t:{position}:{}:{hash};", text.len()));
-                    items.push(json!({
-                        "position": position,
-                        "kind": "text",
-                        "bytes": text.len(),
-                        "sha256": hash,
-                    }));
+                    items.push(MediaPart {
+                        position,
+                        kind: "text".to_owned(),
+                        bytes: text.len(),
+                        sha256: hash,
+                        file: None,
+                    });
                 }
                 Part::File(v) => {
                     total_bytes = total_bytes.saturating_add(v.size);
@@ -644,27 +908,29 @@ impl Resources<'_> {
                         "f:{position}:{}:{}:{}:{};",
                         v.id, v.kind, v.size, v.digest
                     ));
-                    items.push(json!({
-                        "position": position,
-                        "kind": v.kind,
-                        "id": v.id,
-                        "project": v.project,
-                        "path": v.path,
-                        "revision": v.revision,
-                        "bytes": v.size,
-                        "sha256": v.digest,
-                    }));
+                    items.push(MediaPart {
+                        position,
+                        kind: v.kind.clone(),
+                        bytes: v.size,
+                        sha256: v.digest.clone(),
+                        file: Some(PartFile {
+                            id: v.id.clone(),
+                            project: v.project.clone(),
+                            path: v.path.clone(),
+                            revision: v.revision,
+                        }),
+                    });
                 }
             }
         }
         if audience == Audience::Private && text_only && total_bytes <= MAX_PREVIEW {
             return Ok(None);
         }
-        Ok(Some(json!({
-            "parts": items,
-            "total_bytes": total_bytes,
-            "parts_sha256": digest(commit_input.as_bytes()),
-        })))
+        Ok(Some(MediaPreview {
+            parts: items,
+            total_bytes,
+            parts_sha256: digest(commit_input.as_bytes()),
+        }))
     }
 
     /// Read a verified chunk (`<= 64 KiB`) of any part of a pending reply
@@ -701,10 +967,59 @@ impl Resources<'_> {
         Ok(bytes[offset..end].to_vec())
     }
 
+    /// Validate whole documents, not independent chunks: a CRLF or a UTF-8
+    /// sequence can straddle their boundary. Only read authorized versions.
+    pub fn reviewable(&self, view: &Review, summary: &ReviewSummary, forwarded: Option<&str>) -> Result<bool> {
+        use super::review_text::{body, json, label};
+        if !forwarded.is_none_or(body) || !label(&summary.tool)
+            || !summary.resources.iter().all(|item| label(&item.name))
+            || !summary.detail.labels_visible()
+            || !json(&view.call.arguments)
+            || !json(&serde_json::to_value(summary).map_err(|_| Error::Content)?) {
+            return Ok(false);
+        }
+        if !view.needs_content() {
+            return Ok(true);
+        }
+        let state = self.home.state()?;
+        let db = &state.db;
+        self.waiting(db, view)?;
+        let visible = |version: &FileVersion| -> Result<bool> {
+            if version.kind != "text" {
+                return Ok(true);
+            }
+            let file = files::load(db, &version.project, &version.id, None)?;
+            Ok(std::str::from_utf8(&file.bytes).is_ok_and(body))
+        };
+        if view.delivery() {
+            let parts = parse::<Release>(&view.call)?.parts;
+            if Some(delivery::check(db, &view.target, view.run, &parts)?) != view.audience {
+                return Err(Error::Stale);
+            }
+            for part in parts {
+                if let Part::File(version) = part && !visible(&version)? {
+                    return Ok(false);
+                }
+            }
+        } else if let Some((_, write)) = self.resolve_write(db, view)? {
+            if !body(&write.text) {
+                return Ok(false);
+            }
+            if let Some(old) = &view.previous {
+                let file = files::load(db, &old.project, &old.id, None)?;
+                return Ok(match std::str::from_utf8(&file.bytes) {
+                    Ok(text) => body(text),
+                    Err(_) => old.kind != "text",
+                });
+            }
+        }
+        Ok(true)
+    }
+
     /// Verified structured summary for any waiting operation, including large or
     /// non-text writes, deletes, binary/large replies, office renders, commands,
     /// and external service calls. Never fabricates or truncates a text diff.
-    pub fn inspect_summary(&self, view: &Review) -> Result<Value> {
+    pub fn inspect_summary(&self, view: &Review) -> Result<ReviewSummary> {
         let state = self.home.state()?;
         let db = &state.db;
         self.waiting(db, view)?;
@@ -717,20 +1032,28 @@ impl Resources<'_> {
         let resources: Vec<_> = view
             .resources
             .iter()
-            .map(|r| {
-                json!({
-                    "id": r.id,
-                    "revision": r.revision,
-                    "name": r.name,
-                    "kind": r.kind,
-                    "shared": r.owner.is_none(),
-                })
+            .map(|r| ReviewSummaryResource {
+                id: r.id.clone(),
+                revision: r.revision,
+                name: r.name.clone(),
+                kind: r.kind,
+                shared: r.owner.is_none(),
             })
             .collect();
+        let args = &view.call.arguments;
+        let project = |item: &super::Item| ReviewedProject {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            shared: item.owner.is_none(),
+        };
         let detail = match view.call.name.as_str() {
             reader::IMPORT => {
                 let copy: Import = parse(&view.call)?;
-                json!({"project":copy.destination.project,"path":copy.destination.path,"file":reader::metadata(db,view.run,&copy.id)?})
+                ReviewDetail::Import {
+                    project: copy.destination.project,
+                    path: copy.destination.path,
+                    file: reader::metadata(db, view.run, &copy.id)?,
+                }
             }
             FILE_WRITE | FILE_EDIT => {
                 let (dest, proposed_bytes) = if view.call.name == FILE_WRITE {
@@ -783,14 +1106,14 @@ impl Resources<'_> {
                     } else {
                         None
                     };
-                json!({
-                    "project": {"id": grant.item.id, "name": grant.item.name, "shared": grant.item.owner.is_none()},
-                    "path": dest.path,
-                    "previous": view.previous,
-                    "proposed_bytes": proposed_bytes,
-                    "inline_preview": omitted_reason.is_none(),
-                    "omitted_reason": omitted_reason,
-                })
+                ReviewDetail::Write {
+                    project: project(&grant.item),
+                    path: dest.path,
+                    previous: view.previous.clone(),
+                    proposed_bytes,
+                    inline_preview: omitted_reason.is_none(),
+                    omitted_reason: omitted_reason.map(str::to_owned),
+                }
             }
             "file_delete" => {
                 let e: Erase = parse(&view.call)?;
@@ -800,11 +1123,11 @@ impl Resources<'_> {
                 }
                 let grant =
                     access::permit(db, &view.target, view.run, &e.project, Kind::Project, true)?;
-                json!({
-                    "project": {"id": grant.item.id, "name": grant.item.name, "shared": grant.item.owner.is_none()},
-                    "path": e.path,
-                    "target": view.previous,
-                })
+                ReviewDetail::Delete {
+                    project: project(&grant.item),
+                    path: e.path,
+                    target: base.clone(),
+                }
             }
             RELEASE_REPLY => {
                 let parts = parse::<Release>(&view.call)?.parts;
@@ -819,14 +1142,14 @@ impl Resources<'_> {
                     .map(|p| match p {
                         Part::Text(t) => {
                             total_bytes = total_bytes.saturating_add(t.len());
-                            json!({"kind": "text", "bytes": t.len()})
+                            ReviewedPart::Text { bytes: t.len() }
                         }
                         Part::File(v) => {
                             total_bytes = total_bytes.saturating_add(v.size);
                             if v.kind != "text" {
                                 text_only = false;
                             }
-                            json!({"kind": "file", "version": v})
+                            ReviewedPart::File { version: v.clone() }
                         }
                     })
                     .collect();
@@ -834,48 +1157,84 @@ impl Resources<'_> {
                     && audience == Audience::Private
                     && text_only
                     && total_bytes <= MAX_PREVIEW;
-                json!({
-                    "audience": audience,
-                    "parts": items,
-                    "total_bytes": total_bytes,
-                    "inline_preview": inline_preview,
-                })
+                ReviewDetail::Delivery {
+                    audience,
+                    parts: items,
+                    total_bytes,
+                    inline_preview,
+                }
             }
             "render_office" => {
                 let o: Office = parse(&view.call)?;
-                json!({
-                    "project": o.destination.project,
-                    "path": o.destination.path,
-                    "service": o.service,
-                    "format": o.format,
-                    "preview": o.preview,
-                    "previous": view.previous,
-                    "source": view.source,
-                })
+                ReviewDetail::Office {
+                    project: o.destination.project,
+                    path: o.destination.path,
+                    service: o.service,
+                    format: o.format,
+                    preview: o.preview,
+                    previous: view.previous.clone(),
+                    source: view.source.clone(),
+                }
             }
-            "generate_speech" => view.call.arguments.clone(),
+            "generate_speech" => ReviewDetail::Speech {
+                path: args["destination"]["path"]
+                    .as_str()
+                    .ok_or(Error::Invalid)?
+                    .to_owned(),
+                text: args["text"].as_str().ok_or(Error::Invalid)?.to_owned(),
+                options: ["speed", "instructions", "format"]
+                    .into_iter()
+                    .filter_map(|key| args.get(key))
+                    .map(preview_text)
+                    .collect::<Result<_>>()?,
+            },
             "generate_image" | "generate_audio" | "generate_video" => {
                 let g: Generate = parse(&view.call)?;
-                json!({
-                    "project": g.destination.project,
-                    "path": g.destination.path,
-                    "scene":view.scene.as_ref().map(super::portraits::Scene::summary),
-                    "references":view.references.iter().map(super::references::Source::summary).collect::<Vec<_>>(),
-                    "service": g.service,
-                    "preview": g.preview,
-                    "previous": view.previous,
-                })
+                let (prompt, options) = if view.call.name == "generate_image" {
+                    (
+                        Some(g.spec["prompt"].as_str().ok_or(Error::Invalid)?.to_owned()),
+                        remaining_options(
+                            &g.spec,
+                            &[
+                                "prompt",
+                                "use_recent_images",
+                                "reference_names",
+                                "depicted",
+                                "portrait_mode",
+                            ],
+                        )?,
+                    )
+                } else {
+                    (None, None)
+                };
+                ReviewDetail::Generate {
+                    project: g.destination.project,
+                    path: g.destination.path,
+                    scene: view.scene.as_ref().map(super::portraits::Scene::summary),
+                    references: view
+                        .references
+                        .iter()
+                        .map(super::references::Source::summary)
+                        .collect(),
+                    service: g.service,
+                    preview: g.preview,
+                    previous: view.previous.clone(),
+                    prompt,
+                    options,
+                }
             }
-            shell::START | shell::STOP => view.call.arguments.clone(),
+            shell::START | shell::STOP => ReviewDetail::Shell {
+                review: shell::Action::parse(&view.call)?.review(&view.resources)?,
+            },
             "command" => {
                 let c: Command = parse(&view.call)?;
-                json!({
-                    "project": c.project,
-                    "service": c.service,
-                    "has_input": view.source.is_some(),
-                    "source": view.source,
-                    "arguments_count": c.arguments.len(),
-                })
+                ReviewDetail::Command {
+                    project: c.project,
+                    service: c.service,
+                    has_input: view.source.is_some(),
+                    source: view.source.clone(),
+                    arguments_count: c.arguments.len(),
+                }
             }
             _ if view.remote_tool.is_some() => {
                 let service = view
@@ -883,17 +1242,66 @@ impl Resources<'_> {
                     .iter()
                     .find(|v| v.kind == Kind::Mcp)
                     .ok_or(Error::Stale)?;
-                json!({"remote":view.remote_tool,"device":self.host.mcp_destination(service)})
+                ReviewDetail::Mcp {
+                    remote: view.remote_tool.clone().ok_or(Error::Stale)?,
+                    device: self.host.mcp_destination(service)?,
+                }
             }
-            "web_fetch" => view.call.arguments.clone(),
+            "web_fetch" => {
+                let fetch: super::web::Fetch = parse(&view.call)?;
+                ReviewDetail::Fetch {
+                    urls: fetch.review_urls(),
+                }
+            }
             "web_search" | "retrieve" => {
                 let q: Query = parse(&view.call)?;
-                json!({"service": q.service, "query": q.query,"max_results":q.max_results})
+                ReviewDetail::Query {
+                    service: q.service,
+                    query: q.query,
+                    max_results: q.max_results,
+                }
             }
-            _ => json!({
-                "previous": view.previous,
-                "source": view.source,
-            }),
+            name if name.starts_with("browser_") => {
+                let transfer = if name == "browser_files" {
+                    Some(match args["action"].as_str() {
+                        Some("upload") => ReviewedTransfer::Upload,
+                        Some("download") if args.get("destination").is_some() => {
+                            ReviewedTransfer::WriteDownload
+                        }
+                        Some("download") => ReviewedTransfer::Download,
+                        _ => return Err(Error::Invalid),
+                    })
+                } else {
+                    None
+                };
+                ReviewDetail::Browser {
+                    page: args.get("page").map(preview_text).transpose()?,
+                    url: args.get("url").map(preview_text).transpose()?,
+                    interactive: args["mode"] == "interactive",
+                    incognito: args["mode"] == "incognito",
+                    private_network: args["privateNetwork"] == true,
+                    transfer,
+                    path: args
+                        .get("destination")
+                        .and_then(Value::as_object)
+                        .map(|d| {
+                            d.get("path")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .ok_or(Error::Invalid)
+                        })
+                        .transpose()?,
+                    source: args.get("source").map(preview_text).transpose()?,
+                    options: remaining_options(
+                        args,
+                        &["page", "url", "privateNetwork", "source", "destination"],
+                    )?,
+                }
+            }
+            _ => ReviewDetail::Other {
+                previous: view.previous.clone(),
+                source: view.source.clone(),
+            },
         };
         let change = if let Some(proposal) = &view.proposal {
             proposal.recheck(db, &view.target)?;
@@ -901,12 +1309,12 @@ impl Resources<'_> {
         } else {
             None
         };
-        Ok(json!({
-            "tool": view.call.name,
-            "change":change,
-            "resources": resources,
-            "detail": detail,
-        }))
+        Ok(ReviewSummary {
+            tool: view.call.name.clone(),
+            change,
+            resources,
+            detail,
+        })
     }
 
     fn work(&self, call: &ToolCall, run: i64) -> Result<Work> {

@@ -10,7 +10,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
-/** Disposable observer, outside both app processes. No screen text in the result. */
+/** Disposable observer outside the installed app. No screen text in the result. */
 public final class HomeProbe extends Instrumentation {
     private Bundle args;
 
@@ -21,10 +21,7 @@ public final class HomeProbe extends Instrumentation {
     }
 
     @Override public void onStart() {
-        String app = args.getString("app");
-        if (!"com.henry.dalapp".equals(app) && !"com.henry.dalapp.localcandidate".equals(app)) {
-            throw new IllegalArgumentException();
-        }
+        String app = "com.henry.dalapp";
         UiAutomation ui = getUiAutomation();
         String command = "am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "
                 + app + "/com.henry.dalapp.MainActivity";

@@ -2,8 +2,6 @@ package com.henry.dalapp.mobile
 
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.storage.CompressionPreference
-import com.henry.dalapp.storage.Delivery
-import com.henry.dalapp.storage.Letter
 import com.henry.dalapp.storage.PrivateChat
 import com.henry.dalapp.storage.TurnRef
 import com.henry.dalapp.feature.providers.ProvidersViewModel
@@ -30,6 +28,11 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+
+// Fixtures also inspect external provider traffic and archived wire samples.
+internal fun JsonObject.string(key: String) = getValue(key).jsonPrimitive.content
+internal fun JsonObject.number(key: String) = getValue(key).jsonPrimitive.long
+internal fun JsonObject.flag(key: String) = getValue(key).jsonPrimitive.boolean
 
 internal abstract class ResidentFixture {
     @get:Rule val folder = TemporaryFolder()

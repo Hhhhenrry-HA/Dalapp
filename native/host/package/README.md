@@ -1,6 +1,6 @@
 # Windows x64 宿主离线镜像自检（P3 / W02 片段）
 
-此入口从当前 Rust 源码和 `Cargo.lock` 创建一个独立 Release 镜像，并用镜像中的 EXE 实际自检。镜像只有 `dalapp-host.exe`，不是安装包，也不会注册、设置自启或接入更新。构建机需要工具链；镜像中的宿主不需要 Java、PowerShell、Rust、MSVC 或其他开发工具 PATH。
+**历史验证。** 下文使用当次[离线镜像和自检脚本](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/host/package)。当前桌面安装、更新和运行见[Windows 入口](../../windows/README.md)，不使用下列独立镜像。
 
 ## 复验
 
@@ -26,7 +26,7 @@ $pf86 = ${env:ProgramFiles(x86)}
 
 ## 核对边界
 
-参照 Kotlin [windowsImage/windowsImageTest](../../../server/build.gradle.kts#L86-L117) 与 [WindowsImageSmoke](../../../server/src/test/kotlin/com/henry/dalapp/server/WindowsImageSmoke.kt)：保留镜像目录启动、受限环境、隔离数据、第二个宿主拒绝、重开身份和有界关停；Rust 不打包 JRE，且额外验证新建联系人、独立导出及物理写锁。这里的 PowerShell 是自检驱动，不是宿主运行时依赖。只在一台已有开发工具、但宿主子进程 PATH 已清空至 System32 的机器验证；不是在无开发环境的干净 Windows 用户/虚机安装，不覆盖登录重启、自启、手动启动已安装宿主、窗口、注册、卸载、更新或其他 P3 平台接管项，**不标记 [W02](../../../docs/dev/WINDOWS_DESIGN.md#L94) 完成**。
+参照 Kotlin [windowsImage/windowsImageTest](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/build.gradle.kts#L86-L117) 与 [WindowsImageSmoke](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/test/kotlin/com/henry/dalapp/server/WindowsImageSmoke.kt)：保留镜像目录启动、受限环境、隔离数据、第二个宿主拒绝、重开身份和有界关停；Rust 不打包 JRE，且额外验证新建联系人、独立导出及物理写锁。这里的 PowerShell 是自检驱动，不是宿主运行时依赖。只在一台已有开发工具、但宿主子进程 PATH 已清空至 System32 的机器验证；不是在无开发环境的干净 Windows 用户/虚机安装，不覆盖登录重启、自启、手动启动已安装宿主、窗口、注册、卸载、更新或其他 P3 平台接管项，**不标记 [W02](../../../docs/dev/WINDOWS_DESIGN.md#验收) 完成**。
 
 ## 本机复验记录
 
@@ -37,7 +37,7 @@ $pf86 = ${env:ProgramFiles(x86)}
 
 - 最初在 `request` 标准输入超时；先写请求再挂本次客户端的两路读取后，四工作线程下曾通过。本轮改动后同样上限先通过了一次，随后新快照再次遇到 `request stdin timed out`。**读写次序不足以彻底隔离常驻读任务。** 用两个无窗口临时进程读到 EOF 再回显、仅给驱动两个共享工作线程作对照：常驻进程两路 `ReadToEndAsync` 占住工作线程，客户端 2 秒内未完成写入，线程池有 1 项排队；同样输入改用[独立线程同步排空各管道](windows-image.ps1#L41-L47)，2 秒内完成，无排队项，输出与错误流均收到原字节。这能复现线程饥饿，不足以还原四线程那次的全部调度。修复不调整宿主、不延长等待、不重发。
 
-- 修复后分别把自检驱动的共享工作线程上限设为 **2、4**（最小线程 2），各从新源码快照跑完整镜像自检，**2/2 通过**。两份独立构建的源码及 EXE 摘要相同。运行产物位于[两线程镜像](../../target/w02-image-fd7d78ebeae349e1bb3165c57c132141/dalapp-host.exe)与[四线程镜像](../../target/w02-image-e49fa2a8f2e3446b8cfa079d9d1dbd7a/dalapp-host.exe)，不纳入源码交付。
+- 修复后分别把自检驱动的共享工作线程上限设为 **2、4**（最小线程 2），各从新源码快照跑完整镜像自检，**2/2 通过**。两份独立构建的源码及 EXE 摘要相同。运行产物位于`../../target/w02-image-fd7d78ebeae349e1bb3165c57c132141/dalapp-host.exe` 与 `../../target/w02-image-e49fa2a8f2e3446b8cfa079d9d1dbd7a/dalapp-host.exe`，不纳入源码交付。
 
 | 本次摘要 | SHA-256 |
 |---|---|

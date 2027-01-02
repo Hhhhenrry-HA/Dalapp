@@ -225,8 +225,8 @@ pub trait ResourceHost: Sync {
     fn group_mcp(&self, _service: &Item) -> bool {
         false
     }
-    fn mcp_destination(&self, _service: &Item) -> Option<Value> {
-        None
+    fn mcp_destination(&self, _service: &Item) -> Result<Option<super::ReviewedDevice>> {
+        Ok(None)
     }
     /// Locally observed size, never a substitute for discovery on a new run.
     fn known_mcp(&self, _service: &Item) -> Result<Option<super::McpCost>> {

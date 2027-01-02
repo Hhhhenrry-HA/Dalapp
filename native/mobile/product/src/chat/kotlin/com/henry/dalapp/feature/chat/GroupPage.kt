@@ -101,8 +101,8 @@ internal fun GroupPage(
             }
         }, editable = !busy, remoteSelected = invitation != null, remoteChoices = {
             invitation?.let { chosen ->
-                Text(chosen.host.string("id"), style = MaterialTheme.typography.titleSmall)
-                chosen.members.forEach { Text(it.string("name")) }
+                Text(chosen.host.id, style = MaterialTheme.typography.titleSmall)
+                chosen.members.forEach { Text(it.name) }
                 Text(stringResource(R.string.remote_members_share))
                 TextButton({ invitation = null }, enabled = !busy) { Text(stringResource(R.string.remote_members_reset)) }
             }

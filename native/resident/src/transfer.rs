@@ -3,12 +3,12 @@
 use crate::Core;
 use dalapp_kernel::{
     Error, Result,
-    resources::{ImportTarget, MAX_INPUT_BYTES},
+    resources::{FileVersion, ImportTarget, MAX_INPUT_BYTES},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-#[derive(Deserialize, PartialEq)]
+#[derive(serde::Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
     id: String,
@@ -17,7 +17,7 @@ pub struct Delivery {
     digest: String,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Block {
     transfer: Delivery,
@@ -25,9 +25,44 @@ pub struct Block {
     bytes: Vec<u8>,
 }
 
+impl Block {
+    pub fn new(
+        id: String,
+        choice: ImportTarget,
+        file: &FileVersion,
+        offset: usize,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            transfer: Delivery {
+                id,
+                choice,
+                size: file.size,
+                digest: file.digest.clone(),
+            },
+            offset,
+            bytes,
+        }
+    }
+}
+
 pub(super) struct Incoming {
     transfer: Delivery,
     data: Vec<u8>,
+}
+
+/// The receiver either accepted a prefix or committed the verified file.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ReceiveReceipt {
+    Complete { file: FileVersion },
+    Continued { offset: usize },
+}
+
+impl ReceiveReceipt {
+    fn value(self) -> Result<Value> {
+        serde_json::to_value(self).map_err(|_| Error::Content)
+    }
 }
 
 impl Core {
@@ -61,12 +96,20 @@ impl Core {
         let file = slot.as_mut().ok_or(Error::Stale)?;
         file.data.extend(bytes);
         if file.data.len() < file.transfer.size {
-            return Ok(json!({"offset":file.data.len()}));
+            return ReceiveReceipt::Continued {
+                offset: file.data.len(),
+            }
+            .value();
         }
         let file = slot.take().ok_or(Error::Stale)?;
         drop(slot);
-        Ok(
-            json!({"file":self.resources().receive(&file.transfer.choice,&file.data,&file.transfer.digest)?}),
-        )
+        ReceiveReceipt::Complete {
+            file: self.resources().receive(
+                &file.transfer.choice,
+                &file.data,
+                &file.transfer.digest,
+            )?,
+        }
+        .value()
     }
 }

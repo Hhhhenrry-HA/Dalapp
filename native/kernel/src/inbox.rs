@@ -28,7 +28,7 @@ pub struct Entry {
     position: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
     Pin { value: bool },
@@ -131,16 +131,16 @@ fn rows(home: &Home, state: &mut Inner) -> Result<Vec<Entry>> {
     Ok(rows)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
     pub text: String,
-    pub files: Vec<serde_json::Value>,
+    pub files: Vec<crate::chat::Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<GroupDraft>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GroupDraft {
     pub request: String,
@@ -148,7 +148,83 @@ pub struct GroupDraft {
     pub everyone: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupDraftEdit {
+    pub text: String,
+    pub files: Vec<crate::chat::Attachment>,
+    pub mentions: Vec<String>,
+    pub everyone: bool,
+}
+
+impl GroupDraft {
+    fn fresh(mentions: Vec<String>, everyone: bool) -> Result<Self> {
+        Ok(Self {
+            request: crate::unique()?,
+            mentions,
+            everyone,
+        })
+    }
+}
+
+impl Draft {
+    pub(crate) fn renew_group_request(&mut self) -> Result<()> {
+        let (mentions, everyone) = self.group.take()
+            .map(|group| (group.mentions, group.everyone))
+            .unwrap_or_default();
+        self.group = Some(GroupDraft::fresh(mentions, everyone)?);
+        Ok(())
+    }
+}
+
+fn load_draft(db: &rusqlite::Connection, address: &str) -> Result<Option<Draft>> {
+    let content: Option<String> = db
+        .query_row(
+            "SELECT content FROM drafts WHERE address=?",
+            [address],
+            |r| r.get(0),
+        )
+        .optional()?;
+    content
+        .map(|s| serde_json::from_str(&s).map_err(|_| Error::Content))
+        .transpose()
+}
+
 impl Home {
+    pub fn save_group_draft(
+        &self,
+        owner: &Credential,
+        address: &str,
+        prior: Option<Draft>,
+        edit: GroupDraftEdit,
+    ) -> Result<Option<Draft>> {
+        let mut state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        if !state.db.prepare_cached("SELECT 1 FROM ch_groups WHERE 'group:'||id=?")?.exists([address])? {
+            return Err(Error::Missing);
+        }
+        let db = state.device(self)?;
+        let current = load_draft(db, address)?;
+        if let Some(old) = &current
+            && let Some(group) = &old.group
+            && old.text == edit.text
+            && old.files == edit.files
+            && group.mentions == edit.mentions
+            && group.everyone == edit.everyone
+        {
+            return Ok(current);
+        }
+        if current != prior {
+            return Err(Error::Stale);
+        }
+        let draft = Draft {
+            text: edit.text,
+            files: edit.files,
+            group: Some(GroupDraft::fresh(edit.mentions, edit.everyone)?),
+        };
+        self.store_draft(db, address, draft)
+    }
+
     pub fn draft(
         &self,
         owner: &Credential,
@@ -162,33 +238,37 @@ impl Home {
         }
         crate::device::check_address(&state.db, address)?;
         let db = state.device(self)?;
-        if let Some(draft) = edit {
-            let old = crate::device::staged(db, address, Some(""), true)?;
-            if draft.text.is_empty()
-                && draft.files.is_empty()
-                && !draft
-                    .group
-                    .as_ref()
-                    .is_some_and(|g| g.everyone || !g.mentions.is_empty())
-            {
-                db.execute("DELETE FROM drafts WHERE address=?", [address])?;
-            } else {
-                let content = serde_json::to_string(&draft).map_err(|_| Error::Invalid)?;
-                db.execute("INSERT INTO drafts VALUES(?,?) ON CONFLICT(address) DO UPDATE SET content=excluded.content",params![address,content])?;
-            }
-            crate::device::release(self, db, old)?;
-            return Ok(None);
+        let Some(draft) = edit else {
+            return load_draft(db, address);
+        };
+        if address.starts_with("group:") || draft.group.is_some() {
+            return Err(Error::Invalid);
         }
-        let content: Option<String> = db
-            .query_row(
-                "SELECT content FROM drafts WHERE address=?",
-                [address],
-                |r| r.get(0),
-            )
-            .optional()?;
-        content
-            .map(|s| serde_json::from_str(&s).map_err(|_| Error::Content))
-            .transpose()
+        self.store_draft(db, address, draft)?;
+        Ok(None)
+    }
+
+    fn store_draft(
+        &self,
+        db: &rusqlite::Connection,
+        address: &str,
+        draft: Draft,
+    ) -> Result<Option<Draft>> {
+        if draft.files.iter().any(|file| !file.valid()) {
+            return Err(Error::Invalid);
+        }
+        let old = crate::device::staged(db, address, Some(""), true)?;
+        let empty = draft.text.is_empty()
+            && draft.files.is_empty()
+            && !draft.group.as_ref().is_some_and(|g| g.everyone || !g.mentions.is_empty());
+        if empty {
+            db.execute("DELETE FROM drafts WHERE address=?", [address])?;
+        } else {
+            let content = serde_json::to_string(&draft).map_err(|_| Error::Invalid)?;
+            db.execute("INSERT INTO drafts VALUES(?,?) ON CONFLICT(address) DO UPDATE SET content=excluded.content",params![address,content])?;
+        }
+        crate::device::release(self, db, old)?;
+        Ok((!empty).then_some(draft))
     }
 
     pub fn inbox(&self, owner: &Credential) -> Result<Vec<Entry>> {

@@ -77,12 +77,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.henry.dalapp.R
 import com.henry.dalapp.designsystem.R as DesignR
+import com.henry.dalapp.contract.resident.WireCode
+import com.henry.dalapp.contract.resident.WireEntryKey
+import com.henry.dalapp.contract.resident.WireFolderEntry
+import com.henry.dalapp.contract.resident.WireWorkspaceChoice
+import com.henry.dalapp.contract.resident.WireFolderListing
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonObject
 
 @Composable
 internal fun WorkspaceScreen(
@@ -93,9 +97,9 @@ internal fun WorkspaceScreen(
     onQuote: suspend (String) -> Unit,
     onAttach: suspend (Uri) -> Unit,
 ) {
-    var selected by remember(owner) { mutableStateOf<WorkspaceProject?>(null) }
+    var selected by remember(owner) { mutableStateOf<WireWorkspaceChoice?>(null) }
     var load by remember { mutableIntStateOf(0) }
-    val projects by produceState<Result<List<WorkspaceProject>>?>(null, owner, load) {
+    val projects by produceState<Result<List<WireWorkspaceChoice>>?>(null, owner, load) {
         value = null
         value = try {
             Result.success(resident.workspaceProjects(owner))
@@ -118,7 +122,7 @@ internal fun WorkspaceScreen(
                     }
                     else -> {
                         item { Text(stringResource(R.string.ws_choose)) }
-                        items(choices, key = { it.id }) { option ->
+                        items(choices, key = { it.space.project }) { option ->
                             TextButton({ selected = option }) {
                                 Text(option.name)
                                 if (!option.writable) Text(stringResource(R.string.ws_read_only), Modifier.padding(start = 8.dp))
@@ -130,7 +134,7 @@ internal fun WorkspaceScreen(
         }
         return
     }
-    key(project) {
+    key(resident, owner, project) {
         val binding = remember { WorkspaceBinding(resident, owner, project) }
         val leave = {
             if (selected != null) { selected = null; load++ } else onBack()
@@ -158,19 +162,19 @@ private fun WorkspaceContent(
     var refreshTick by remember { mutableIntStateOf(0) }
     var issue by remember { mutableStateOf<Int?>(null) }
     var form by remember { mutableStateOf<FileForm?>(null) }
-    var deletingTarget by remember { mutableStateOf<WorkspaceEntry?>(null) }
-    var pendingDeletion by remember { mutableStateOf<WorkspaceEntry?>(null) }
+    var deletingTarget by remember { mutableStateOf<WireFolderEntry?>(null) }
+    var pendingDeletion by remember { mutableStateOf<WireFolderEntry?>(null) }
     var deleting by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
-    var opening by remember { mutableStateOf<WorkspaceEntry?>(null) }
-    var opened by remember { mutableStateOf<Pair<WorkspaceEntry, String>?>(null) }
-    var preview by remember { mutableStateOf<WorkspaceEntry?>(null) }
-    var delivering by remember { mutableStateOf<WorkspaceEntry?>(null) }
-    var openExternal by remember { mutableStateOf<WorkspaceEntry?>(null) }
-    var destination by remember { mutableStateOf<JsonObject?>(null) }
+    var opening by remember { mutableStateOf<WireFolderEntry?>(null) }
+    var opened by remember { mutableStateOf<Pair<WireFolderEntry, String>?>(null) }
+    var preview by remember { mutableStateOf<WireFolderEntry?>(null) }
+    var delivering by remember { mutableStateOf<WireFolderEntry?>(null) }
+    var openExternal by remember { mutableStateOf<WireFolderEntry?>(null) }
+    var destination by remember { mutableStateOf<WireEntryKey?>(null) }
     val writable = binding.project.writable
     val listState = rememberLazyListState()
-    var listing by remember(currentDir, searchQuery, refreshTick) { mutableStateOf<WorkspaceListing?>(null) }
+    var listing by remember(currentDir, searchQuery, refreshTick) { mutableStateOf<WireFolderListing?>(null) }
     var loading by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(false) }
     var offset by remember(currentDir, searchQuery, refreshTick) { mutableIntStateOf(0) }
@@ -206,7 +210,18 @@ private fun WorkspaceContent(
         if (uri == null || dir == null) return@rememberLauncherForActivityResult
         importing = true
         perform(R.string.workspace_import_failed) {
-            val path = try { binding.import(context, dir, uri) } finally { importing = false }
+            val path = try {
+                binding.import(context, dir, uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                issue = when (e.bindingCode()) {
+                    WireCode.Budget.wireName -> R.string.owner_input_too_large
+                    WireCode.Stale.wireName, WireCode.Missing.wireName, WireCode.Denied.wireName -> R.string.workspace_import_changed
+                    else -> throw e
+                }
+                return@perform
+            } finally { importing = false }
             refreshTick++
             snackbar.showSnackbar(context.getString(R.string.ws_imported, path))
         }
@@ -250,8 +265,14 @@ private fun WorkspaceContent(
         }
     }
     BackHandler(onBack = ::back)
-    fun quoteAndLeave(entry: WorkspaceEntry) = perform(R.string.ws_changed) { onQuote(binding.quote(entry)) }
-    val attach: (Uri) -> Unit = { uri -> perform(R.string.ws_open_failed) { onAttach(uri) } }
+    fun quoteAndLeave(entry: WireFolderEntry) = perform(R.string.ws_changed) { onQuote(binding.quote(entry)) }
+    val attach: (Uri) -> Unit = { uri ->
+        scope.launch {
+            try { onAttach(uri) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { issue = e.attachmentIssue(R.string.ws_open_failed) }
+        }
+    }
     preview?.let { entry ->
         DocumentTextDialog(entry.name, { binding.original(entry) }) { preview = null }
     }
@@ -374,7 +395,7 @@ private fun WorkspaceContent(
                     }
                 }
                 else -> {
-                    items(entries, key = { it.key.string("id") }) { item ->
+                    items(entries, key = { it.key.id }) { item ->
                         val rel = item.path
                         val isDir = item.directory
                         val rowShape = RoundedCornerShape(16.dp)
@@ -476,8 +497,8 @@ private fun WorkspaceContent(
                                                 onClick = { showActions = false; form = FileForm(FileAction.Move, item) },
                                             )
                                             DropdownMenuItem(
-                                                text = { Text(stringResource(if (isDir && item.child_count > 0) R.string.ws_empty_first else R.string.ws_delete)) },
-                                                enabled = pendingDeletion == null && (!isDir || item.child_count == 0),
+                                                text = { Text(stringResource(if (item.empty_first) R.string.ws_empty_first else R.string.ws_delete)) },
+                                                enabled = pendingDeletion == null && !item.empty_first,
                                                 onClick = {
                                                     showActions = false
                                                     deletingTarget = item
@@ -489,8 +510,9 @@ private fun WorkspaceContent(
                             }
                         }
                     }
-                    if ((listing?.total ?: 0) > (listing?.entries?.size ?: 0)) item {
-                        TextButton({ offset = checkNotNull(listing).entries.size }, enabled = !loading) {
+                    val next = listing?.next
+                    if (next != null) item {
+                        TextButton({ offset = next }, enabled = !loading) {
                             Text(stringResource(R.string.ws_next))
                         }
                     }

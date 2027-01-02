@@ -4,9 +4,15 @@ import androidx.compose.runtime.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.henry.dalapp.contract.resident.WireMailChange
+import com.henry.dalapp.contract.resident.WireDeviceCommand
+import com.henry.dalapp.contract.resident.WireMailOperation
+import com.henry.dalapp.contract.resident.WireMailRoute
+import com.henry.dalapp.contract.resident.WireMailView
+import com.henry.dalapp.contract.resident.WirePeerOperation
+import com.henry.dalapp.contract.resident.WireMailDirectory
 import com.henry.dalapp.mobile.*
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 
 internal val LocalFriendMail = staticCompositionLocalOf<FriendMail> { error("No phone inbox") }
 
@@ -18,80 +24,54 @@ internal class FriendMail(
         private set
     var failed by mutableStateOf(false)
         private set
-    private var missing = emptyList<JsonObject>()
     private var generation by mutableIntStateOf(0)
     val refresh get() = generation
 
-    fun client(row: InboxRow, pageScope: CoroutineScope) = Vps(devices, checkNotNull(row.host), pageScope)
+    fun client(row: InboxRow, pageScope: CoroutineScope) = Vps(devices, checkNotNull(row.host).route(), pageScope)
 
-    suspend fun reload() {
-        val data = resident.deviceMcp("friends") { put("method", "list") }
-        rows = Json.decodeFromJsonElement(data.getValue("rows"))
-        missing = data.rows("missing")
-        failed = data.on("failed")
+    private suspend fun request(input: WireMailOperation) =
+        resident.device(WireDeviceCommand.Friends(input))
+
+    suspend fun reload(failures: Map<String, String> = emptyMap()): List<WireMailRoute> {
+        val data = WireMailDirectory.read(request(WireMailOperation.List(failures)))
+        rows = data.rows.map { InboxRow.remote(it) }
+        failed = data.failed
+        return data.routes
     }
 
-    suspend fun edit(address: String, method: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject {
-        val result = resident.deviceMcp("friends") {
-            put("method", method); put("address", address); fields()
-        }
-        if (method != "open") generation++
+    suspend fun open(address: String) = WireMailView.read(request(WireMailOperation.Open(address)))
+
+    suspend fun edit(address: String, change: WireMailChange): WireMailView {
+        val result = WireMailView.read(request(WireMailOperation.Edit(address, change)))
+        generation++
         return result
     }
 
     suspend fun resume() {
-        val paused = mutableSetOf<String>()
-        while (currentCoroutineContext().isActive) {
-            try {
-                reload()
-                // Only bootstrap confirmed 42 pairings without a roster, or
-                // finish an explicit contact edit. Never enumerate SSH logins.
-                for (host in missing) {
-                    val home = host.string("server")
-                    if (home in paused) continue
-                    val ui = Vps(devices, host, scope, interactive = false)
-                    val retryable = background {
-                        ui.checkPairedHost(host)
-                        ui.peer("friends")
-                    }
-                    if (!retryable) paused.add(home)
-                    reload()
+        val failures = mutableMapOf<String, String>()
+        try {
+            var routes = reload()
+            while (routes.isNotEmpty() && currentCoroutineContext().isActive) {
+                for (route in routes) {
+                    val ui = Vps(devices, route.host.route(), scope, interactive = false)
+                    try {
+                        ui.inspectHost()
+                        ui.peer(route.target?.let { WirePeerOperation.Conversation(it, viewed = false) }
+                            ?: WirePeerOperation.Friends)
+                        failures.remove(route.key)
+                    } catch (cancel: CancellationException) { throw cancel }
+                    catch (failure: Exception) { failures[route.key] = failure.bindingCode().orEmpty() }
+                    routes = reload(failures)
                 }
-                val waiting = rows.filter { (it.pending || it.initial) && it.key !in paused }
-                if (paused.isNotEmpty()) failed = true
-                if (waiting.isEmpty() && missing.all { it.string("server") in paused }) return
-                for (row in waiting.sortedByDescending { it.pending }) {
-                    val host = checkNotNull(row.host)
-                    val ui = Vps(devices, host, scope, interactive = false)
-                    val retryable = background {
-                        ui.checkPairedHost(host)
-                        ui.conversation(row, viewed = false)
-                    }
-                    if (!retryable) paused.add(row.key)
-                    reload()
-                }
-                if (paused.isNotEmpty()) failed = true
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { failed = true; return }
-            delay(6000)
-        }
-    }
-
-    private suspend fun background(action: suspend () -> Unit): Boolean {
-        try { action(); return true }
-        catch (cancel: CancellationException) { throw cancel }
-        catch (failure: Exception) {
-            // No connectivity indicators on the home tabs. Retry transient
-            // failures; a permanent local failure needs an explicit retry.
-            return failure.bindingCode() in setOf("connection", "busy", "BUSY", "stale", "CHANGED", "INACTIVE", "UNCONFIRMED")
-        }
+                if (routes.isNotEmpty()) delay(6000)
+            }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) { failed = true }
     }
 }
 
-internal suspend fun Vps.conversation(row: InboxRow, viewed: Boolean) = peer("conversation") {
-    put("target", checkNotNull(row.target))
-    put("viewed", viewed)
-}.jsonObject
+internal suspend fun Vps.conversation(row: InboxRow, viewed: Boolean) =
+    WireMailView.read(peer(WirePeerOperation.Conversation(checkNotNull(row.target), viewed)))
 
 @Composable
 internal fun rememberFriendMail(resident: AndroidResident, root: Boolean, retry: Int): FriendMail {

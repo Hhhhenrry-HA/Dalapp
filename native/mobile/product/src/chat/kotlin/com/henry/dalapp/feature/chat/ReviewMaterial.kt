@@ -48,23 +48,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
-private fun String.displayable() = none { char ->
-    (char.isISOControl() && char != '\n' && char != '\t' && char != '\r') ||
-        char in '\u202a'..'\u202e' || char in '\u2066'..'\u2069' ||
-        char == '\u200e' || char == '\u200f' || char == '\u061c'
-} && !replace("\r\n", "").contains('\r')
-
-internal fun String.destinationLabel() = displayable() && none {
-    it == '\u2028' || it == '\u2029' || it.category == CharCategory.FORMAT
-}
-
-internal fun String.checkedLabel() = also { require(destinationLabel() && !contains('\n') && !contains('\t')) }
-
 internal sealed interface Material {
     class Label(val resource: Int, vararg val args: Any) : Material
-    class Version(val file: JsonObject) : Material {
-        val name = file.string("path").checkedLabel()
-    }
+    class Version(val name: String, val revision: Long) : Material
     class Plain(val text: String) : Material
     class Comparison(val rows: List<ChangeLine>) : Material
     class Picture(val bitmap: android.graphics.Bitmap) : Material
@@ -76,7 +62,7 @@ internal sealed interface Material {
             is Label -> Text(stringResource(resource, *args), style = MaterialTheme.typography.titleMedium)
 
             is Version -> Text(
-                stringResource(R.string.resident_file_label, name, file.number("revision")),
+                stringResource(R.string.resident_file_label, name, revision),
                 style = MaterialTheme.typography.titleMedium
             )
 
@@ -106,7 +92,6 @@ internal sealed interface Material {
 }
 
 internal fun MutableList<Material>.plain(text: String) {
-    require(text.displayable())
     if (text.isEmpty()) add(Material.Label(R.string.resident_empty_file))
     var start = 0
     while (start < text.length) {

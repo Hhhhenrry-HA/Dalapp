@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireGroupPost
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.mobile.*
@@ -48,7 +49,7 @@ import kotlinx.serialization.json.*
 
 @Composable
 internal fun GroupTranscript(
-    events: List<GroupEvent>,
+    events: List<WireGroupPost>,
     binding: GroupBinding,
     room: Long,
     older: (() -> Unit)?,
@@ -65,7 +66,7 @@ internal fun GroupTranscript(
     val photoTargets = members.associate { it.id to it.labelIn(members) }
     val speech = com.henry.dalapp.speech.LocalAudio.current
     val quotes = remember(events) { distantGroupQuotes(events) }
-    val hasMessages = remember(events) { events.any { it.profile == null } }
+    val hasMessages = remember(events) { events.any { !it.profile } }
     LazyColumn(
         state = list,
         modifier = modifier.fillMaxWidth(),
@@ -74,7 +75,7 @@ internal fun GroupTranscript(
     ) {
         if (older != null) item("older") { TextButton(older) { Text(stringResource(R.string.resident_earlier)) } }
         items(events, key = { it.id }) { event ->
-            val snapshot = event.profile
+            val snapshot = event.profile_snapshot
             if (snapshot != null) {
                 val created = event.id == events.firstOrNull()?.id
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -86,8 +87,9 @@ internal fun GroupTranscript(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (snapshot.members.isNotEmpty()) {
-                        Text(snapshot.members.joinToString("、") { it.labelIn(snapshot.members) }, style = MaterialTheme.typography.labelMedium)
+                    val snapshotMembers = event.members(snapshot, binding.device)
+                    if (snapshotMembers.isNotEmpty()) {
+                        Text(snapshotMembers.joinToString("、") { it.labelIn(snapshotMembers) }, style = MaterialTheme.typography.labelMedium)
                     }
                     if (snapshot.announcement.isNotBlank()) Text(snapshot.announcement, style = MaterialTheme.typography.bodySmall)
                     if (!hasMessages && event.id == events.lastOrNull()?.id) Text(
@@ -97,16 +99,16 @@ internal fun GroupTranscript(
                     )
                 }
             } else {
-                val isOwner = event.sender == null && !event.mirrored
+                val isOwner = event.author == null && event.mirrored != true
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = if (isOwner) Alignment.End else Alignment.Start) {
-                    val sender = event.sender
-                    val roster = event.roster
+                    val sender = event.sender(binding.device)
+                    val roster = event.members(event.roster, binding.device)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (event.mirrored) {
+                        if (event.mirrored == true) {
                             Text(mirrored, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
-                            if (event.text.isNotBlank()) CopyMessageAction(event.text)
+                            if (event.body.isNotBlank()) CopyMessageAction(event.body)
                         } else if (sender == null) {
-                            if (event.text.isNotBlank()) CopyMessageAction(event.text)
+                            if (event.body.isNotBlank()) CopyMessageAction(event.body)
                             val self = selfDisplayName()
                             Box(Modifier.padding(vertical = 8.dp).semantics { contentDescription = self }) {
                                 ChatAvatar("self", self, Modifier.size(32.dp))
@@ -133,8 +135,8 @@ internal fun GroupTranscript(
                                 )
                                 if (canTarget) Icon(Icons.Rounded.AlternateEmail, null, Modifier.size(16.dp))
                             }
-                            if (event.text.isNotBlank()) CopyMessageAction(event.text)
-                            if (event.text.isNotBlank()) {
+                            if (event.body.isNotBlank()) CopyMessageAction(event.body)
+                            if (event.body.isNotBlank()) {
                                 val line = event.spokenLine()
                                 IconButton({ speech.play(line, sender.id, event.speechDelivery(room)) }) {
                                     Icon(
@@ -146,11 +148,11 @@ internal fun GroupTranscript(
                         }
                     }
                     quotes[event.id]?.let { target ->
-                        val quotedAuthor = if (target.mirrored) mirrored else target.sender?.labelIn(target.roster) ?: owner
+                        val quotedAuthor = if (target.mirrored == true) mirrored else target.sender(binding.device)?.labelIn(target.members(target.roster, binding.device)) ?: owner
                         Text(
-                            stringResource(R.string.group_quote, quotedAuthor, target.text.ifBlank {
-                                if (target.delivery != null) stringResource(R.string.resident_released)
-                                else stringResource(R.string.group_file_summary, target.attachments.size)
+                            stringResource(R.string.group_quote, quotedAuthor, target.body.ifBlank {
+                                if (target.released_run != null) stringResource(R.string.resident_released)
+                                else stringResource(R.string.group_file_summary, target.files.orEmpty().size)
                             }),
                             Modifier.clickable { onQuote(target.id) }.padding(vertical = 2.dp),
                             style = MaterialTheme.typography.bodySmall,
@@ -160,26 +162,26 @@ internal fun GroupTranscript(
                         )
                     }
                     val body: @Composable () -> Unit = {
-                        val mentions = remember(event, roster) { event.mentionText() }
+                        val mentions = remember(event, roster) { event.mentionText(roster) }
                         if (mentions.isNotEmpty()) Text(
                             mentions,
                             color = MaterialTheme.colorScheme.primary,
                             style = MaterialTheme.typography.labelLarge,
                         )
-                        if (event.unavailable.isNotEmpty()) {
-                            val skipped = roster.filter { it.id in event.unavailable }.joinToString("、") { it.labelIn(roster) }
+                        if (!event.unavailable.isNullOrEmpty()) {
+                            val skipped = roster.filter { it.id in event.unavailable.orEmpty() }.joinToString("、") { it.labelIn(roster) }
                             Text(stringResource(R.string.resident_group_unavailable, skipped),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         }
-                        if (event.text.isNotBlank()) {
-                            if (isOwner) SelectionContainer { Text(event.text) } else MarkdownText(event.text)
+                        if (event.body.isNotBlank()) {
+                            if (isOwner) SelectionContainer { Text(event.body) } else MarkdownText(event.body)
                         }
                         com.henry.dalapp.ui.screens.ConversationAttachments(
-                            event.attachments, isOwner, binding.resident, null, photoTargets
+                            event.files.orEmpty().map { it.attachment() }, isOwner, binding.resident, null, photoTargets
                         ) { binding.file(room, event.id, it) }
                         if (sender != null) event.speechDelivery(room)?.let { delivery ->
                             ReleasedParts(binding.resident, TurnRef(sender.id, delivery.run), delivery.audience, photoTargets,
-                                withoutBody = event.spokenLine().takeIf { event.text.isBlank() })
+                                withoutBody = event.spokenLine().takeIf { event.body.isBlank() })
                         }
                     }
                     if (isOwner) {
@@ -196,12 +198,12 @@ internal fun GroupTranscript(
 }
 
 /** Default replies to the preceding public message need no second line. */
-internal fun distantGroupQuotes(events: List<GroupEvent>): Map<Long, GroupEvent> = buildMap {
-    val seen = mutableMapOf<Long, GroupEvent>()
+internal fun distantGroupQuotes(events: List<WireGroupPost>): Map<Long, WireGroupPost> = buildMap {
+    val seen = mutableMapOf<Long, WireGroupPost>()
     var previous: Long? = null
     for (event in events) {
-        if (event.profile != null) continue
-        event.replyTo?.takeIf { it != previous }?.let { id -> seen[id]?.let { put(event.id, it) } }
+        if (event.profile) continue
+        event.reply_to?.takeIf { it != previous }?.let { id -> seen[id]?.let { put(event.id, it) } }
         seen[event.id] = event
         previous = event.id
     }

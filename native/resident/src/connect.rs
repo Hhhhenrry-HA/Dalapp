@@ -166,16 +166,22 @@ fn has_version_in_path(base: &str) -> bool {
     after_scheme.split('/').skip(1).any(is_version_segment)
 }
 
+impl Protocol {
+    pub fn default_address(self) -> &'static str {
+        match self {
+            Self::ChatCompletions | Self::Responses => "https://api.openai.com/v1",
+            Self::Messages => "https://api.anthropic.com",
+            #[cfg(feature = "gemini")]
+            Self::GenerateContent => "https://generativelanguage.googleapis.com",
+        }
+    }
+}
+
 impl Connection {
     fn base(&self) -> Result<String> {
         let raw = self.address.trim().trim_end_matches('/');
         let base = if raw.is_empty() {
-            match self.protocol {
-                Protocol::ChatCompletions | Protocol::Responses => "https://api.openai.com/v1",
-                Protocol::Messages => "https://api.anthropic.com",
-                #[cfg(feature = "gemini")]
-                Protocol::GenerateContent => "https://generativelanguage.googleapis.com",
-            }
+            self.protocol.default_address()
         } else {
             raw
         };
@@ -375,9 +381,10 @@ impl Ports {
 
 /// What the owner submits from service settings on any platform: the models
 /// and the connection for a new revision of one service.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setting {
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub home: String,
     pub service: String,
     /// The owner's edit count: any change of models or connection needs a higher one.
@@ -430,6 +437,16 @@ impl Setting {
 
 impl super::Resident {
     pub fn remove_service(&self, home: &str, service: &str, revision: i64) -> Result<()> {
+        self.remove_service_committed(home, service, revision)?
+    }
+
+    /// The outer result confirms the database edit; the inner result is the live wake-up.
+    pub fn remove_service_committed(
+        &self,
+        home: &str,
+        service: &str,
+        revision: i64,
+    ) -> Result<Result<()>> {
         if home != self.identity() {
             return Err(Error::Denied);
         }
@@ -447,8 +464,10 @@ impl super::Resident {
             .home
             .retire_service(&self.core.owner, service, revision)?;
         live.models.remove(service);
-        self.core.interrupt_stopping()?;
-        self.core.signal()
+        Ok(self
+            .core
+            .interrupt_stopping()
+            .and_then(|()| self.core.signal()))
     }
 
     /// A local settings change shares admission's gate. Existing calls own
@@ -459,6 +478,16 @@ impl super::Resident {
         http: Arc<dyn Http>,
         stage: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<()> {
+        self.save_service_committed(setting, http, stage)?
+    }
+
+    /// The outer result confirms the database edit; the inner result is the live wake-up.
+    pub fn save_service_committed(
+        &self,
+        setting: Setting,
+        http: Arc<dyn Http>,
+        stage: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Result<()>> {
         if setting.home != self.identity() {
             return Err(Error::Denied);
         }
@@ -502,7 +531,7 @@ impl super::Resident {
                 .report(id, service.revision, Some(Fault::NoTransport));
         }
         drop(live);
-        self.core.signal()
+        Ok(self.core.signal())
     }
 }
 

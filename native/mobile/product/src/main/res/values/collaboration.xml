@@ -58,6 +58,7 @@
     <string name="peer_cleanup">已停用，请完成撤销</string>
     <string name="peer_expired">邀请已过期或与申请不符。请重新邀请并核对。</string>
     <string name="peer_key_problem">无法登记或清理受邀设备。请刷新成员列表，检查服务器登录设置。</string>
+    <string name="peer_login_required">这台 VPS 的助手使用隔离账户。邀请成员或设置电脑转发，需要用普通 SSH 账户安装助手。</string>
     <string name="peer_revoked">此设备的访问已停用，请联系主人重新邀请。</string>
     <string name="peer_rooms">跨设备群聊</string>
     <string name="peer_room_tip">各选一个群即可关联。也可以先分别新建群，选择两台设备上的助手。</string>

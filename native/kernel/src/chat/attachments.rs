@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 pub(crate) mod reader;
 
-pub(crate) const MAX_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) use crate::resources::MAX_INPUT_BYTES as MAX_BYTES;
 
 // Check the exact private copy that is hashed and handed to the draft.
 // A content provider can return different bytes on each open.
@@ -101,6 +101,53 @@ pub struct Attachment {
     pub sha256: String,
 }
 
+fn attachment_id() -> Result<String> {
+    let mut id = crate::unique()?;
+    for i in [20, 16, 12, 8] {
+        id.insert(i, '-');
+    }
+    Ok(id)
+}
+
+// Provider labels are displayed as one line, never interpreted as paths.
+fn valid_metadata(name: &str, mime: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 1024
+        && crate::resources::review_text::label(name)
+        && !mime.is_empty()
+        && mime.len() <= 256
+        && !mime.chars().any(char::is_control)
+}
+
+/// An ephemeral copy destination, not proof that the file was inspected.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentInput {
+    pub id: String,
+    name: String,
+    mime: String,
+}
+
+impl Home {
+    pub fn prepare_attachment(
+        &self,
+        owner: &Credential,
+        name: Option<String>,
+        mime: Option<String>,
+    ) -> Result<AttachmentInput> {
+        let mut state = self.state()?;
+        Grant::owner(&state.db, owner)?;
+        let name = name.ok_or(Error::Invalid)?;
+        let mime = mime.unwrap_or_else(|| "application/octet-stream".into());
+        if !valid_metadata(&name, &mime) {
+            return Err(Error::Invalid);
+        }
+        let id = attachment_id()?;
+        crate::device::reserve(self, state.device(self)?, &id)?;
+        Ok(AttachmentInput { id, name, mime })
+    }
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, c)| {
@@ -119,12 +166,7 @@ impl Attachment {
     pub(crate) fn valid(&self) -> bool {
         valid_id(&self.id)
             && self.size_bytes <= MAX_BYTES
-            && !self.name.trim().is_empty()
-            && self.name.len() <= 1024
-            && !self.name.chars().any(char::is_control)
-            && !self.mime_type.is_empty()
-            && self.mime_type.len() <= 256
-            && !self.mime_type.chars().any(char::is_control)
+            && valid_metadata(&self.name, &self.mime_type)
             && matches!(self.kind.as_str(), "IMAGE" | "TEXT_DOCUMENT" | "BINARY")
     }
 
@@ -294,12 +336,8 @@ pub(crate) fn export(
 }
 
 pub(crate) fn describe(name: String, mime_type: String, bytes: &[u8]) -> Result<Attachment> {
-    let mut id = crate::unique()?;
-    for i in [20, 16, 12, 8] {
-        id.insert(i, '-');
-    }
     let item = Attachment {
-        id,
+        id: attachment_id()?,
         kind: classify(&name, &mime_type).into(),
         name,
         mime_type,
@@ -410,13 +448,7 @@ pub(super) fn draft_bytes(
     if draft.files.is_empty() && draft.text.is_empty() {
         return Ok(0);
     }
-    let items = draft
-        .files
-        .into_iter()
-        .map(serde_json::from_value)
-        .collect::<serde_json::Result<Vec<_>>>()
-        .map_err(|_| Error::Invalid)?;
-    draft_items(home, model, draft.text, &items)
+    draft_items(home, model, draft.text, &draft.files)
 }
 
 pub(crate) fn draft_items(
@@ -502,25 +534,24 @@ pub(crate) fn append_items(
 
 impl Home {
     /// Resolve only a random staging id; the Android display label is not a path.
-    pub fn inspect_attachment(
-        &self,
-        owner: &Credential,
-        id: String,
-        name: String,
-        mime_type: String,
-    ) -> Result<Attachment> {
-        self.inspect_input(owner, id, name, mime_type, false)
-    }
-
     pub fn inspect_input(
         &self,
         owner: &Credential,
-        id: String,
-        name: String,
-        mime_type: String,
+        input: AttachmentInput,
         shared: bool,
     ) -> Result<Attachment> {
-        Grant::owner(&self.state()?.db, owner)?;
+        {
+            let mut state = self.state()?;
+            Grant::owner(&state.db, owner)?;
+            if !crate::device::reserved(state.device(self)?, &input.id)? {
+                return Err(Error::Missing);
+            }
+        }
+        let AttachmentInput {
+            id,
+            name,
+            mime: mime_type,
+        } = input;
         let kind = classify(&name, &mime_type).to_owned();
         let mut item = Attachment {
             id,

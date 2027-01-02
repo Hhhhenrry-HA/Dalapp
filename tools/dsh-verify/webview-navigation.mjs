@@ -6,14 +6,14 @@ import { drawerState, modelMenuState, openInspection, readingState, replyMenuSta
 import { richTitle } from './rich-markdown-fixture.mjs'
 
 export async function runNavigation({ adb, until, link, regression, addons, oldApk, currentApk, screenshot, replyMenu, seedRich, exercise, pair, mobilePort = 47811 }) {
-  const pkg = 'com.henry.dalapp.debug'
+  const pkg = 'com.henry.dalapp'
   const component = name => `${pkg}/com.henry.dalapp.${name}`
   const shell = (...args) => adb('shell', ...args)
   const key = code => shell('input', 'keyevent', String(code))
   const launch = () => shell('am','start','-W','-a','android.intent.action.MAIN','-c','android.intent.category.LAUNCHER','-n',component('MainActivity'))
   const openDevices = () => shell('am','start','-W','-a','com.henry.dalapp.OPEN_DEVICES','-n',component('MainActivity'))
   const install = path => assert.match(adb('install','-r',resolve(path)), /Success/)
-  const apk = currentApk ?? 'app/build/outputs/apk/debug/app-debug.apk'
+  if (regression || oldApk) assert.ok(currentApk, 'Specify DALAPP_CURRENT_APK for this install')
   const target = 'tcp:47811'
   const draft = 'draftcheck'
   const tree = () => adb('exec-out','uiautomator','dump','/dev/tty').split('<node ').slice(1).map(n => {
@@ -77,7 +77,7 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
   try {
     if (regression) {
       assert.equal(shell('pm','list','packages',pkg).trim(), '', 'Use a fresh read-only emulator')
-      install(oldApk ?? apk)
+      install(oldApk ?? currentApk)
     }
     if (oldApk || !regression) openDevices()
     else {
@@ -146,7 +146,7 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
     if (addons) {
       const { verifyAddons } = await import('./webview-addons.mjs')
       return await verifyAddons({ tap, wait, find, click, shell, launch, screenshot, until, pkg,
-        upgrade: () => install(apk), ...addons })
+        upgrade: () => install(currentApk), ...addons })
     }
     const oldSkip = oldApk ? '暂时跳过' : '稍后再说'
     await webTarget('Continue', oldSkip)
@@ -172,7 +172,7 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
     console.log('PASS: saved device and opened original session')
     if (!regression) return
     if (oldApk) {
-      install(apk)
+      install(currentApk)
       launch()
       await wait('upgraded device and original session', nodes => {
         const offer = find('稍后再说')(nodes)
@@ -184,7 +184,7 @@ export async function runNavigation({ adb, until, link, regression, addons, oldA
     if (exercise) {
       const inspect = await openInspection({ adb, until, pkg, origin: new URL(link).origin })
       try {
-        return await exercise({ web: inspect, until, screenshot, bounds: webViewBounds, shell, input, key })
+        return await exercise({ web: inspect, until, screenshot, bounds: webViewBounds, shell, input, key, pkg })
       } catch (error) {
         screenshot('exercise-failure')
         throw error

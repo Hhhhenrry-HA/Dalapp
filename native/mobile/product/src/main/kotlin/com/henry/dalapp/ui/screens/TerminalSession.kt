@@ -1,18 +1,29 @@
 package com.henry.dalapp.ui.screens
 
+import com.henry.dalapp.contract.resident.WireAccountRow
+import com.henry.dalapp.contract.resident.WireDeviceCommand
+import com.henry.dalapp.contract.resident.WireTerminalAction
+import com.henry.dalapp.contract.resident.WireTerminalEnd
+import com.henry.dalapp.contract.resident.WireTerminalOpenReply
+import com.henry.dalapp.contract.resident.WireTerminalReply
+
 import androidx.compose.runtime.*
 import com.henry.dalapp.R
-import com.henry.dalapp.mobile.bindingCode
-import com.henry.dalapp.mobile.string
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.serialization.json.*
+
+/** Where a terminal opens: a saved SSH login, or one assistant's phone workspace. */
+internal sealed interface TerminalTarget {
+    val title: String
+    data class Remote(val account: WireAccountRow) : TerminalTarget { override val title get() = account.id }
+    data class Local(override val title: String, val assistant: String) : TerminalTarget
+}
 
 /** One screen's transient input and display. The connection belongs to Rust. */
-internal class TerminalSession(private val devices: DeviceList, private val account: JsonObject,
+internal class TerminalSession(private val devices: DeviceList, private val target: TerminalTarget,
     private val copied: (String) -> Unit) {
-    val local = "assistant" in account
+    val local = target is TerminalTarget.Local
     var recovered by mutableStateOf(false)
         private set
     enum class Status(val label: Int) {
@@ -81,78 +92,75 @@ internal class TerminalSession(private val devices: DeviceList, private val acco
         issue = 0
         var writing = false
         try {
-            val reply = devices.connect("terminal_open", buildJsonObject {
-                if (local) put("assistant", account.string("assistant"))
-                else {
-                    put("account", account.string("id"))
-                    put("pin", account.string("pin"))
-                }
-                put("visit", id)
-            }) ?: return
-            if (reply.string("status") != "connected") {
-                issue = connectionIssue(reply.string("status"))
+            val destination = when (target) {
+                is TerminalTarget.Local -> WireDeviceCommand.LocalTerminal(id, target.assistant)
+                is TerminalTarget.Remote -> WireDeviceCommand.TerminalOpen(id, target.account.id, target.account.pin)
+            }
+            val reply = devices.openTerminal(destination) ?: return
+            if (reply !is WireTerminalOpenReply.Connected) {
+                issue = openIssue(reply)
                 return
             }
             status = Status.Connected
-            recovered = reply["recovered"] == JsonPrimitive(true)
+            recovered = reply.recovered
             clear()
             val display = TerminalText()
             while (currentCoroutineContext().isActive) {
                 pending?.let { input ->
                     writing = true
-                    val sent = devices.terminal(id, "write", input.bytes)
+                    val sent = devices.terminal(id, WireTerminalAction.Write(input.bytes))
                     writing = false
-                    if (sent.string("status") != "ok") {
-                        issue = connectionIssue(sent.string("status"))
+                    if (sent != WireTerminalReply.Written) {
+                        issue = exchangeIssue(sent)
                         return
                     }
                     if (input.revision == revision) edit("")
                     pending = null
                 }
-                val packet = devices.terminal(id, "read")
-                val result = packet.string("status")
-                if (result != "ok" && result != "end") {
-                    issue = connectionIssue(result)
-                    return
-                }
-                val text = packet.string("text")
-                if (text.isNotEmpty()) output = display.append(output, text)
-                if (result == "end") {
-                    issue = when {
-                        local -> 0
-                        account["root"]?.jsonPrimitive?.content?.isNotBlank() == true -> R.string.terminal_check_root
-                        else -> R.string.terminal_lost
+                when (val packet = devices.terminal(id, WireTerminalAction.Read)) {
+                    is WireTerminalReply.Output -> {
+                        if (packet.text.isNotEmpty()) output = display.append(output, packet.text)
+                        delay(if (packet.text.isEmpty()) 80L else 16L)
                     }
-                    return
+                    is WireTerminalReply.End -> {
+                        if (packet.text.isNotEmpty()) output = display.append(output, packet.text)
+                        issue = when (packet.reason) {
+                            WireTerminalEnd.Local -> 0
+                            WireTerminalEnd.CheckRoot -> R.string.terminal_check_root
+                            WireTerminalEnd.Lost -> R.string.terminal_lost
+                        }
+                        return
+                    }
+                    else -> {
+                        issue = exchangeIssue(packet)
+                        return
+                    }
                 }
-                delay(if (text.isEmpty()) 80L else 16L)
             }
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (failure: Exception) {
+        } catch (_: Exception) {
             issue = when {
-                writing && failure.bindingCode() != "stale" -> R.string.terminal_unsure
-                local && failure.bindingCode() == "busy" -> R.string.terminal_local_busy
+                writing -> R.string.terminal_unsure
                 local -> R.string.terminal_local_failed
-                status == Status.Connecting -> connectionIssue(failure.bindingCode())
-                failure.bindingCode() == "stale" -> R.string.terminal_stale
+                status == Status.Connecting -> R.string.ext_ssh_connection
                 else -> R.string.terminal_lost
             }
         } finally {
             status = Status.Closing
             pending = null
             try {
-                val result = withContext(NonCancellable) { devices.terminal(id, "close") }
-                if (local) when (result.string("status")) {
-                    "closed" -> Unit
-                    "copy" -> copied(result.string("folder"))
+                when (val result = withContext(NonCancellable) { devices.terminal(id, WireTerminalAction.Close) }) {
+                    WireTerminalReply.Closed -> Unit
+                    is WireTerminalReply.Copy -> copied(result.folder)
                     else -> {
                         closeFailed = true
-                        issue = when (result.string("status")) {
-                            "local_entry" -> R.string.terminal_local_entry
-                            "local_large" -> R.string.terminal_local_large
-                            "local_busy" -> R.string.terminal_local_save_busy
-                            else -> R.string.terminal_local_pending
+                        issue = when (result) {
+                            WireTerminalReply.LocalEntry -> R.string.terminal_local_entry
+                            WireTerminalReply.LocalLarge -> R.string.terminal_local_large
+                            WireTerminalReply.LocalBusy -> R.string.terminal_local_save_busy
+                            WireTerminalReply.LocalPending -> R.string.terminal_local_pending
+                            else -> R.string.terminal_close_unconfirmed
                         }
                     }
                 }
@@ -166,12 +174,24 @@ internal class TerminalSession(private val devices: DeviceList, private val acco
         }
     }
 
-    private fun connectionIssue(code: String?) = when (code) {
-        "busy" -> R.string.terminal_busy
-        "stale" -> R.string.terminal_stale
-        "no_shell" -> R.string.terminal_denied
-        "route" -> R.string.terminal_route
-        "login", "key", "changed", "unavailable" -> deviceMessage(code)
+    private fun openIssue(reply: WireTerminalOpenReply) = when (reply) {
+        WireTerminalOpenReply.Busy -> R.string.terminal_busy
+        WireTerminalOpenReply.Stale -> R.string.terminal_stale
+        WireTerminalOpenReply.NoShell -> R.string.terminal_denied
+        WireTerminalOpenReply.Login -> R.string.ext_ssh_login
+        WireTerminalOpenReply.Key -> R.string.ext_ssh_key
+        WireTerminalOpenReply.Changed -> R.string.ext_ssh_changed
+        WireTerminalOpenReply.Unavailable -> R.string.ext_ssh_offline
+        WireTerminalOpenReply.LocalBusy -> R.string.terminal_local_busy
+        WireTerminalOpenReply.LocalFailed -> R.string.terminal_local_failed
         else -> R.string.ext_ssh_connection
+    }
+
+    private fun exchangeIssue(reply: WireTerminalReply) = when (reply) {
+        WireTerminalReply.Route -> R.string.terminal_route
+        WireTerminalReply.Stale -> R.string.terminal_stale
+        WireTerminalReply.Unconfirmed -> R.string.terminal_unsure
+        WireTerminalReply.LocalFailed -> R.string.terminal_local_failed
+        else -> R.string.terminal_lost
     }
 }

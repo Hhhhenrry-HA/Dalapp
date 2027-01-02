@@ -78,7 +78,7 @@
     <string name="ext_unavailable">当前无法连接服务，请检查网络与地址。</string>
     <string name="ext_empty">服务没有返回工具。</string>
     <string name="ext_authorized">已授权 %1$d 位好友</string>
-    <string name="ext_key_change">更改地址时，请重新填写密钥。</string>
+    <string name="ext_key_change">新地址不能沿用原来的密钥或请求头。请重新填写或移除，再试一次。</string>
     <string name="ext_draft">编辑服务</string>
     <string name="ext_headers">请求头（可选，加密保存）</string>
     <string name="ext_header_name">名称</string>
@@ -97,6 +97,7 @@
     <string name="ext_ssh_pending">请先确认服务器身份，再使用原来的登录信息。</string>
     <string name="ext_ssh_missing_secret">已找回服务器地址和用户名，请补填密码或私钥。</string>
     <string name="ext_ssh_previous">使用原来的登录信息</string>
+    <string name="ext_ssh_previous_unusable">主机、端口或用户名已变，原来的登录信息不能沿用，请重新填写。</string>
     <string name="ext_ssh_back">返回修改</string>
     <string name="ext_ssh_connect_save">确认并连接保存</string>
     <string name="ext_ssh_password">登录密码</string>
@@ -126,12 +127,15 @@
     <string name="ext_ssh_changed">主机指纹已变化，连接已停止。请通过服务器控制台核实身份。</string>
     <string name="ext_ssh_connection">无法连接服务器，请检查地址、网络和代理设置。</string>
     <string name="ext_ssh_busy">请先停用相关服务。移除账号前，请先卸载服务或移除手机记录。</string>
-    <string name="ext_ssh_runtime">需要 Linux、Python 3.8、Node.js 18 与 npm 8 或更高版本。</string>
+    <string name="ext_ssh_runtime">需要 64 位 Linux、Node.js 18 与 npm 8 或更高版本。</string>
+    <string name="ext_ssh_helper_package">无法核对 Dalapp 自带的服务器辅助程序，操作未发送。请更新到完整的 Dalapp 版本。</string>
+    <string name="ext_ssh_helper_upload">未能确认辅助程序上传完成，操作未发送。请检查 SSH 连接后重试。</string>
+    <string name="ext_ssh_helper_exec">未收到服务器辅助程序的就绪确认，操作未发送。请检查服务器登录账号的主目录权限和执行环境。</string>
     <string name="ext_ssh_registry">未取到这个公开包的版本信息，请核对包名和网络。</string>
     <string name="ext_ssh_entry">找不到可用的启动入口。</string>
     <string name="ext_ssh_mismatch">安装内容与核对时不一致，已停止。请重新检查。</string>
     <string name="ext_ssh_folder">无法核对安装目录或没有写入权限。</string>
-    <string name="ext_ssh_failed">设备未完成操作，请检查 SSH 连接、Python 3 和设备上的安装目录。</string>
+    <string name="ext_ssh_failed">设备未完成操作，请检查 SSH 连接和设备上的安装目录。</string>
     <string name="ext_ssh_unknown">未收到设备确认。请先核对安装记录和目录，避免重复操作。</string>
     <string name="ext_ssh_empty">程序没有返回可用工具。</string>
     <string name="ext_ssh_install_failed">安装未完成，可能已在设备上创建目录。请先查看服务详情。</string>
@@ -145,7 +149,7 @@
     <string name="ext_ssh_args">启动参数（JSON 数组）</string>
     <string name="ext_ssh_args_hint">无参数用 []。其他进程可看到参数，请勿填入密钥。</string>
     <string name="ext_ssh_inspect">检查安装条件</string>
-    <string name="ext_ssh_check">检查会通过 SSH 核对 Linux、Python、Node.js 和 npm，并向 registry.npmjs.org 查询公开包。不会安装或启动。</string>
+    <string name="ext_ssh_check">检查会通过 SSH 核对 Linux、Node.js 和 npm，并向 registry.npmjs.org 查询公开包。不会安装或启动。</string>
     <string name="ext_ssh_low">建议使用专用低权限账号，不要使用 root。</string>
     <string name="ext_ssh_details">版本 %1$s · Node.js %2$s · npm %3$s</string>
     <string name="ext_ssh_engine">需要 Node.js %1$s</string>

@@ -10,7 +10,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.R
-import kotlinx.serialization.json.jsonPrimitive
 
 @Composable
 internal fun UpdateNotice(updates: AndroidUpdates) {
@@ -43,7 +42,7 @@ internal fun UpdateActions(updates: AndroidUpdates, dialog: Boolean = false) {
             status.offer != null -> {
                 val release = checkNotNull(status.offer)
                 Text(stringResource(if (status.ready) R.string.apk_ready else R.string.apk_available,
-                    release.getValue("version").jsonPrimitive.content))
+                    release.version))
                 if (status.loading) {
                     val percent = status.percent
                     if (percent == null) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -55,7 +54,7 @@ internal fun UpdateActions(updates: AndroidUpdates, dialog: Boolean = false) {
                         else Button(onClick = updates::download) { Text(stringResource(R.string.apk_download)) }
                         TextButton(onClick = {
                             val view = android.content.Intent(android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(release.getValue("page").jsonPrimitive.content))
+                                android.net.Uri.parse(release.page))
                             try { context.startActivity(view) }
                             catch (_: android.content.ActivityNotFoundException) {
                                 android.widget.Toast.makeText(context, R.string.apk_browser, android.widget.Toast.LENGTH_SHORT).show()

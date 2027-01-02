@@ -36,8 +36,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.WireToolHistoryName
+import com.henry.dalapp.contract.resident.WireToolHistoryStatus
+import com.henry.dalapp.contract.resident.WireToolHistoryView
 import com.henry.dalapp.designsystem.R as DesignR
-import com.henry.dalapp.storage.*
 import com.henry.dalapp.ui.chat.*
 import com.henry.dalapp.ui.components.*
 import com.henry.dalapp.ui.markdown.CopyFeedback
@@ -95,61 +97,64 @@ private fun ToolHistoryHeader(rounds: Int, expanded: Boolean, onToggle: () -> Un
     }
 }
 
-internal fun toolTitle(name: String) = when (name) {
-    TASK_PLAN -> R.string.plan_update
-    "history_search" -> R.string.history_tool_search
-    "history_read" -> R.string.history_tool_read
-    "file_list" -> R.string.tool_list_dir
-    "file_find" -> R.string.tool_glob
-    "file_search" -> R.string.tool_grep
-    "file_read" -> R.string.tool_read
-    "file_write" -> R.string.tool_write
-    "file_edit" -> R.string.review_file_edit
-    "file_delete" -> R.string.review_file_remove
-    "file_inspect" -> R.string.review_file_inspect
-    "read_turn_attachment" -> R.string.tool_read_attachment
-    "import_attachment" -> R.string.tool_import_attachment
-    "render_office" -> R.string.review_render_office
-    "memory_search" -> R.string.memory_search
-    "memory_create" -> R.string.memory_new
-    "memory_save" -> R.string.review_memory_save
-    "memory_delete" -> R.string.review_memory_delete
-    "skill_search" -> R.string.review_skill_search
-    "skill_read" -> R.string.tool_skill_read
-    "skill_save" -> R.string.tool_skill_save
-    "skill_delete" -> R.string.review_skill_remove
-    "update_profile" -> R.string.tool_update_profile
-    "web_search" -> R.string.tool_web_search
-    "web_fetch" -> R.string.tool_web_fetch
-    "web_read_more" -> R.string.tool_web_read_more
-    "retrieve" -> R.string.review_retrieve
-    "browser_open" -> R.string.tool_browser_open
-    "browser_read" -> R.string.tool_browser_read
-    "browser_act" -> R.string.tool_browser_act
-    "browser_capture" -> R.string.tool_browser_capture
-    "browser_evaluate" -> R.string.tool_browser_evaluate
-    "browser_files" -> R.string.tool_browser_files
-    "browser_close" -> R.string.tool_browser_close
-    "generate_image" -> R.string.tool_image_generate
-    "generate_speech" -> R.string.tool_generate_speech
-    "generate_audio" -> R.string.review_generate_audio
-    "generate_video" -> R.string.review_generate_video
-    "command" -> R.string.tool_shell
-    "read_work_requirements" -> R.string.tool_deliver_read_requirements
-    "request_approval" -> R.string.tool_deliver_request_approval
-    "deliver_response" -> R.string.tool_deliver_response
-    "release_reply" -> R.string.tool_present
-    "report_task_result" -> R.string.review_task_report
-    "address_group_reply" -> R.string.review_group_reply
-    "delegate_task" -> R.string.assistant_delegate_action
-    "delegate_remote" -> R.string.review_delegate_remote
-    "remote_result", "delegation_status" -> R.string.assistant_delegate_status_action
-    "cancel_delegation_followups" -> R.string.review_delegate_cancel
-    else -> if (name.startsWith("mcp_")) R.string.tool_mcp else R.string.tool_other
+internal fun toolTitle(name: WireToolHistoryName): Int = when (name) {
+    WireToolHistoryName.UpdateTaskPlan -> R.string.plan_update
+    WireToolHistoryName.HistorySearch -> R.string.history_tool_search
+    WireToolHistoryName.HistoryRead -> R.string.history_tool_read
+    WireToolHistoryName.FileList -> R.string.tool_list_dir
+    WireToolHistoryName.FileFind -> R.string.tool_glob
+    WireToolHistoryName.FileSearch -> R.string.tool_grep
+    WireToolHistoryName.FileRead -> R.string.tool_read
+    WireToolHistoryName.FileWrite -> R.string.tool_write
+    WireToolHistoryName.FileEdit -> R.string.review_file_edit
+    WireToolHistoryName.FileDelete -> R.string.review_file_remove
+    WireToolHistoryName.FileInspect -> R.string.review_file_inspect
+    WireToolHistoryName.ReadTurnAttachment -> R.string.tool_read_attachment
+    WireToolHistoryName.ImportAttachment -> R.string.tool_import_attachment
+    WireToolHistoryName.RenderOffice -> R.string.review_render_office
+    WireToolHistoryName.MemorySearch -> R.string.memory_search
+    WireToolHistoryName.MemoryCreate -> R.string.memory_new
+    WireToolHistoryName.MemorySave -> R.string.review_memory_save
+    WireToolHistoryName.MemoryDelete -> R.string.review_memory_delete
+    WireToolHistoryName.SkillSearch -> R.string.review_skill_search
+    WireToolHistoryName.SkillRead -> R.string.tool_skill_read
+    WireToolHistoryName.SkillSave -> R.string.tool_skill_save
+    WireToolHistoryName.SkillDelete -> R.string.review_skill_remove
+    WireToolHistoryName.UpdateProfile -> R.string.tool_update_profile
+    WireToolHistoryName.WebSearch -> R.string.tool_web_search
+    WireToolHistoryName.WebFetch -> R.string.tool_web_fetch
+    WireToolHistoryName.WebReadMore -> R.string.tool_web_read_more
+    WireToolHistoryName.Retrieve -> R.string.review_retrieve
+    WireToolHistoryName.BrowserOpen -> R.string.tool_browser_open
+    WireToolHistoryName.BrowserRead -> R.string.tool_browser_read
+    WireToolHistoryName.BrowserAct -> R.string.tool_browser_act
+    WireToolHistoryName.BrowserCapture -> R.string.tool_browser_capture
+    WireToolHistoryName.BrowserEvaluate -> R.string.tool_browser_evaluate
+    WireToolHistoryName.BrowserFiles -> R.string.tool_browser_files
+    WireToolHistoryName.BrowserClose -> R.string.tool_browser_close
+    WireToolHistoryName.GenerateImage -> R.string.tool_image_generate
+    WireToolHistoryName.GenerateSpeech -> R.string.tool_generate_speech
+    WireToolHistoryName.GenerateAudio -> R.string.review_generate_audio
+    WireToolHistoryName.GenerateVideo -> R.string.review_generate_video
+    WireToolHistoryName.Command, WireToolHistoryName.Shell -> R.string.tool_shell
+    WireToolHistoryName.ShellOutput -> R.string.command_read
+    WireToolHistoryName.ShellStop -> R.string.command_stop
+    WireToolHistoryName.ReadWorkRequirements -> R.string.tool_deliver_read_requirements
+    WireToolHistoryName.RequestApproval -> R.string.tool_deliver_request_approval
+    WireToolHistoryName.DeliverResponse -> R.string.tool_deliver_response
+    WireToolHistoryName.ReleaseReply -> R.string.tool_present
+    WireToolHistoryName.ReportTaskResult -> R.string.review_task_report
+    WireToolHistoryName.AddressGroupReply -> R.string.review_group_reply
+    WireToolHistoryName.DelegateTask -> R.string.assistant_delegate_action
+    WireToolHistoryName.DelegateRemote -> R.string.review_delegate_remote
+    WireToolHistoryName.RemoteResult, WireToolHistoryName.DelegationStatus -> R.string.assistant_delegate_status_action
+    WireToolHistoryName.CancelDelegationFollowups -> R.string.review_delegate_cancel
+    WireToolHistoryName.Mcp -> R.string.tool_mcp
+    WireToolHistoryName.Other -> R.string.tool_other
 }
 
 @Composable
-internal fun ToolHistory(row: Bubble, menu: (@Composable () -> Unit)?) {
+internal fun ToolHistory(row: Bubble, menu: (@Composable () -> Unit)?, history: Map<String, WireToolHistoryView>) {
     var expanded by rememberSaveable(row.message.id) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     Surface(Modifier.fillMaxWidth(), RoundedCornerShape(16.dp), colors.surfaceContainerLow) {
@@ -165,18 +170,15 @@ internal fun ToolHistory(row: Bubble, menu: (@Composable () -> Unit)?) {
                         for ((index, call) in message.toolCalls.withIndex()) {
                             val result = batch.outputs[index]
                             var details by remember(result.id) { mutableStateOf(false) }
-                            val shell = ShellTool.named(call.name)
-                            val (status, icon) = when (result.toolStatus) {
-                                ToolOutcomeStatus.SKIPPED -> R.string.tool_rejected to Icons.Rounded.Block
-                                ToolOutcomeStatus.FAILED -> R.string.tool_failed to Icons.Rounded.Error
-                                ToolOutcomeStatus.UNCONFIRMED -> R.string.tool_unconfirmed to Icons.Rounded.Warning
-                                ToolOutcomeStatus.RUNNING -> R.string.command_running to Icons.Rounded.Schedule
-                                ToolOutcomeStatus.STOPPED -> R.string.tool_stopped to Icons.Rounded.Stop
-                                ToolOutcomeStatus.SUCCEEDED -> R.string.tool_complete to Icons.Rounded.Check
-                                else -> R.string.tool_pending to Icons.Rounded.Schedule
+                            val view = history.getValue(result.id)
+                            val (status, icon, alert) = when (view.status) {
+                                WireToolHistoryStatus.Skipped -> Triple(R.string.tool_rejected, Icons.Rounded.Block, true)
+                                WireToolHistoryStatus.Failed -> Triple(R.string.tool_failed, Icons.Rounded.Error, true)
+                                WireToolHistoryStatus.Unconfirmed -> Triple(R.string.tool_unconfirmed, Icons.Rounded.Warning, true)
+                                WireToolHistoryStatus.Running -> Triple(R.string.command_running, Icons.Rounded.Schedule, false)
+                                WireToolHistoryStatus.Stopped -> Triple(R.string.tool_stopped, Icons.Rounded.Stop, false)
+                                WireToolHistoryStatus.Succeeded -> Triple(R.string.tool_complete, Icons.Rounded.Check, false)
                             }
-                            val alert = result.toolStatus == ToolOutcomeStatus.SKIPPED ||
-                                result.toolStatus == ToolOutcomeStatus.FAILED || result.toolStatus == ToolOutcomeStatus.UNCONFIRMED
                             Row(
                                 Modifier.fillMaxWidth().clickable(
                                     role = Role.Button,
@@ -193,12 +195,12 @@ internal fun ToolHistory(row: Bubble, menu: (@Composable () -> Unit)?) {
                                     tint = if (alert) colors.error else colors.primary
                                 )
                                 Text(stringResource(R.string.tool_action_status,
-                                    stringResource(shell?.title ?: toolTitle(call.name)), stringResource(status)),
+                                    stringResource(toolTitle(view.name)), stringResource(status)),
                                     Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                                 Icon(if (details) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
                             }
                             if (details) {
-                                ToolDetails(call, result, shell)
+                                ToolDetails(call, result, view)
                                 Spacer(Modifier.height(8.dp))
                             }
                         }

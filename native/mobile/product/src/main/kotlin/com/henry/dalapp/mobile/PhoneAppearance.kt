@@ -1,5 +1,7 @@
 package com.henry.dalapp.mobile
 
+import com.henry.dalapp.contract.resident.*
+
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,7 +11,6 @@ import android.net.Uri
 import com.henry.dalapp.ui.components.ChatAvatarCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -22,11 +23,11 @@ internal data class PhoneAppearance(
 )
 
 internal suspend fun AndroidResident.appearance() = read {
-    val row = command("appearance").jsonObject
-    val nickname = row.string("nickname")
-    val photos = row.getValue("avatars").jsonObject.mapValues { (_, value) -> portrait(value.jsonPrimitive.content) }
+    val row = WireAppearance.read(command(Command.Appearance))
+    val nickname = row.nickname
+    val photos = row.avatars.mapValues { (_, id) -> portrait(id) }
     PhoneAppearance(
-        nickname, row.number("nickname_limit").toInt(), row.number("avatar_edge").toInt(),
+        nickname, row.nickname_limit, row.avatar_edge.toInt(),
         ChatAvatarCatalog(
             photos = photos,
             titles = if (nickname.isBlank()) emptyMap() else mapOf("self" to nickname),
@@ -35,7 +36,7 @@ internal suspend fun AndroidResident.appearance() = read {
 }
 
 internal suspend fun AndroidResident.nickname(value: String) = change {
-    command("set_nickname") { put("name", value) }
+    command(Command.SetNickname(value))
 }
 
 internal suspend fun AndroidResident.avatar(context: Context, address: String, uri: Uri?, edge: Int) {
@@ -49,7 +50,7 @@ internal suspend fun AndroidResident.chatPhoto(context: Context, address: String
 
 private suspend fun AndroidResident.saveAvatar(context: Context, address: String, source: (() -> java.io.InputStream?)?, edge: Int) {
     suspend fun publish(id: String?) = change {
-        command("set_avatar") { put("address", address); put("staged", id) }
+        command(Command.SetAvatar(address, id))
     }
     if (source == null) {
         publish(null)

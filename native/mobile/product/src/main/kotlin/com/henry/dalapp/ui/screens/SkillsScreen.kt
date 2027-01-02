@@ -63,6 +63,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.navigation.Route
 import androidx.compose.runtime.LaunchedEffect
@@ -77,7 +78,7 @@ import com.henry.dalapp.ui.components.SubPageScaffold
 import com.henry.dalapp.ui.components.dalappPageWidth
 
 /** [draft] 是导入文件得到的未保存内容；[original] 为空表示新建。 */
-private class SkillEditSession(val original: SkillDocument?, val draft: SkillDocument? = null)
+private class SkillEditSession(val original: WireSkill?, val draft: WireSkillDraft? = null)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -90,10 +91,10 @@ internal fun SkillsScreen(
 ) {
     val friend = source?.id
     val binding = remember(resident, source) { SkillBinding(resident, friend, source?.thread?.id) }
-    var library by remember { mutableStateOf<SkillLibrary?>(null) }
+    var library by remember { mutableStateOf<WireSkillLibrary?>(null) }
     var editor by remember { mutableStateOf<SkillEditSession?>(null) }
-    var viewing by remember { mutableStateOf<SkillDocument?>(null) }
-    var deleting by remember { mutableStateOf<SkillDocument?>(null) }
+    var viewing by remember { mutableStateOf<WireSkill?>(null) }
+    var deleting by remember { mutableStateOf<WireSkill?>(null) }
     var choosing by remember { mutableStateOf(false) }
     var issue by remember { mutableStateOf<Int?>(null) }
     var isMutating by remember { mutableStateOf(false) }
@@ -257,7 +258,7 @@ internal fun SkillsScreen(
 
 @Composable
 private fun SkillRow(
-    skill: SkillDocument,
+    skill: WireSkill,
     status: String?,
     enabled: Boolean,
     onOpen: () -> Unit,
@@ -312,20 +313,20 @@ private fun SkillRow(
 
 @Composable
 private fun SkillEditor(
-    original: SkillDocument?,
-    draft: SkillDocument?,
+    original: WireSkill?,
+    draft: WireSkillDraft?,
     binding: SkillBinding,
     isSaving: Boolean,
     issue: Int?,
-    onSave: (SkillDocument) -> Unit,
+    onSave: (WireSkillDraft) -> Unit,
     onClose: () -> Unit,
 ) {
-    val start = original ?: draft
+    val start = original?.let { WireSkillDraft(it.id, it.name, it.description, it.body, it.enabled) } ?: draft
     var name by remember { mutableStateOf(start?.name.orEmpty()) }
     // 新建时标识跟随名称自动生成；用户点「自定义标识」后才手动编辑。已有技能保持原标识。
     var customId by remember { mutableStateOf<String?>(original?.id ?: draft?.id) }
     var editingId by remember { mutableStateOf(original != null) }
-    var suggestion by remember(name, customId) { mutableStateOf<Identifier?>(null) }
+    var suggestion by remember(name, customId) { mutableStateOf<WireSkillName?>(null) }
     var failed by remember(name, customId) { mutableStateOf(false) }
     LaunchedEffect(name, customId) {
         try { suggestion = binding.identifier(name, customId) }
@@ -361,7 +362,7 @@ private fun SkillEditor(
                 enabled = canSave,
                 onClick = {
                     focusManager.clearFocus()
-                    onSave(SkillDocument(id.trim(), name.trim(), description.trim(), body.text, enabled = start?.enabled ?: true))
+                    onSave(WireSkillDraft(id.trim(), name.trim(), description.trim(), body.text, enabled = start?.enabled ?: true))
                 },
             ) { Text(stringResource(R.string.skills_save)) }
         },

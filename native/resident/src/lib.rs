@@ -6,22 +6,29 @@ mod api;
 mod approvals;
 mod connect;
 pub mod desktop_link;
+pub mod dialog;
+pub mod generated;
+pub mod management;
 pub use connect::{
     Auth, Connection, Dispatch, Http, HttpBody, HttpRequest, Saved, Setting, configure,
     discover_models, public_ip,
 };
 mod forward;
-pub use forward::FORWARD_LIMIT;
+pub use forward::{FORWARD_LIMIT, ForwardMessage};
 mod pump;
 mod releases;
 mod stream;
 mod tools;
 mod transfer;
 mod zones;
-pub use api::{Code, Envelope, Intent, PROTOCOL, Response};
+pub use api::TaskDraft;
+pub use api::{
+    Code, CommissionView, ContactRow, Envelope, Intent, ModelChoices, PROTOCOL, Response,
+    ServiceCatalog, ServiceEntry,
+};
 use approvals::Inbox;
 pub use dalapp_adapters::formats::{document_preview, document_text};
-pub use dalapp_adapters::image::Profile as ImageProfile;
+pub use dalapp_adapters::image::{Engine as ImageEngine, Profile as ImageProfile};
 pub use dalapp_adapters::mcp::{Exchange as McpExchange, Mcp};
 pub use dalapp_adapters::search::extract_text as web_text;
 use dalapp_kernel::{
@@ -41,8 +48,9 @@ use std::{
     thread::{Builder, JoinHandle},
 };
 pub use stream::{Protocol, Upload};
-pub use tools::sources::mcp_sources;
+pub use tools::sources::{McpSource, SourceIssue, mcp_sources};
 pub use tools::{RetrievalDoc, SavedTool, ToolBinding, ToolConfig, ToolHost};
+pub use transfer::{Block, ReceiveReceipt};
 pub use zones::{FixedZones, TzifZones};
 
 /// A trusted platform installs an adapter for ONE administratively registered
@@ -61,7 +69,7 @@ impl ResourceHost for Unavailable {}
 
 /// Why a registered service revision cannot be used right now. `State` is the
 /// owner's next step; the fault is the locatable reason within that step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fault {
     /// Registered, but this host holds no connection for it.
@@ -77,7 +85,7 @@ pub enum Fault {
     /// This platform build has no transport for the configured address.
     NoTransport,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// Set up a connection for this service.

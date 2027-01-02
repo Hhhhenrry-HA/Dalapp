@@ -22,9 +22,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.AndroidResident
-import com.henry.dalapp.mobile.flag
 import com.henry.dalapp.ui.components.*
-import kotlinx.serialization.json.JsonPrimitive
 
 @Composable
 internal fun AlertSettings(resident: AndroidResident, back: () -> Unit) {
@@ -53,14 +51,14 @@ internal fun AlertSettings(resident: AndroidResident, back: () -> Unit) {
             .verticalScroll(rememberScrollState()).padding(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
             controls.Status()
-            val enabled = controls.prefs?.flag("alerts")
+            val enabled = controls.prefs?.alerts
             if (enabled != null && !controls.failed) DalappSwitchRow(
                 title = stringResource(R.string.task_notifications_switch),
                 subtitle = stringResource(R.string.task_notifications_note),
                 checked = enabled,
                 onCheckedChange = { on ->
                     if (!controls.busy) {
-                        controls.load("alerts", JsonPrimitive(on))
+                        controls.load { it.copy(alerts = on) }
                         if (on && !permitted && Build.VERSION.SDK_INT >= 33)
                             request.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }

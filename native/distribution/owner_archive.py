@@ -1,4 +1,4 @@
-"""Local owner terminal for the isolated cutover. No archive handling on a browser or device channel."""
+"""Windows owner-archive exercise, outside the desktop and Linux distribution."""
 
 import argparse
 import getpass
@@ -33,13 +33,8 @@ def desktop():
 
 
 def original(action, **fields):
-    if os.name == "nt":
-        program, root = desktop()
-        return root, invoke([program, action, root], **fields)
-    import hostctl
-    import layout
-    root = hostctl.user_directory() / layout.ROOT
-    return root, invoke([sys.executable, "-E", "-s", "-B", Path(hostctl.__file__), "owner", action], **fields)
+    program, root = desktop()
+    return root, invoke([program, action, root], **fields)
 
 
 def detached(program):
@@ -47,18 +42,7 @@ def detached(program):
         if not program.is_absolute():
             raise Failed("path")
         return program
-    if os.name == "nt":
-        return desktop()[0]
-    import hostctl
-    import layout
-    import user_service
-    from linux_runtime import Failure, verified_slot
-    user = hostctl.user_directory()
-    try:
-        with hostctl.management_lock(user):
-            return verified_slot(user, user_service.managed_unit(user / layout.UNIT_DIR / layout.UNIT))
-    except Failure as exc:
-        raise Failed(exc.code) from None
+    return desktop()[0]
 
 
 def describe(receipt):

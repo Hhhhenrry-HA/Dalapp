@@ -1,6 +1,8 @@
 //! Ordinary mobile assembly: system zone database and the owner's saved
 //! service connections, the same `Ports::install` path the desktop host uses.
 pub(super) mod channels;
+mod protocol;
+mod reply;
 use super::{Bridge, http::JavaHttp, length};
 use dalapp_kernel::{
     Credential, Error, Home, Result, Target,
@@ -15,6 +17,11 @@ use jni::{
     JNIEnv, JavaVM,
     objects::{JByteArray, JObject, JValue},
 };
+use protocol::{
+    McpDraft, OwnerAction, OwnerRequest, PreviewRequest, ToolCommand, ToolPreview, ToolStamp,
+};
+pub(crate) use reply::ToolStatus;
+use reply::{ToolInfo, ToolRow, ToolSummary, TrialDrawingHeader};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -376,45 +383,49 @@ pub(super) fn configure_resource(
         return Err(Code::Invalid);
     }
     let bytes = env.convert_byte_array(setting).map_err(|_| Code::Invalid)?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Code::Invalid)?;
-    if value["home"].as_str() != Some(home.identity(owner).map_err(Code::from)?) {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ResourceSetting {
+        home: String,
+        id: Option<String>,
+        revision: Option<i64>,
+        kind: Kind,
+        name: String,
+        owner: Option<Target>,
+        #[serde(default)]
+        grant: Vec<Target>,
+        config: ToolConfig,
+        enabled: Option<bool>,
+    }
+    let setting: ResourceSetting = serde_json::from_slice(&bytes).map_err(|_| Code::Invalid)?;
+    if setting.home != home.identity(owner).map_err(Code::from)? {
         return Err(Code::Denied);
     }
     struct Inert;
     impl ResourceHost for Inert {}
-    save_tool(
-        env,
-        &Resources::new(home, owner, &Inert),
-        None,
-        &value,
-        vault,
-    )
-    .map_err(Code::from)
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ToolStatus {
-    Multiple,
-    Disabled,
-    Incomplete,
-    Missing,
-    Paused,
-    Offline,
-    DeviceMissing,
-    Installed,
-    Unassigned,
-    Authorized,
-}
-
-impl ToolStatus {
-    pub(super) fn access(grants: &[String]) -> Self {
-        if grants.is_empty() {
-            Self::Unassigned
-        } else {
-            Self::Authorized
+    let res = Resources::new(home, owner, &Inert);
+    let previous = match (setting.id.as_deref(), setting.revision) {
+        (None, None) => None,
+        (Some(id), Some(rev)) => Some((id, rev)),
+        _ => return Err(Code::Invalid),
+    };
+    let mut active = true;
+    if let Some((id, _)) = previous {
+        let item = res.item(id).map_err(Code::from)?;
+        if super::devices::managed(&item) {
+            return Err(Code::Denied);
         }
+        active = enabled(&item);
     }
+    let edit = ServiceEdit {
+        previous,
+        kind: setting.kind,
+        private: setting.owner.as_ref(),
+        name: &setting.name,
+        body: body_label(&setting.config, setting.enabled.unwrap_or(active)),
+        grants: &setting.grant,
+    };
+    store_tool(env, &res, None, vault, edit, setting.config).map_err(Code::from)
 }
 
 fn saved_tool(
@@ -444,10 +455,9 @@ fn settings_summary(
     host: &ToolHost,
     vault: &JObject,
 ) -> Result<Value> {
-    let mut provider = |kind: Kind| -> Result<Value> {
-        let request = json!({"action":"channels","kind":kind});
-        let state = channels::settings(env, resources, host, &request, vault)?;
-        Ok(state["current"]["provider"].clone())
+    let mut provider = |kind: Kind| -> Result<Option<String>> {
+        let state = channels::settings(env, resources, host, kind, None, vault)?;
+        Ok(state.current.map(|c| c.provider))
     };
     let services = resources.service_items()?;
     let mcp = services
@@ -467,10 +477,12 @@ fn settings_summary(
         .iter()
         .filter(|entry| entry.draft.enabled)
         .count();
-    Ok(
-        json!({"web":provider(Kind::Web)?, "image":provider(Kind::Image)?,
-        "mcp":mcp, "skills":skills}),
-    )
+    Ok(json!(ToolSummary {
+        web: provider(Kind::Web)?,
+        image: provider(Kind::Image)?,
+        mcp,
+        skills,
+    }))
 }
 
 pub(super) fn tool_settings(
@@ -483,209 +495,237 @@ pub(super) fn tool_settings(
         return Err(Code::Invalid);
     }
     let bytes = env.convert_byte_array(request).map_err(|_| Code::Invalid)?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Code::Invalid)?;
-    let home = value["home"].as_str().ok_or(Code::Invalid)?;
-    if value["action"] == "backup" {
-        let result = super::backup::request(env, handle, home, vault, &value)?;
-        return super::output(env, &result);
-    }
-    if value["action"] == "dsh" {
-        let response = super::devices::dsh::request(env, handle, home, vault, &value)?;
-        return super::output(env, response.to_string().as_bytes());
-    }
-    if value["action"] == "device_mcp" {
-        let response = super::devices::request(env, handle, home, vault, &value)?;
-        return super::output(env, response.to_string().as_bytes());
-    }
-    let slot = super::slot()?;
-    slot.resident(handle)?.tool_settings(home, |resources, host| {
-        match value["action"].as_str() {
-            Some("summary") => {
-                let summary = settings_summary(env, resources, host, vault)?;
-                super::output(env, summary.to_string().as_bytes()).map_err(|_| Error::Storage)
-            }
-            Some("channels" | "select_channel") => {
-                let options=channels::settings(env,resources,host,&value,vault)?;
-                super::output(env,options.to_string().as_bytes()).map_err(|_|Error::Storage)
-            }
-            Some("drawing_fields") => {
-                let profile: dalapp_resident::ImageProfile=serde_json::from_value(value["profile"].clone()).map_err(|_|Error::Invalid)?;
-                let endpoint=value["endpoint"].as_str().ok_or(Error::Invalid)?.trim();
-                let choices=profile.controls(endpoint)?;
-                super::output(env,choices.to_string().as_bytes()).map_err(|_|Error::Storage)
-            }
-            Some("mcp_sources") => {
-                let rows=dalapp_resident::mcp_sources(value["input"].as_str().ok_or(Error::Invalid)?)?;
-                super::output(env,json!(rows).to_string().as_bytes()).map_err(|_|Error::Storage)
-            }
-            Some("save") if value["kind"]=="mcp" => save_tool(env, resources, Some(host), &value, vault),
-            Some("toggle_mcp") => toggle_mcp(env, resources, host, &value, vault),
-            Some("list") => {
-                let mut rows = Vec::new();
-                for item in resources.service_items()? {
-                    if super::devices::managed(&item) { continue; }
-                    if !matches!(item.kind, Kind::Web | Kind::Mcp | Kind::Image) { continue; }
-                    if value.get("kind").is_some_and(|kind|json!(item.kind)!=*kind){continue;}
-                    let mut config = json!(saved_tool(env, vault, &item)?);
-                    if let Some(fields) = config.as_object_mut() {
-                        fields.remove("proxy");
-                    }
-                    let protected = config.as_object_mut().and_then(|c| c.remove("credential"))
-                        .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-                    let header_names = config.as_object_mut().and_then(|c| c.remove("headers"))
-                        .and_then(|h| h.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>())).unwrap_or_default();
-                    let grants = resources.service_grants(&item.id)?;
-                    let available = host.available(&item);
-                    let status = if config.is_null() { ToolStatus::Missing }
-                        else if !enabled(&item) { ToolStatus::Paused }
-                        else if !available { ToolStatus::Offline }
-                        else { ToolStatus::access(&grants) };
-                    rows.push(json!({"item": item, "config": config, "has_key":protected, "header_names":header_names,
-                        "enabled":enabled(&item),"available":available,"grant":grants,"status":status,"authorized":grants.len()}));
-                }
-                let reply = serde_json::to_vec(&rows).map_err(|_| Error::Storage)?;
-                super::output(env, &reply).map_err(|_| Error::Storage)
-            }
-            Some("remove") => {
-                let id = value["id"].as_str().ok_or(Error::Invalid)?;
-                let item = resources.item(id)?;
-                if super::devices::managed(&item) { return Err(Error::Denied); }
-                if !matches!(item.kind, Kind::Web | Kind::Mcp | Kind::Image) { return Err(Error::Denied); }
-                let out = super::output(env, b"{}").map_err(|_| Error::Storage)?;
-                resources.delete(id, value["revision"].as_i64().ok_or(Error::Invalid)?)?;
-                host.unbind(id);
-                Ok(out)
-            }
-            _ => Err(Error::Invalid),
+    let OwnerRequest { home, input } = serde_json::from_slice(&bytes).map_err(|_| Code::Invalid)?;
+    let home = home.as_str();
+    let input = match input {
+        OwnerAction::Backup { input, copy } => {
+            let result = super::backup::request(env, handle, home, vault, input, copy.as_deref())?;
+            return super::output(env, &result);
         }
-    }).map_err(Code::from)
+        OwnerAction::Dsh { input } => {
+            let result = super::devices::dsh::request(env, handle, home, vault, input)?;
+            return super::output(env, result.to_string().as_bytes());
+        }
+        OwnerAction::Device {
+            input,
+            lan,
+            manifest,
+        } => {
+            let result =
+                super::devices::request(env, handle, home, vault, input, lan, manifest.as_deref())?;
+            return super::output(env, result.to_string().as_bytes());
+        }
+        OwnerAction::Tools { input } => input,
+    };
+    let slot = super::slot()?;
+    slot.resident(handle)?
+        .tool_settings(home, |resources, host| {
+            use ToolCommand::*;
+            let result = match input {
+                Summary => settings_summary(env, resources, host, vault)?,
+                Channels { kind, friend } => {
+                    if friend.as_ref().is_some_and(|target| target.home != home) {
+                        return Err(Error::Denied);
+                    }
+                    json!(channels::settings(
+                        env,
+                        resources,
+                        host,
+                        kind,
+                        friend.as_ref(),
+                        vault
+                    )?)
+                }
+                SelectChannel { change } => {
+                    channels::select(env, resources, host, home, &change, vault)?
+                }
+                DrawingFields { profile, endpoint } => {
+                    json!(channels::clean(profile).controls(endpoint.trim())?)
+                }
+                MapNode { nodes, role, id } => json!(reply::DrawingMapping {
+                    nodes: dalapp_resident::ImageProfile::remap(&nodes, &role, id)?,
+                }),
+                McpSources { input } => json!(dalapp_resident::mcp_sources(&input)?),
+                SaveMcp { name, draft, grant } => {
+                    let grants = targets(home, &grant);
+                    let (config, active) = mcp_draft(env, resources, &draft, vault)?;
+                    let edit = ServiceEdit {
+                        previous: draft
+                            .previous
+                            .as_ref()
+                            .map(|stamp| (stamp.id.as_str(), stamp.revision)),
+                        kind: Kind::Mcp,
+                        private: None,
+                        name: name.trim(),
+                        grants: &grants,
+                        body: body_label(&config, active),
+                    };
+                    return store_tool(env, resources, Some(host), vault, edit, config);
+                }
+                ToggleMcp {
+                    seen,
+                    enabled: active,
+                } => {
+                    let item = checked_mcp(resources, &seen)?;
+                    if enabled(&item) == active {
+                        return Err(Error::Stale);
+                    }
+                    let config = saved_tool(env, vault, &item)?.ok_or(Error::Missing)?;
+                    let grants = targets(home, &seen.grant);
+                    let edit = ServiceEdit {
+                        previous: Some((&item.id, item.revision)),
+                        kind: item.kind,
+                        private: None,
+                        name: &item.name,
+                        grants: &grants,
+                        body: body_label(&config, active),
+                    };
+                    return store_tool(env, resources, Some(host), vault, edit, config);
+                }
+                Inventory { kind } => {
+                    let mut rows = Vec::new();
+                    for item in resources.service_items()? {
+                        if super::devices::managed(&item) {
+                            continue;
+                        }
+                        if !matches!(item.kind, Kind::Web | Kind::Mcp | Kind::Image) {
+                            continue;
+                        }
+                        if kind.is_some_and(|kind| item.kind != kind) {
+                            continue;
+                        }
+                        let (config, has_key, header_names) = match saved_tool(env, vault, &item)? {
+                            Some(saved) => {
+                                let (fields, has_key, names) = reply::ToolFields::view(&saved)?;
+                                (Some(fields), has_key, names)
+                            }
+                            None => (None, false, Vec::new()),
+                        };
+                        let grant = resources.service_grants(&item.id)?;
+                        let available = host.available(&item);
+                        let status = if config.is_none() {
+                            ToolStatus::Missing
+                        } else if !enabled(&item) {
+                            ToolStatus::Paused
+                        } else if !available {
+                            ToolStatus::Offline
+                        } else {
+                            ToolStatus::access(&grant)
+                        };
+                        rows.push(ToolRow {
+                            enabled: enabled(&item),
+                            authorized: grant.len(),
+                            item,
+                            config,
+                            has_key,
+                            header_names,
+                            available,
+                            grant,
+                            status,
+                        });
+                    }
+                    json!(rows)
+                }
+                Remove { id, revision } => {
+                    let item = resources.item(&id)?;
+                    if super::devices::managed(&item)
+                        || !matches!(item.kind, Kind::Web | Kind::Mcp | Kind::Image)
+                    {
+                        return Err(Error::Denied);
+                    }
+                    let out = super::output(env, b"{}").map_err(|_| Error::Storage)?;
+                    resources.delete(&id, revision)?;
+                    host.unbind(&id);
+                    return Ok(out);
+                }
+            };
+            super::output(env, result.to_string().as_bytes()).map_err(|_| Error::Storage)
+        })
+        .map_err(Code::from)
 }
 
-fn checked_grants(res: &Resources<'_>, id: &str, value: &Value) -> Result<Vec<String>> {
-    let current = res.service_grants(id)?;
-    if value["seen"] != json!(current) {
-        return Err(Error::Stale);
-    }
-    Ok(current)
+fn targets(home: &str, grants: &[String]) -> Vec<Target> {
+    grants
+        .iter()
+        .map(|assistant| Target {
+            home: home.to_owned(),
+            assistant: assistant.clone(),
+        })
+        .collect()
 }
 
-fn toggle_mcp(
-    env: &mut JNIEnv,
-    res: &Resources<'_>,
-    host: &ToolHost,
-    value: &Value,
-    vault: &JObject,
-) -> Result<jni::sys::jbyteArray> {
-    let id = value["id"].as_str().ok_or(Error::Invalid)?;
-    let item = res.item(id)?;
+fn checked_mcp(res: &Resources<'_>, seen: &ToolStamp) -> Result<dalapp_kernel::resources::Item> {
+    let item = res.item(&seen.id)?;
     if item.kind != Kind::Mcp || super::devices::managed(&item) {
         return Err(Error::Denied);
     }
-    let active = value["enabled"].as_bool().ok_or(Error::Invalid)?;
-    if value["revision"].as_i64() != Some(item.revision) || enabled(&item) == active {
+    if item.revision != seen.revision || res.service_grants(&seen.id)? != seen.grant {
         return Err(Error::Stale);
     }
-    let home = value["home"].as_str().ok_or(Error::Invalid)?;
-    let grants: Vec<_> = checked_grants(res, id, value)?
-        .into_iter()
-        .map(|assistant| Target {
-            home: home.to_owned(),
-            assistant,
-        })
-        .collect();
-    let config = saved_tool(env, vault, &item)?.ok_or(Error::Missing)?;
-    let edit = ServiceEdit {
-        previous: Some((id, item.revision)),
-        kind: item.kind,
-        private: None,
-        name: &item.name,
-        body: body_label(&config, active),
-        grants: &grants,
-    };
-    store_tool(env, res, Some(host), vault, edit, config)
+    Ok(item)
 }
 
-fn draft_tool(
+fn mcp_draft(
     env: &mut JNIEnv,
     res: &Resources<'_>,
-    value: &Value,
+    draft: &McpDraft,
     vault: &JObject,
-    previous: Option<(&str, i64)>,
-    check: bool,
 ) -> Result<(ToolConfig, bool)> {
-    let mut original = None;
-    let mut input = if value["kind"] == "mcp" && value.get("header_rows").is_some() {
-        json!({"type":"mcp","endpoint":value["endpoint"],"credential":value["token"]})
-    } else {
-        value["config"].clone()
-    };
-    if let Some(rows) = value.get("header_rows") {
-        if input["type"] != "mcp" || input.get("headers").is_some() {
+    let mut headers = std::collections::BTreeMap::new();
+    for (key, value) in &draft.header_rows {
+        let key = key.trim();
+        if key.is_empty() && value.is_empty() {
+            continue;
+        }
+        if headers.insert(key.to_owned(), value.clone()).is_some() {
             return Err(Error::Invalid);
         }
-        let mut headers = serde_json::Map::new();
-        for row in rows.as_array().ok_or(Error::Invalid)? {
-            let key = row["name"].as_str().ok_or(Error::Invalid)?;
-            let val = row["value"].as_str().ok_or(Error::Invalid)?;
-            if key.is_empty() && val.is_empty() {
-                continue;
-            }
-            if headers.insert(key.to_owned(), json!(val)).is_some() {
+    }
+    let endpoint = draft.endpoint.trim().to_owned();
+    let token = draft.token.trim();
+    let mut credential = (!token.is_empty()).then(|| token.to_owned());
+    let mut proxy = None;
+    let mut original = None;
+    let mut active = false;
+    if let Some(stamp) = &draft.previous {
+        let item = checked_mcp(res, stamp)?;
+        active = enabled(&item);
+        original = saved_tool(env, vault, &item)?;
+    }
+    let keep_key = draft.keep_key && credential.is_none();
+    let keep = keep_key || !draft.retain_headers.is_empty();
+    if let Some(ToolConfig::Mcp {
+        endpoint: old,
+        credential: key,
+        headers: previous,
+        proxy: route,
+    }) = &original
+    {
+        if *old == endpoint {
+            proxy.clone_from(route);
+        } else if keep {
+            return Err(Error::Denied);
+        }
+        if keep_key {
+            credential.clone_from(key);
+        }
+        for name in &draft.retain_headers {
+            let value = previous.get(name).ok_or(Error::Stale)?;
+            if headers.insert(name.clone(), value.clone()).is_some() {
                 return Err(Error::Invalid);
             }
         }
-        input["headers"] = Value::Object(headers);
+    } else if keep {
+        return Err(Error::Missing);
     }
-    if let Some((id, revision)) = previous {
-        let item = res.item(id)?;
-        if item.revision != revision {
-            return Err(Error::Stale);
-        }
-        if check {
-            checked_grants(res, id, value)?;
-        }
-        let retained = value
-            .get("retain_headers")
-            .map(|v| v.as_array().ok_or(Error::Invalid))
-            .transpose()?;
-        let keep = value["keep_key"] == true || retained.is_some_and(|h| !h.is_empty());
-        if keep || (check && item.kind == Kind::Mcp) {
-            original = saved_tool(env, vault, &item)?;
-        }
-        let saved = json!(original);
-        if check
-            && saved["type"] == "mcp"
-            && saved["endpoint"] == input["endpoint"]
-            && input["type"] == "mcp"
-        {
-            input["proxy"] = saved["proxy"].clone();
-        }
-        if keep {
-            if original.is_none() {
-                return Err(Error::Missing);
-            }
-            if saved["endpoint"] != input["endpoint"] || saved["type"] != input["type"] {
-                return Err(Error::Denied);
-            }
-            if value["keep_key"] == true {
-                input["credential"] = saved["credential"].clone();
-            }
-            for key in retained.into_iter().flatten() {
-                let field = key.as_str().ok_or(Error::Invalid)?;
-                if input["type"] != "mcp" || input["headers"].get(field).is_some() {
-                    return Err(Error::Invalid);
-                }
-                let old = saved["headers"].get(field).ok_or(Error::Stale)?;
-                input["headers"][field] = old.clone();
-            }
-        }
-    }
-    if input["type"] == "mcp" && input["credential"] == "" {
-        input["credential"] = Value::Null;
-    }
-    let config = serde_json::from_value(input).map_err(|_| Error::Invalid)?;
+    let config = ToolConfig::Mcp {
+        headers,
+        endpoint,
+        credential,
+        proxy,
+    };
     let unchanged = original.as_ref() == Some(&config);
-    Ok((config, unchanged))
+    Ok((config, active && unchanged))
 }
 
 pub(super) fn body_label(config: &ToolConfig, active: bool) -> &'static str {
@@ -706,76 +746,6 @@ pub(super) fn stage_tool(env: &mut JNIEnv, vault: &JObject, binding: &ToolBindin
     }
     let key = slot_key(&binding.id, binding.revision);
     stage(env, vault, &key, &bytes)
-}
-
-fn save_tool(
-    env: &mut JNIEnv,
-    res: &Resources<'_>,
-    host: Option<&ToolHost>,
-    value: &Value,
-    vault: &JObject,
-) -> Result<jni::sys::jbyteArray> {
-    let map = value.as_object().ok_or(Error::Invalid)?;
-    let kind: Kind = serde_json::from_value(map.get("kind").cloned().ok_or(Error::Invalid)?)
-        .map_err(|_| Error::Invalid)?;
-    if !matches!(
-        kind,
-        Kind::Web | Kind::Mcp | Kind::Retrieval | Kind::Image | Kind::Audio | Kind::Video
-    ) {
-        return Err(Error::Invalid);
-    }
-    let name = map
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or(Error::Invalid)?;
-    let previous = match (map.get("id"), map.get("revision")) {
-        (None, None) => None,
-        (Some(id), Some(rev)) => Some((
-            id.as_str().ok_or(Error::Invalid)?,
-            rev.as_i64().ok_or(Error::Invalid)?,
-        )),
-        _ => return Err(Error::Invalid),
-    };
-    if let Some((id, _)) = previous
-        && super::devices::managed(&res.item(id)?)
-    {
-        return Err(Error::Denied);
-    }
-    let item_owner: Option<Target> = match map.get("owner") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| Error::Invalid)?),
-    };
-    let grant: Vec<Target> = match map.get("grant") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|_| Error::Invalid)?,
-    };
-    let (config, unchanged) = draft_tool(env, res, value, vault, previous, host.is_some())?;
-    let active = if host.is_some() && kind == Kind::Mcp {
-        if map.contains_key("enabled") {
-            return Err(Error::Invalid);
-        }
-        match previous {
-            Some((id, _)) if unchanged => enabled(&res.item(id)?),
-            _ => false,
-        }
-    } else {
-        match value.get("enabled") {
-            Some(v) => v.as_bool().ok_or(Error::Invalid)?,
-            None => match previous {
-                Some((id, _)) => enabled(&res.item(id)?),
-                None => true,
-            },
-        }
-    };
-    let edit = ServiceEdit {
-        previous,
-        kind,
-        private: item_owner.as_ref(),
-        name,
-        body: body_label(&config, active),
-        grants: &grant,
-    };
-    store_tool(env, res, host, vault, edit, config)
 }
 
 fn store_tool(
@@ -825,23 +795,40 @@ pub(super) fn preview(
         return Err(Code::Invalid);
     }
     let raw = env.convert_byte_array(request).map_err(|_| Code::Invalid)?;
-    let req: Value = serde_json::from_slice(&raw).map_err(|_| Code::Invalid)?;
-    let home = req["home"].as_str().ok_or(Code::Invalid)?;
+    let PreviewRequest { home, input } = serde_json::from_slice(&raw).map_err(|_| Code::Invalid)?;
     let ((config, spec, references), http, browser) = {
         let slot = super::slot()?;
         let resident = slot.resident(handle)?;
-        let previous = req["id"].as_str().zip(req["revision"].as_i64());
         let config = resident
-            .tool_settings(home, |r, host| {
-                if req.get("friend").is_some() {
-                    return channels::trial(env, r, host, &req, vault);
+            .tool_settings(&home, |r, host| {
+                use ToolPreview::*;
+                match &input {
+                    Portrait {
+                        friend,
+                        revision,
+                        seen,
+                        prompt,
+                        photos,
+                    } => {
+                        if friend.home != home {
+                            return Err(Error::Denied);
+                        }
+                        channels::trial(
+                            env, r, host, seen, friend, *revision, prompt, *photos, vault,
+                        )
+                    }
+                    Models { draft } => Ok((
+                        channels::preview(env, r, draft, vault)?,
+                        Value::Null,
+                        vec![],
+                    )),
+                    Image { draft, prompt } => Ok((
+                        channels::preview(env, r, draft, vault)?,
+                        json!({"prompt": prompt}),
+                        vec![],
+                    )),
+                    Mcp { draft } => Ok((mcp_draft(env, r, draft, vault)?.0, Value::Null, vec![])),
                 }
-                let config = if req.get("edit").is_some() {
-                    channels::preview(env, r, &req, vault)
-                } else {
-                    draft_tool(env, r, &req, vault, previous, true).map(|(config, _)| config)
-                }?;
-                Ok((config, json!({"prompt":req["prompt"]}), vec![]))
             })
             .map_err(Code::from)?;
         (
@@ -850,9 +837,10 @@ pub(super) fn preview(
             slot.browser.clone(),
         )
     };
-    if req["models"] == true {
-        let result = config.image_catalog(&*http).map_err(Code::from)?;
-        return super::output(env, json!(result).to_string().as_bytes());
+    if matches!(input, ToolPreview::Models { .. }) {
+        let models = config.image_catalog(&*http).map_err(Code::from)?;
+        let bytes = serde_json::to_vec(&reply::DrawingModels { models }).map_err(|_| Code::Content)?;
+        return super::output(env, &bytes);
     }
     let kind = match config {
         ToolConfig::Mcp { .. } => Kind::Mcp,
@@ -890,9 +878,12 @@ pub(super) fn preview(
         let tools = host.discover(&item, &cancelled).map_err(Code::from)?;
         let names = tools
             .into_iter()
-            .map(|t| json!({"name":t.name,"description":t.description}))
+            .map(|t| ToolInfo {
+                name: t.name,
+                description: t.description,
+            })
             .collect::<Vec<_>>();
-        serde_json::to_vec(&names).map_err(|_| Code::Storage)?
+        serde_json::to_vec(&reply::McpDiscovery { tools: names }).map_err(|_| Code::Storage)?
     } else {
         let (images, unavailable) = match host
             .invoke(
@@ -924,13 +915,16 @@ pub(super) fn preview(
         let mut metadata = Vec::new();
         for (index, bytes) in images.iter().enumerate() {
             let info = host.inspect("image", bytes).map_err(Code::from)?;
-            let mut image = dalapp_kernel::resources::image_delivery(
+            let image = dalapp_kernel::resources::image_delivery(
                 &options,
                 &info,
                 if index == 0 { unavailable } else { 0 },
-            );
-            image["size"] = json!(bytes.len());
-            metadata.push(image);
+            )
+            .map_err(Code::from)?;
+            metadata.push(TrialDrawingHeader {
+                image,
+                size: bytes.len(),
+            });
         }
         let header = serde_json::to_vec(&metadata).map_err(|_| Code::Storage)?;
         let mut frame =
@@ -984,94 +978,4 @@ pub(super) fn discover_models(
     )
     .map_err(Code::from)?;
     serde_json::to_vec(&models).map_err(|_| Code::Storage)
-}
-
-// No remote or general-purpose import API. The only caller is the package
-// upgrade gate before starting the first resident in this Android account.
-#[unsafe(no_mangle)]
-extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_upgrade37(
-    env: JNIEnv,
-    _class: jni::objects::JClass,
-    root: JByteArray,
-    owner: JByteArray,
-    databases: JByteArray,
-    files: JByteArray,
-    vault: JObject,
-    writer: JObject,
-) -> jni::sys::jbyteArray {
-    use dalapp_kernel::resources::upgrade37::{self, Source};
-    super::call(env, std::ptr::null_mut(), |env| {
-        let slot = super::slot()?;
-        slot.require_stopped()?;
-        let root = super::path(env, &root)?;
-        let owner = super::credential(env, &owner)?;
-        let databases = super::path(env, &databases)?;
-        let files = super::path(env, &files)?;
-        let mut seal = |id: &str, bytes: &[u8], models: Vec<dalapp_kernel::chat::Preset>| {
-            let key = slot_key(id, 1);
-            stage(env, &writer, &key, bytes)?;
-            let Saved::Found(connection) = load(env, &vault, &key)? else {
-                return Err(Error::Storage);
-            };
-            let setting = Setting {
-                home: String::new(),
-                models,
-                service: connection.service,
-                revision: connection.revision,
-                protocol: connection.protocol,
-                address: connection.address,
-                credential: connection.credential,
-                proxy: connection.proxy,
-                auth: connection.auth,
-            };
-            setting.prepare().map(|v| v.0)
-        };
-        let report = upgrade37::migrate(
-            Source::Android {
-                databases: &databases,
-                files: &files,
-                stage: &mut seal,
-            },
-            &root,
-            &owner,
-        )
-        .map_err(Code::from)?;
-        super::output(
-            env,
-            &serde_json::to_vec(&report).map_err(|_| Code::Storage)?,
-        )
-    })
-}
-
-#[unsafe(no_mangle)]
-extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_repair37(
-    env: JNIEnv,
-    _class: jni::objects::JClass,
-    root: JByteArray,
-    owner: JByteArray,
-    databases: JByteArray,
-    files: JByteArray,
-    vault: JObject,
-    unlock: JObject,
-) -> jni::sys::jbyteArray {
-    super::call(env, std::ptr::null_mut(), |env| {
-        let slot = super::slot()?;
-        slot.require_stopped()?;
-        let pending = dalapp_kernel::resources::upgrade37::repair_phone(
-            &super::path(env, &root)?,
-            &super::credential(env, &owner)?,
-            &super::path(env, &databases)?,
-            &super::path(env, &files)?,
-            |home, owner, rows, services| {
-                super::devices::upgrade37::restore(
-                    env, &vault, &unlock, home, owner, rows, services,
-                )
-            },
-        )
-        .map_err(Code::from)?;
-        super::output(
-            env,
-            &serde_json::to_vec(&pending).map_err(|_| Code::Storage)?,
-        )
-    })
 }

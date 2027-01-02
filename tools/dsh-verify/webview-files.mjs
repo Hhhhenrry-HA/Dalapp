@@ -29,7 +29,7 @@ function pickerTree(shell, packageName = 'com.android.documentsui') {
   })
 }
 
-export async function verifyFiles({ web, until, screenshot, bounds, shell, input, events }) {
+export async function verifyFiles({ web, until, screenshot, bounds, shell, input, events, pkg }) {
   const tag = randomBytes(4).toString('hex')
   const draft = `files${tag}`
   const directory = `AAAFiles${tag}`
@@ -71,7 +71,7 @@ export async function verifyFiles({ web, until, screenshot, bounds, shell, input
       await waitComposer('file test draft entered', current => current.draft === draft)
     }
     await tapWeb((await waitComposer('attachment button and unchanged draft', current => current.attach && current.draft === expectedDraft)).attach)
-    const menu = await until(() => pickerTree(shell, 'com.henry.dalapp.debug').find(node => node.text === 'File'), 'file option after IME layout')
+    const menu = await until(() => pickerTree(shell, pkg).find(node => node.text === 'File'), 'file option after IME layout')
     const keyboard = () => shell('dumpsys','input_method').includes('mInputShown=true')
     assert.equal(keyboard(), false, 'File menu should replace the keyboard')
     screenshot?.('files-menu')

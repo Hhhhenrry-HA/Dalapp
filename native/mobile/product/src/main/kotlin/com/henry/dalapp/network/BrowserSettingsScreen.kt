@@ -3,6 +3,9 @@ package com.henry.dalapp.network
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import com.henry.dalapp.mobile.AndroidResident
+import com.henry.dalapp.contract.resident.WireLogin as BrowserProfiles
+import com.henry.dalapp.contract.resident.WireSite as SiteGrant
+import com.henry.dalapp.contract.resident.WireBrowserCommand as Browser
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -72,7 +75,7 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
                         Text(stringResource(R.string.browser_keep_hint), Modifier.weight(1f).padding(end = 12.dp))
                         Switch(checked = (settings?.enabled == true), enabled = ready,
                             onCheckedChange = { save ->
-                                if (save) perform { resident.changeLogin(it, "save_login", enabled = true) } else change = Change.DISABLE
+                                if (save) perform { resident.changeLogin(it, Browser.SaveLogin(it.revision, true)) } else change = Change.DISABLE
                             })
                     }
                 }
@@ -126,7 +129,7 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
         val address = input
         delay(150)
         try {
-            site = resident.browserCall("site_scope") { put("input", address) }.jsonPrimitive.contentOrNull
+            site = resident.browserCall(Browser.SiteScope(address)).jsonPrimitive.contentOrNull
             checked = true
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed = true }
@@ -162,12 +165,13 @@ internal fun BrowserSettingsScreen(resident: AndroidResident, onBack: () -> Unit
         confirmButton = {
             TextButton(enabled = ready && (pending != Change.SITE || site != null), onClick = {
                 perform { before ->
-                    when (pending) {
-                        Change.DISABLE -> resident.changeLogin(before, "save_login", enabled = false)
-                        Change.CLEAR -> resident.changeLogin(before, "clear")
-                        Change.SITE -> resident.changeLogin(before, "erase", site = checkNotNull(site), input = input)
-                        Change.REVOKE -> resident.changeLogin(before, "revoke", grant = checkNotNull(selected))
+                    val action = when (pending) {
+                        Change.DISABLE -> Browser.SaveLogin(before.revision, false)
+                        Change.CLEAR -> Browser.Clear(before.revision)
+                        Change.SITE -> Browser.Erase(before.revision, checkNotNull(site), input)
+                        Change.REVOKE -> Browser.Revoke(before.revision, checkNotNull(selected))
                     }
+                    resident.changeLogin(before, action)
                 }
             }) { Text(if (pending == Change.SITE) stringResource(R.string.browser_clear_confirm) else label) }
         },

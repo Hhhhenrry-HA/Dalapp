@@ -3,7 +3,7 @@
 mod pairing;
 mod settings;
 use super::web::{self, Grant, Rights, field, random};
-use crate::webui;
+use crate::webui::{self, contract::Request as WebRequest};
 use dalapp_kernel::{Error, Result};
 use dalapp_resident::{Code, Envelope, Intent, PROTOCOL, Resident, Response};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ pub enum Call {
     Session,
     Shutdown,
     Use {
-        data: Value,
+        data: WebRequest,
     },
     Notices {
         foreground: bool,
@@ -148,7 +148,6 @@ impl Endpoint {
                 label: String::new(),
                 expires: 0,
                 rights: Rights {
-                    local: true,
                     assistants: Default::default(),
                     send: true,
                     stop: true,
@@ -237,33 +236,34 @@ impl Endpoint {
                     handled: serde_json::from_value(batch).map_err(|_| Error::Invalid)?,
                 }));
             }
-            Call::Use { data } => match field(&data, "op")? {
-                "create_assistant" => {
-                    return Ok(intent(Intent::Create {
-                        name: field(&data, "name")?.into(),
-                    }));
+            Call::Use { data } => match data {
+                WebRequest::CreateAssistant(d) => {
+                    return Ok(intent(Intent::Create { name: d.name }));
                 }
-                "create_project" => {
+                WebRequest::CreateProject(d) => {
                     return Ok(intent(Intent::Project {
                         target: dalapp_kernel::Target {
                             home: home.into(),
-                            assistant: field(&data, "assistant")?.into(),
+                            assistant: d.assistant,
                         },
-                        name: field(&data, "name")?.into(),
+                        name: d.name,
                         shared: false,
                         access: None,
                     }));
                 }
-                "pair_status" | "pair_code" | "pair_cancel" | "unpair" => {
-                    self.pairing.local(host, &data)?
-                }
-                "visits" | "invite_visitor" | "visitor_rights" | "join_visitor" | "visit"
-                | "forget_visit" => self.pairing.guests(host, &data)?,
-                "commands" => self
-                    .pairing
-                    .settings
-                    .commands(host, field(&data, "assistant")?)?,
-                _ => self.pairing.settings.use_case(host, &self.grant, &data)?,
+                WebRequest::PairStatus(_)
+                | WebRequest::PairCode(_)
+                | WebRequest::PairCancel(_)
+                | WebRequest::Unpair(_) => self.pairing.local(host, data)?,
+                WebRequest::Visits(_)
+                | WebRequest::InviteVisitor(_)
+                | WebRequest::VisitorRights(_)
+                | WebRequest::JoinVisitor(_)
+                | WebRequest::VisitDialog(_)
+                | WebRequest::VisitSend(_)
+                | WebRequest::ForgetVisit(_) => self.pairing.guests(host, data)?,
+                WebRequest::Commands(d) => self.pairing.settings.commands(host, &d.assistant)?,
+                _ => self.pairing.settings.use_case(host, &self.grant, data)?,
             },
             Call::Register {
                 assistant,

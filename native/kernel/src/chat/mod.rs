@@ -8,8 +8,10 @@ use serde_json::Value;
 pub const MAX_TOOLS: usize = 128;
 
 pub(crate) mod attachments;
+pub use attachments::{Attachment, AttachmentInput};
 mod catalog;
 mod diagnostics;
+pub use diagnostics::LogOutcome;
 mod effects;
 pub(crate) use effects::{OPTIONAL_SUMMARY, register_unknown, valid_receipt};
 pub use effects::{Operation, Outcome, PendingReceipt};
@@ -34,7 +36,7 @@ pub use context::{ContextMeter, Reading};
 pub(crate) use context::{NextRequest, cost, framed, measure};
 mod compact;
 pub(crate) use compact::inherit as inherit_compaction;
-pub use compact::{CompactionChoice, Policy as CompactionPolicy};
+pub use compact::{CompactionChoice, Policy as CompactionPolicy, SummaryRejection};
 pub(crate) use compact::{CompactionGuard, numbered, original};
 pub(crate) use compact::{preference, threshold};
 pub use consolidation::{MemoryChangeDetail, MemoryChanges, MemoryJob};
@@ -43,19 +45,24 @@ pub(crate) mod media;
 mod profile;
 pub use media::MediaRules;
 mod prompt;
-pub use profile::{ContactVoice, OwnerProfile, Profile};
+pub use profile::{ContactVoice, OwnerProfile, Profile, ProfileDifference, TtsProvider};
 pub(crate) use profile::{ProfileChange, contact_voice, valid_display_name};
 mod history;
 mod timeline;
 mod translate;
 pub use history::{Cursor, Page, Record};
 pub(crate) use history::{batch_messages, page as history_page, refused_pair, turn_usage_from};
+pub use plan::Plan;
 pub(crate) use timeline::project as project_turn;
-pub use timeline::{Checkpoint, Line, Timeline, Transcript};
-pub use translate::{Translate, Translation};
+pub use timeline::{
+    Checkpoint, FileHistoryDetails, FileHistoryEdit, HistoryContent, HistoryDetail, HistoryDetails,
+    HistoryOutcome, HistorySeverity, Line, Timeline, ToolHistorySummary, ToolHistoryView,
+    Transcript,
+};
+pub use translate::{DialogNotes, Translate, Translation, TranslationOutcome, TranslationUpdate};
 mod question;
-pub use question::Seen;
 pub(crate) use question::invalidate;
+pub use question::{ReplacementReceipt, Seen};
 mod services;
 pub use services::{
     Composer, ModelRecord, Preset, ReasoningEffort, Selection, Service, Settings, Temperature,

@@ -20,31 +20,33 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireNetworkPanelNode
+import com.henry.dalapp.contract.resident.WireNetworkPanelSource
 import com.henry.dalapp.network.*
 import com.henry.dalapp.ui.components.DalappDialogBody
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-internal data class NetworkEditTarget(val source: NetworkSource, val node: NetworkNode? = null)
+internal data class NetworkEditTarget(val source: WireNetworkPanelSource, val node: WireNetworkPanelNode? = null)
 
 @Composable
 internal fun NetworkEditDialog(network: NetworkPageBinding.Actions, target: NetworkEditTarget, dismiss: () -> Unit, saved: () -> Unit) {
     val (source, node) = target
-    val copy = source.subscription && node != null
+    val copy = node?.copy_on_edit == true
     val originalName = node?.name ?: source.name
     val initialName = if (copy) stringResource(R.string.network_edit_copy_name, originalName.take(250)) else originalName
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     // Draft credentials intentionally never enter saved instance state.
     var name by remember { mutableStateOf(initialName) }
-    var url by remember { mutableStateOf(source.url.orEmpty()) }
+    var url by remember { mutableStateOf(source.secret.orEmpty()) }
     var useLink by remember { mutableStateOf(false) }
     var link by remember { mutableStateOf("") }
     var changes by remember { mutableStateOf(emptyMap<NodeField, String>()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val changedConnection = when {
-        node == null -> url.trim() != source.url.orEmpty()
+        node == null -> url.trim() != source.secret.orEmpty()
         useLink -> link.isNotBlank()
         else -> changes.isNotEmpty()
     }
@@ -104,8 +106,8 @@ internal fun NetworkEditDialog(network: NetworkPageBinding.Actions, target: Netw
                     if (useLink) {
                         EditField(R.string.network_edit_link_label, link, busy, secret = true) { link = it; error = null }
                     } else {
-                        for (field in NodeField.entries) if (field.name in node.config) key(field) {
-                            val original = node.config.getValue(field.name)
+                        for (field in NodeField.entries) if (field.name in node.secret) key(field) {
+                            val original = node.secret.getValue(field.name)
                             EditField(field.label, changes[field] ?: original, busy, field.secret, number = field == NodeField.PORT) {
                                 changes = if (it == original) changes - field else changes + (field to it)
                                 error = null

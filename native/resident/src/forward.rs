@@ -2,20 +2,20 @@
 //! Platform authentication and transport framing stay outside the JSON body.
 use crate::{Code, PROTOCOL, Resident, Response};
 use dalapp_kernel::{Credential, Error, Grant, Result, Scope, Submission, Target, chat::Seen};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 
 // Includes worst-case JSON escapes for an otherwise valid 64 KiB message.
 pub const FORWARD_LIMIT: usize = 400 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Message {
-    protocol: u32,
-    target: Target,
-    request: String,
-    text: String,
+pub struct ForwardMessage {
+    pub protocol: u32,
+    pub target: Target,
+    pub request: String,
+    pub text: String,
 }
 
 impl Resident {
@@ -49,7 +49,7 @@ impl Resident {
         if bytes.len() > FORWARD_LIMIT {
             return Response::Error(Code::Budget);
         }
-        let Ok(message) = serde_json::from_slice::<Message>(bytes) else {
+        let Ok(message) = serde_json::from_slice::<ForwardMessage>(bytes) else {
             return Response::Error(Code::Invalid);
         };
         if message.protocol != PROTOCOL {

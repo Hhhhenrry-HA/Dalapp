@@ -1,7 +1,5 @@
 <resources>
     <string name="remote_search_choose">搜索 VPS 好友的聊天</string>
-    <string name="remote_upgrade_server">这台 VPS 上的 Dalapp 版本较旧。请到「我 → 设备管理 → SSH 服务器」，打开这台服务器并升级，再回来继续。</string>
-    <string name="remote_upgrade_computer">请将这台电脑上的 Dalapp 更新到与手机配套的版本，再回来继续。</string>
     <string name="remote_search">搜索聊天记录</string>
     <string name="remote_search_latest">回到最新消息</string>
     <string name="remote_search_scope">点击搜索后，只把关键词发给这台服务器，用于查找这位好友的私聊记录。</string>

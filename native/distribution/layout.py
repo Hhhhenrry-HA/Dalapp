@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import uuid
 
 from release import MAX_MANIFEST, PROGRAM, TARGETS, read_file, require, unsymlinked_dir
 
@@ -14,8 +13,6 @@ UNIT_DIR = Path(".config/systemd/user")
 INSTALL = Path(".local/share") / UNIT.removesuffix(".service")
 ROOT = INSTALL / "home"
 IDENTITY = INSTALL / "identity.env"
-SWITCH = INSTALL / "switch.json"
-PHONE = INSTALL / "phone.json"
 EXPECTED_HOME = "DALAPP_EXPECTED_HOME"
 HOME_ID = re.compile(r"[a-f0-9]{32}")
 SLOTS = INSTALL / "slots"
@@ -37,22 +34,6 @@ def exclusive(path, data):
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
-
-
-def sync_dir(path):
-    if os.name == "posix":
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def atomic_file(root, name, data):
-    part = root / (f".{name}-" + uuid.uuid4().hex)
-    exclusive(part, data)
-    os.replace(part, root / name)
-    sync_dir(root)
 
 
 def slot_name(value):

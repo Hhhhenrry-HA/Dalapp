@@ -7,16 +7,16 @@ use dalapp_kernel::{
     channels::{self, Schedule},
     chat,
     resources::{
-        Access, Audience, Kind, MemoryBook, MemoryCursor, MemoryEdit, MemoryKey, Reply, SkillDraft,
-        SkillSource,
+        self, Access, Audience, Kind, MemoryBook, MemoryCursor, MemoryEdit, MemoryKey, Reply,
+        SkillDraft, SkillSource,
     },
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::atomic::Ordering;
 
-pub const PROTOCOL: u32 = 1;
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub use crate::generated::PROTOCOL;
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
     Unsupported,
@@ -110,12 +110,10 @@ impl Envelope {
         request.map_err(|_| Code::Invalid)
     }
 }
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
     Identify {},
-    /// Separate from Identify: this read requires a confirmed managing owner.
-    PhoneActions {},
     PendingLocal {
         address: String,
         after: Option<i64>,
@@ -203,6 +201,7 @@ pub enum Intent {
         room: i64,
         id: i64,
         limit: usize,
+        with_cursor: Option<bool>,
     },
     SearchWork {
         target: Target,
@@ -259,18 +258,17 @@ pub enum Intent {
     AcceptShare {
         address: String,
         text: String,
-        files: Vec<Value>,
+        files: Vec<chat::Attachment>,
     },
     DiscardShare {
         files: Vec<String>,
     },
     PhoneReply {
-        notice: channels::Notice,
+        run: i64,
+        reply: String,
         text: String,
-    },
-    KeepPhoneReply {
-        notice: channels::Notice,
-        text: String,
+        received: dalapp_kernel::ReplySurface,
+        current: dalapp_kernel::ReplySurface,
     },
     ReplyDraft {
         address: String,
@@ -291,10 +289,12 @@ pub enum Intent {
         enabled: bool,
         requirements: Option<String>,
     },
+    PrepareAttachment {
+        name: Option<String>,
+        mime: Option<String>,
+    },
     InspectAttachment {
-        id: String,
-        name: String,
-        mime: String,
+        input: dalapp_kernel::chat::AttachmentInput,
         #[serde(default)]
         shared: bool,
     },
@@ -306,6 +306,11 @@ pub enum Intent {
     Draft {
         address: String,
         edit: Option<dalapp_kernel::inbox::Draft>,
+    },
+    SaveGroupDraft {
+        address: String,
+        prior: Option<dalapp_kernel::inbox::Draft>,
+        edit: dalapp_kernel::inbox::GroupDraftEdit,
     },
     Display {
         address: String,
@@ -645,7 +650,7 @@ pub enum Intent {
         before: Option<channels::BeforeTask>,
         limit: usize,
     },
-    ChangeTimer {
+    ChangeCalendar {
         stamp: channels::PlanStamp,
         change: channels::ClockChange,
     },
@@ -745,6 +750,9 @@ pub enum Intent {
         #[serde(default)]
         draft: channels::GroupMeterDraft,
     },
+    GroupSummaryService {
+        seen: channels::GroupStamp,
+    },
     CompactGroup {
         room: i64,
         revision: i64,
@@ -767,6 +775,7 @@ pub enum Intent {
         search: Option<String>,
         before: Option<i64>,
         limit: Option<usize>,
+        with_cursor: Option<bool>,
     },
     Mention {
         room: i64,
@@ -851,6 +860,12 @@ pub enum Intent {
     },
     ProjectPermissions {
         target: Target,
+        #[serde(default)]
+        destination: bool,
+    },
+    WorkspaceName {
+        naming: dalapp_kernel::resources::WorkspaceNaming,
+        raw: String,
     },
     SystemDocuments {
         operation: dalapp_kernel::resources::DocumentAction,
@@ -1055,8 +1070,7 @@ impl Intent {
         use dalapp_kernel::resources::WorkspaceAction as W;
         match self {
             CommissionState { revoke, .. } => Some(!revoke),
-            PhoneActions {}
-            | PeerDialog { .. }
+            PeerDialog { .. }
             | FindMessages {
                 scope: channels::JournalScope::Private { .. },
                 ..
@@ -1177,6 +1191,13 @@ impl Resident {
         .encode()
     }
     pub fn accept(&self, request: Envelope) -> Response {
+        self.accept_checked(request, || Ok(()))
+    }
+
+    /// A paired device can lose its grant while admission waits for an idle
+    /// summary. Reacquire the current grant after that wait and keep it through
+    /// the local operation, never across maintenance or a network exchange.
+    pub fn accept_checked<G>(&self, request: Envelope, authorize: impl FnOnce() -> Result<G>) -> Response {
         if request.protocol != PROTOCOL {
             return Response::Error(Code::Unsupported);
         }
@@ -1184,12 +1205,6 @@ impl Resident {
             && request.home.as_deref() != Some(self.identity())
         {
             return Response::Error(Code::Denied);
-        }
-        if matches!(request.intent, Intent::Shutdown {}) {
-            return match self.request_shutdown() {
-                Ok(()) => Response::Ok(Value::Null),
-                Err(e) => Response::Error(e.into()),
-            };
         }
         let _sending = match request
             .intent
@@ -1204,6 +1219,16 @@ impl Resident {
             Ok(guard) => guard,
             Err(error) => return Response::Error(error.into()),
         };
+        let _authorization = match authorize() {
+            Ok(guard) => guard,
+            Err(error) => return Response::Error(error.into()),
+        };
+        if matches!(request.intent, Intent::Shutdown {}) {
+            return match self.request_shutdown() {
+                Ok(()) => Response::Ok(Value::Null),
+                Err(e) => Response::Error(e.into()),
+            };
+        }
         let Ok(_guard) = self.core.gate.read() else {
             return Response::Error(Code::Storage);
         };
@@ -1216,6 +1241,378 @@ impl Resident {
         }
     }
 }
+#[derive(Deserialize, Serialize)]
+pub struct ContactRow {
+    #[serde(flatten)]
+    pub contact: dalapp_kernel::Contact,
+    review_needed: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ServiceCatalog {
+    pub services: Vec<chat::Service>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ServiceEntry {
+    pub revision: i64,
+    pub definition: Option<chat::Service>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ServiceFault {
+    pub service: String,
+    revision: i64,
+    state: super::State,
+    fault: super::Fault,
+}
+
+/// Which home answered, and the protocol it speaks.
+#[derive(Serialize)]
+struct Identity {
+    home: String,
+    protocol: u32,
+}
+
+pub use dalapp_kernel::channels::CommissionView;
+
+/// The retained end of a confirmed command's combined output.
+#[derive(Serialize)]
+struct TailView {
+    total: u64,
+    bytes: Vec<u8>,
+}
+
+/// Every answer the owner still owes: channel tickets and waiting tool calls.
+#[derive(Serialize)]
+struct ApprovalBoard {
+    channels: Vec<channels::Approval>,
+    tools: Vec<super::approvals::PendingTool>,
+}
+
+/// A live task yields at its next step; an idle one is suspended at once.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Suspension {
+    Yielding,
+    Suspended { cursor: channels::Cursor },
+}
+
+/// A local post either started a run or was refused before any effect.
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum Posted {
+    Admitted { run: i64 },
+    Failed { code: Code },
+}
+
+#[derive(Serialize)]
+struct ContactRemoved {
+    /// Shared documents were withdrawn; the system file picker must refresh.
+    documents_revoked: bool,
+}
+
+#[derive(Serialize)]
+struct MediaRulesView {
+    revision: i64,
+    rules: chat::MediaRules,
+}
+
+/// The identifier a new skill would get, and whether it is free to use.
+#[derive(Serialize)]
+struct SkillName {
+    id: String,
+    valid: bool,
+}
+
+/// The single command the inspected preview allows. Its bound digests are the
+/// ones the owner saw; the resident rechecks them when the answer arrives.
+#[derive(Serialize, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ReviewIntent {
+    ApproveChange,
+    ApproveWrite,
+    ApprovePrivateReply,
+    ApproveLargeWrite {
+        after_sha256: String,
+        previous_id: Option<String>,
+    },
+    ApprovePrivateMedia {
+        parts_sha256: String,
+    },
+    ApproveScopedParts {
+        audience: Audience,
+        parts_sha256: String,
+    },
+    Review {
+        approve: bool,
+    },
+}
+
+/// Everything the owner must see before answering one waiting tool call.
+#[derive(Serialize)]
+struct ReviewView {
+    reviewable: bool,
+    target: Target,
+    run: i64,
+    operation: String,
+    call: chat::ToolCall,
+    file: Option<resources::WritePreview>,
+    large_write: Option<resources::LargeWrite>,
+    reply: Option<Vec<resources::Part>>,
+    private_media: Option<resources::MediaPreview>,
+    scoped_parts: Option<resources::MediaPreview>,
+    /// None while the preview is incomplete; the page must not offer approval.
+    approval: Option<ReviewIntent>,
+    summary: resources::ReviewSummary,
+    forwarded_question: Option<String>,
+}
+
+/// One run's settled facts and live state, for checks and diagnostics.
+#[derive(Serialize)]
+struct RunView {
+    run: i64,
+    phase: Phase,
+    origin: i64,
+    forwarded: bool,
+    question: String,
+    delivery: Option<Version>,
+    over_budget: bool,
+    service: Option<String>,
+    model: Option<String>,
+    usage: Option<chat::TurnUsage>,
+    progress: Option<pump::LiveDraft>,
+    thought: Option<String>,
+    operations: Vec<chat::Operation>,
+    review: Option<String>,
+    resume_step: Option<String>,
+    input_token: Option<String>,
+}
+
+/// The visible turn, its live draft and whatever blocks it.
+#[derive(Serialize)]
+struct TurnView {
+    turn: chat::TurnProgress,
+    progress: Option<pump::LiveDraft>,
+    thought: Option<String>,
+    /// The pending tool review the owner must open.
+    review: Option<String>,
+    resume_step: Option<String>,
+    receipt: Option<chat::PendingReceipt>,
+}
+
+/// A member busy in the room and what the owner must answer for it.
+#[derive(Serialize)]
+struct MemberWork {
+    assistant: String,
+    run: i64,
+    replying: bool,
+    compacting: bool,
+    review: Option<channels::Approval>,
+    tool: Option<super::approvals::PendingTool>,
+    receipt: Option<chat::PendingReceipt>,
+}
+
+/// A stopped reply whose files the owner may still approve.
+#[derive(Serialize)]
+struct MemberRecovery {
+    assistant: String,
+    run: i64,
+    question: String,
+    review: Option<channels::Approval>,
+}
+
+#[derive(Serialize)]
+struct GroupWork {
+    compacting: Option<String>,
+    active: Vec<MemberWork>,
+    waiting: Vec<String>,
+    recoverable: Vec<MemberRecovery>,
+    running: bool,
+    editable: bool,
+}
+
+#[derive(Serialize)]
+struct GroupPostPage {
+    events: Vec<channels::GroupPost>,
+    earlier: Option<i64>,
+}
+
+impl GroupPostPage {
+    fn read(
+        events: Vec<channels::GroupPost>,
+        limit: usize,
+        with_cursor: Option<bool>,
+    ) -> Result<Value> {
+        if with_cursor != Some(true) {
+            return output(events);
+        }
+        let earlier = events
+            .first()
+            .filter(|_| events.len() == limit)
+            .map(|post| post.id);
+        output(Self { events, earlier })
+    }
+}
+
+/// One task-center run with whatever the owner must answer for it.
+#[derive(Serialize)]
+struct TaskRow {
+    #[serde(flatten)]
+    entry: channels::TaskEntry,
+    link: channels::TaskLink,
+    can_stop: bool,
+    review: Option<channels::Approval>,
+    tool: Option<super::approvals::PendingTool>,
+    receipt: Option<chat::PendingReceipt>,
+}
+
+#[derive(Serialize)]
+struct TaskRows {
+    entries: Vec<TaskRow>,
+    more: Option<channels::BeforeTask>,
+}
+
+/// An assistant the owner may hand a plan to, with what that assistant allows.
+#[derive(Serialize, Deserialize)]
+struct TaskPerson {
+    target: Target,
+    name: String,
+    policy: i64,
+    modes: Vec<channels::ApprovalMode>,
+    personal: Option<dalapp_kernel::resources::TaskSpace>,
+    workspaces: Vec<dalapp_kernel::resources::TaskSpace>,
+}
+
+/// Everything the plan editor may offer.
+#[derive(Serialize, Deserialize)]
+struct TaskChoices {
+    people: Vec<TaskPerson>,
+    services: Vec<chat::Service>,
+    title_limit: usize,
+    instruction_limit: usize,
+    min_minutes: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDraft {
+    choices: TaskChoices,
+    remote: bool,
+    previous: Option<channels::PlanStamp>,
+    previous_timing: Option<channels::Timing>,
+    title: String,
+    instruction: String,
+    start: String,
+    zone: String,
+    repeat: channels::RepeatChoice,
+    minutes: String,
+    notice: channels::TaskNotice,
+    kind: Option<channels::CalendarKind>,
+    assistant: Option<String>,
+    service: Option<String>,
+    model: Option<String>,
+    workspace: Option<resources::TaskSpace>,
+    mode: channels::ApprovalMode,
+}
+
+#[derive(Serialize, Default)]
+pub struct TaskPreview {
+    kinds: Vec<channels::CalendarKind>,
+    title_invalid: bool,
+    instruction_invalid: bool,
+    release_invalid: bool,
+    interval_invalid: bool,
+    check_unsupported: bool,
+    mode_invalid: bool,
+    owner_missing: bool,
+    model_missing: bool,
+    workspace_missing: bool,
+    edit: Option<channels::PlanEdit>,
+}
+
+impl TaskDraft {
+    pub fn preview(self) -> TaskPreview {
+        use channels::{Assignment, CalendarKind, TaskKind};
+        let kinds = if self.remote {
+            vec![CalendarKind::Work, CalendarKind::Check]
+        } else {
+            vec![CalendarKind::Reminder, CalendarKind::Work, CalendarKind::Check, CalendarKind::Release]
+        };
+        let kind = self.kind.unwrap_or(kinds[0]);
+        let title = self.title.trim();
+        let instruction = self.instruction.trim();
+        let repeat = self.repeat.edit(&self.start, &self.minutes, self.previous_timing.as_ref());
+        let mut result = TaskPreview {
+            title_invalid: !channels::plan_title_valid(title),
+            instruction_invalid: !channels::plan_instruction_valid(instruction, false),
+            release_invalid: kind == CalendarKind::Release
+                && !channels::plan_instruction_valid(instruction, true),
+            interval_invalid: self.repeat == channels::RepeatChoice::Interval && repeat.is_none(),
+            ..TaskPreview::default()
+        };
+        let assignment = match kind {
+            CalendarKind::Reminder => Some(Assignment::Reminder),
+            CalendarKind::Release => Some(Assignment::Release),
+            CalendarKind::Work | CalendarKind::Check => {
+                let person = self.choices.people.iter().find(|p| Some(p.target.assistant.as_str()) == self.assistant.as_deref());
+                let selection = self.choices.services.iter().find_map(|s| {
+                    if Some(s.id.as_str()) != self.service.as_deref() {
+                        return None;
+                    }
+                    s.models.iter().find(|m| Some(m.name.as_str()) == self.model.as_deref()).map(|m| (s, m))
+                });
+                result.owner_missing = person.is_none();
+                result.model_missing = selection.is_none();
+                result.workspace_missing = !person.is_some_and(|p| {
+                    self.workspace.as_ref().is_some_and(|space| p.workspaces.contains(space))
+                });
+                result.check_unsupported = kind == CalendarKind::Check && selection.is_some_and(|(_, m)| !m.tools);
+                result.mode_invalid = person.is_some_and(|p| !p.modes.contains(&self.mode));
+                match (person, selection, self.workspace) {
+                    (Some(person), Some((service, model)), Some(workspace))
+                        if !result.workspace_missing && !result.check_unsupported && !result.mode_invalid =>
+                    {
+                        Some(Assignment::Assistant {
+                            target: person.target.clone(),
+                            policy: person.policy,
+                            service: service.id.clone(),
+                            service_revision: service.revision,
+                            workspace,
+                            model: model.name.clone(),
+                            kind: if kind == CalendarKind::Work { TaskKind::Work } else { TaskKind::Check },
+                            mode: self.mode,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if kinds.contains(&kind) && !result.title_invalid && !result.instruction_invalid && !result.release_invalid
+            && let (Some(repeat), Some(assignment)) = (repeat, assignment)
+        {
+            result.edit = Some(channels::PlanEdit {
+                previous: self.previous,
+                title: title.into(),
+                instruction: instruction.into(),
+                timing: channels::Timing { start: self.start, zone: self.zone, repeat },
+                notice: self.notice,
+                assignment,
+            });
+        }
+        result.kinds = kinds;
+        result
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ModelChoices {
+    #[serde(flatten)]
+    composer: chat::Composer,
+    pub available: Vec<chat::Service>,
+    pub faults: Vec<ServiceFault>,
+}
+
 fn output(value: impl Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(|_| Error::Content)
 }
@@ -1236,15 +1633,15 @@ impl Core {
         target: &Target,
         run: i64,
         phase: Phase,
-    ) -> Result<(Value, Option<String>, Option<String>)> {
+    ) -> Result<(Option<pump::LiveDraft>, Option<String>, Option<String>)> {
         if phase != Phase::Requesting {
-            return Ok((Value::Null, None, None));
+            return Ok((None, None, None));
         }
         let review = self.inbox.operation(target, run)?;
         let live = self.live.lock().map_err(|_| Error::Poisoned)?;
         let entry = live.get(&run);
         Ok((
-            output(entry)?,
+            entry.map(pump::Live::draft),
             entry.and_then(|l| l.thought().map(str::to_owned)),
             review,
         ))
@@ -1258,6 +1655,33 @@ impl Core {
         }
         Ok(plan)
     }
+    fn confirm_scheduled_plan(&self, plan: &channels::Plan) -> Result<channels::Plan> {
+        let service = self.home.services(&self.owner)?.into_iter()
+            .find(|s| s.id == plan.service && s.models.iter().any(|m| m.name == plan.model))
+            .ok_or(Error::Missing)?;
+        if !self.models()?.usable(&service.id, service.revision) {
+            return Err(Error::Missing);
+        }
+        self.home.confirm_plan(&self.owner, plan, &*self.ports.zones, pump::now()?)
+    }
+
+    // The owner acts on a calendar stamp, never a client guess about the
+    // executor. Both writes recheck that exact revision under their own lock.
+    fn change_calendar(&self, stamp: channels::PlanStamp, change: channels::ClockChange) -> Result<Option<channels::TaskLink>> {
+        use channels::{ClockChange, TaskLink};
+        let (h, k) = (&self.home, &self.owner);
+        let Some(plan) = h.calendar_plan(k, &stamp)? else {
+            return Ok(h.change_timer(k, &stamp, change, &*self.ports.zones, pump::now()?)?.map(TaskLink::Clock));
+        };
+        match change {
+            ClockChange::Run { request } => return Ok(Some(TaskLink::Run(h.run_plan_now(k, &plan, &request)?.run))),
+            ClockChange::Pause => { h.pause_plan(k, &plan)?; }
+            ClockChange::Resume => { self.confirm_scheduled_plan(&plan)?; }
+            ClockChange::Delete => h.delete_plan(k, &plan)?,
+        }
+        Ok(None)
+    }
+
     /// Group controls act on the roster the window showed.
     fn group_at(&self, room: i64, revision: i64) -> Result<channels::Group> {
         let group = self.home.group(&self.owner, room)?;
@@ -1266,43 +1690,152 @@ impl Core {
         }
         Ok(group)
     }
-    fn task_page(&self, page: channels::TaskPage, active: bool) -> Result<Value> {
+    /// Open runs carry what the owner must answer; history rows never do.
+    fn task_page(&self, page: channels::TaskPage, active: bool) -> Result<TaskRows> {
         let (h, k) = (&self.home, &self.owner);
-        let mut result = output(&page)?;
-        if active {
-            let tools = self.inbox.pending()?;
-            let views = h.channel_approvals(k)?;
-            for (index, item) in page.entries.iter().enumerate() {
-                let Some(run) = item.run else { continue };
-                let row = &mut result["entries"][index];
-                row["review"] = output(views.iter().find(|v| v.ticket.run == run))?;
-                row["tool"] = output(tools.iter().find(|v| v["run"] == run))?;
-                if matches!(
-                    item.status,
-                    channels::EntryStatus::Agent(channels::TaskOutcome::Unknown)
-                ) {
-                    row["receipt"] = output(h.pending_receipt(k, run, Some(&item.instruction))?)?;
+        let (mut tools, mut views) = if active {
+            (self.inbox.pending()?, h.channel_approvals(k)?)
+        } else {
+            (vec![], vec![])
+        };
+        let mut entries = Vec::with_capacity(page.entries.len());
+        for entry in page.entries {
+            let link = match (entry.run, entry.clock) {
+                (Some(run), None) => channels::TaskLink::Run(run),
+                (None, Some(clock)) => channels::TaskLink::Clock(clock),
+                _ => return Err(Error::Storage),
+            };
+            let mut row = TaskRow {
+                link,
+                can_stop: active && entry.active && entry.run.is_some() && entry.status != channels::TaskOutcome::Unknown,
+                review: None,
+                tool: None,
+                receipt: None,
+                entry,
+            };
+            if let Some(run) = row.entry.run.filter(|_| active) {
+                row.review = views
+                    .iter()
+                    .position(|v| v.ticket.run == run)
+                    .map(|i| views.swap_remove(i));
+                row.tool = tools
+                    .iter()
+                    .position(|v| v.run == run)
+                    .map(|i| tools.swap_remove(i));
+                if row.entry.status == channels::TaskOutcome::Unknown {
+                    row.receipt = h.pending_receipt(k, run, Some(&row.entry.instruction))?;
                 }
             }
+            entries.push(row);
         }
-        Ok(result)
+        Ok(TaskRows {
+            entries,
+            more: page.more,
+        })
     }
+    fn review_view(&self, target: Target, run: i64, operation: String) -> Result<ReviewView> {
+        let (h, k) = (&self.home, &self.owner);
+        h.check_run_target(k, run, &target)?;
+        let view = self.inbox.inspect(&target, run, &operation)?;
+        let resources = self.resources();
+        let file = resources.inspect_write(&view)?;
+        let large_write = resources.inspect_large_write(&view)?;
+        let reply = resources.inspect_private_reply(&view)?;
+        let media = resources.inspect_media(&view)?;
+        let approval = if view.owner_change() {
+            Some(ReviewIntent::ApproveChange)
+        } else if file.is_some() {
+            Some(ReviewIntent::ApproveWrite)
+        } else if reply.is_some() {
+            Some(ReviewIntent::ApprovePrivateReply)
+        } else if let Some(large) = &large_write {
+            Some(ReviewIntent::ApproveLargeWrite {
+                after_sha256: large.after_sha256.clone(),
+                previous_id: large.previous.as_ref().map(|p| p.id.clone()),
+            })
+        } else if let Some(media) = &media {
+            let parts_sha256 = media.parts_sha256.clone();
+            Some(match view.audience.ok_or(Error::Stale)? {
+                Audience::Private => ReviewIntent::ApprovePrivateMedia { parts_sha256 },
+                audience => ReviewIntent::ApproveScopedParts {
+                    audience,
+                    parts_sha256,
+                },
+            })
+        } else if view.needs_content() {
+            None
+        } else {
+            Some(ReviewIntent::Review { approve: true })
+        };
+        let summary = resources.inspect_summary(&view)?;
+        let source = h.status(k, run)?;
+        let (private_media, scoped_parts) = if view.private {
+            (media, None)
+        } else {
+            (None, media)
+        };
+        let forwarded_question = source.forwarded.then_some(source.question);
+        let reviewable = resources.reviewable(&view, &summary, forwarded_question.as_deref())?;
+        Ok(ReviewView {
+            reviewable,
+            target: view.target.clone(),
+            run: view.run,
+            operation: view.operation.clone(),
+            call: view.call.clone(),
+            file,
+            large_write,
+            reply,
+            private_media,
+            scoped_parts,
+            approval: approval.filter(|_| reviewable),
+            summary,
+            forwarded_question,
+        })
+    }
+
+    // Every acceptance must match the same projection offered to the owner.
+    // Refusal deliberately does not depend on rendering or decoding the material.
+    fn allow_review(&self, target: Target, run: i64, operation: String, intent: ReviewIntent) -> Result<()> {
+        let view = self.review_view(target, run, operation)?;
+        if !view.reviewable {
+            return Err(Error::Denied);
+        }
+        if view.approval.as_ref() != Some(&intent) {
+            return Err(match intent {
+                ReviewIntent::Review { .. } => Error::Denied,
+                ReviewIntent::ApprovePrivateMedia { .. } if view.private_media.is_none() => Error::Denied,
+                ReviewIntent::ApproveScopedParts { audience, .. } if !matches!(view.approval, Some(ReviewIntent::ApproveScopedParts { audience: current, .. }) if audience == current) => Error::Denied,
+                _ => Error::Stale,
+            });
+        }
+        let answer = if matches!(intent, ReviewIntent::ApproveChange) { Answer::AcceptChange } else { Answer::Allow };
+        self.inbox.decide(&view.target, run, &view.operation, answer)?;
+        Ok(())
+    }
+
     fn handle(&self, intent: Intent) -> Result<Value> {
         use Intent::*;
         let (h, k) = (&self.home, &self.owner);
         // Reading must not drive the scheduler. Only writes which can create
         // work or free a lane need to wake it.
         let result = match intent {
-            Identify {} => return Ok(json!({"home":self.id,"protocol":PROTOCOL})),
-            PhoneActions {} => return Ok(json!({"home":self.id})),
+            Identify {} => {
+                return output(Identity {
+                    home: self.id.clone(),
+                    protocol: PROTOCOL,
+                });
+            }
             Shutdown {} => return Err(Error::Denied),
             PendingLocal { address, after } => return output(h.pending_local(k, &address, after)?),
             Outbox { address, change } => return output(h.outbox(k, &address, change)?),
             PostLocal { target, post } => {
                 use dalapp_kernel::outbox::Posting;
-                match h.post_local(k, &target, post, &self.models()?.installed())? {
-                    Posting::Admitted(run) => json!({"run":run}),
-                    Posting::Undelivered(error) => return Ok(json!({"failed":Code::from(error)})),
+                let posting = h.post_local(k, &target, post, &self.models()?.installed())?;
+                match posting {
+                    Posting::Admitted(run) => output(Posted::Admitted { run })?,
+                    Posting::Undelivered(error) => {
+                        return output(Posted::Failed { code: Code::from(error) });
+                    }
                 }
             }
             CompressionPreference {} => return output(h.compression_preference(k)?),
@@ -1312,54 +1845,8 @@ impl Core {
                 focus,
                 owner_notes,
             } => {
-                let page = match (focus, after) {
-                    (Some((seq, revision)), None) => h.history_at(k, &target, seq, revision)?,
-                    (None, cursor) => h.history(k, &target, "", cursor.as_ref(), 8)?,
-                    _ => return Err(Error::Invalid),
-                };
-                let view = h.composer(k, &target)?;
-                if page.revision != view.history_epoch {
-                    return Err(Error::Stale);
-                }
-                // Reuse the last matching provider reading. Do not walk an
-                // entire private history on each phone status refresh.
-                let mut context = Value::Null;
-                if owner_notes
-                    && let Some(selected) = &view.selected
-                    && selected.model.token_budget
-                    && let Some(last) = page.records.first()
-                    && last.service.as_ref() == Some(&selected.service)
-                    && last.model.as_ref() == Some(&selected.model.name)
-                    && let Some(usage) = &last.usage
-                    && matches!(usage.source, chat::UsageSource::Reported)
-                    && let Some(input) = usage.counts.input
-                {
-                    context =
-                        json!({"units": input, "limit": view.input_limit, "trigger": view.trigger});
-                }
-                let records=page.records.into_iter().map(|record| {
-                    let additions=record.additions.iter().map(|v|json!({"text":v.text,"fragment":v.fragment})).collect::<Vec<_>>();
-                    let files=match record.version{
-                        Some(run) if record.has_reply=>self.resources().released_files(&target,run,Audience::Private)?,
-                        _=>false,
-                    };
-                    let phase=match record.version{
-                        Some(run) if record.answer.is_none() && !record.has_reply => Some(h.status(k,run)?.phase),
-                        _=>None,
-                    };
-                    let mut row=json!({"seq":record.seq,"run":record.version,"question":record.question,"additions":additions,
-                        "files":files,"phase":phase,"answer":record.answer,"answered":record.has_reply || record.answer.is_some()});
-                    if owner_notes {
-                        row["notes"] = h.dialog_notes(k, &target, &record)?;
-                    }
-                    Ok(row)
-                }).collect::<Result<Vec<_>>>()?;
-                let mut result = json!({"records":records,"next":page.next,"selection":view.revision,
-                    "policy":view.policy,"history":page.revision,"ready":view.selected.is_some()});
-                if !context.is_null() {
-                    result["context"] = context;
-                }
-                return Ok(result);
+                let (page, _) = self.peer_dialog(target, after, focus, owner_notes)?;
+                return output(page);
             }
             Commission {
                 target,
@@ -1392,14 +1879,12 @@ impl Core {
                 if !request.starts_with("link:") {
                     return Err(Error::Denied);
                 }
-                let run = h.commission_receipt(k, &target, &request)?;
-                let (mut phase, mut answer, mut active) =
-                    h.commission_state(k, &target, &request)?;
-                if revoke && active {
-                    self.stop_run(run)?;
-                    (phase, answer, active) = h.commission_state(k, &target, &request)?;
+                let mut found = h.commission_state(k, &target, &request)?;
+                if let Some((run, view)) = &found && revoke && view.active {
+                    self.stop_run(*run)?;
+                    found = h.commission_state(k, &target, &request)?;
                 }
-                return Ok(json!({"phase":phase,"active":active,"answer":answer}));
+                return output(found.map(|(_, view)| view));
             }
             PublicFeed {
                 room,
@@ -1457,7 +1942,14 @@ impl Core {
                 seq,
                 limit,
             } => return output(h.locate_work(k, &target, id, seq, limit)?),
-            LocatePost { room, id, limit } => return output(h.locate_post(k, room, id, limit)?),
+            LocatePost {
+                room,
+                id,
+                limit,
+                with_cursor,
+            } => {
+                return GroupPostPage::read(h.locate_post(k, room, id, limit)?, limit, with_cursor);
+            }
             SearchWork {
                 target,
                 query,
@@ -1479,6 +1971,9 @@ impl Core {
                 Value::Null
             }
             Draft { address, edit } => return output(h.draft(k, &address, edit)?),
+            SaveGroupDraft { address, prior, edit } => {
+                return output(h.save_group_draft(k, &address, prior, edit)?);
+            }
             Attachment {
                 target,
                 thread,
@@ -1489,16 +1984,14 @@ impl Core {
                 target,
                 name,
                 history,
-            } => json!({"documents_revoked":h.delete_contact(k, &target, &name, history)?}),
-            InspectAttachment {
-                id,
-                name,
-                mime,
-                shared,
             } => {
-                return output(h.inspect_input(k, id, name, mime, shared)?);
+                return output(ContactRemoved {
+                    documents_revoked: h.delete_contact(k, &target, &name, history)?,
+                });
             }
-            Diagnostics {} => return h.diagnostics(k),
+            PrepareAttachment { name, mime } => return output(h.prepare_attachment(k, name, mime)?),
+            InspectAttachment { input, shared } => return output(h.inspect_input(k, input, shared)?),
+            Diagnostics {} => return output(h.diagnostics(k)?),
             ContextReading {
                 target,
                 thread,
@@ -1515,16 +2008,23 @@ impl Core {
                 )?);
             }
             ClearDiagnostics {} => output(h.clear_diagnostics(k)?)?,
-            ReplySettings {} => return h.reply_settings(k),
+            ReplySettings {} => return output(h.reply_settings(k)?),
             SetReplySettings {
                 revision,
                 enabled,
                 requirements,
-            } => return h.set_reply_settings(k, revision, enabled, requirements.as_deref()),
+            } => {
+                return output(h.set_reply_settings(
+                    k,
+                    revision,
+                    enabled,
+                    requirements.as_deref(),
+                )?);
+            }
             PhoneControls { edit } => return output(h.phone_controls(k, edit)?),
-            PhoneWidget { id, edit } => return h.widget(k, id, edit),
+            PhoneWidget { id, edit } => return output(h.widget(k, id, edit)?),
             DeleteWidgets { ids } => return output(h.delete_widgets(k, &ids)?),
-            PhoneSignals { foreground } => return h.phone_signals(k, foreground),
+            PhoneSignals { foreground } => return output(h.phone_signals(k, foreground)?),
             QuickQuestion {
                 target,
                 request,
@@ -1545,22 +2045,21 @@ impl Core {
                 target,
                 request,
                 run,
-            } => return h.quick_answer(k, &target, run, &request),
+            } => return output(h.quick_answer(k, &target, run, &request)?),
             AcceptShare {
                 address,
                 text,
                 files,
-            } => return h.accept_share(k, &address, text, files),
+            } => return output(h.accept_share(k, &address, text, files)?),
             DiscardShare { files } => return output(h.discard_share(k, files)?),
-            PhoneReply { notice, text } => {
-                h.phone_reply(k, &notice, text, &self.models()?.installed())?
+            PhoneReply { run, reply, text, received, current } => {
+                output(h.phone_reply(k, run, &reply, text, received, current, &self.models()?.installed())?)?
             }
-            KeepPhoneReply { notice, text } => return output(h.keep_reply(k, &notice, &text)?),
             ReplyDraft {
                 address,
                 run,
                 accept,
-            } => return h.reply_draft(k, &address, run, accept),
+            } => return output(h.reply_draft(k, &address, run, accept)?),
             Inbox {} => {
                 let mut entries = h.inbox(k)?;
                 for item in &mut entries {
@@ -1577,12 +2076,6 @@ impl Core {
             }
             Display { address, change } => return output(h.display(k, &address, change)?),
             Contacts { after, limit } => {
-                #[derive(Serialize)]
-                struct Row {
-                    #[serde(flatten)]
-                    contact: dalapp_kernel::Contact,
-                    review_needed: bool,
-                }
                 let contacts = h.contacts(k, after.as_deref().unwrap_or(""), limit)?;
                 let mut rows = Vec::with_capacity(contacts.len());
                 for contact in contacts {
@@ -1591,7 +2084,7 @@ impl Core {
                         Some(run) => self.inbox.operation(&contact.target, run)?.is_some(),
                         None => false,
                     };
-                    rows.push(Row {
+                    rows.push(ContactRow {
                         contact,
                         review_needed,
                     });
@@ -1611,7 +2104,11 @@ impl Core {
                 expected,
                 effort,
             } => return output(h.select_effort(k, &target, expected, effort)?),
-            ProviderCatalog {} => return Ok(json!({"services":h.services(k)?})),
+            ProviderCatalog {} => {
+                return output(ServiceCatalog {
+                    services: h.services(k)?,
+                });
+            }
             SuggestModels { ids } => {
                 return output(
                     ids.iter()
@@ -1636,10 +2133,13 @@ impl Core {
             }
             ServiceDefinition { service } => {
                 let (revision, entry) = h.service_definition(k, &service)?;
-                return Ok(json!({"revision":revision,"definition":entry}));
+                return output(ServiceEntry {
+                    revision,
+                    definition: entry,
+                });
             }
             Models { target } => {
-                let mut view = output(h.composer(k, &target)?)?;
+                let composer = h.composer(k, &target)?;
                 // Registered revisions with a known problem, with the owner's next
                 // step. Only usable ones (possibly temporarily unreachable) are offered.
                 let all = h.services(k)?;
@@ -1648,17 +2148,23 @@ impl Core {
                     .iter()
                     .filter_map(|s| {
                         let fault = models.fault(&s.id, s.revision)?;
-                        Some(json!({"service":s.id,"revision":s.revision,
-                            "state":fault.state(),"fault":fault}))
+                        Some(ServiceFault {
+                            service: s.id.clone(),
+                            revision: s.revision,
+                            state: fault.state(),
+                            fault,
+                        })
                     })
                     .collect();
                 let services: Vec<_> = all
                     .into_iter()
                     .filter(|s| models.usable(&s.id, s.revision))
                     .collect();
-                view["available"] = output(services)?;
-                view["faults"] = Value::Array(faults);
-                return Ok(view);
+                return output(ModelChoices {
+                    composer,
+                    available: services,
+                    faults,
+                });
             }
             Choose {
                 target,
@@ -1697,7 +2203,7 @@ impl Core {
                     .cloned()
                     .ok_or(Error::Missing)?;
                 let model = (adapter.open)(self.closing.clone());
-                return output(h.translate_message(
+                let translation = h.translate_message(
                     k,
                     &target,
                     &input,
@@ -1705,11 +2211,12 @@ impl Core {
                     adapter.revision,
                     &*model,
                     &|| self.closing.load(Ordering::Acquire),
-                )?);
+                )?;
+                return output(translation.update(input.line));
             }
             MediaRules { target } => {
                 let (revision, rules) = h.media_rules(k, &target)?;
-                return Ok(json!({"revision":revision,"rules":rules}));
+                return output(MediaRulesView { revision, rules });
             }
             SetMediaRules {
                 target,
@@ -1819,7 +2326,12 @@ impl Core {
                     limit,
                 )?);
             }
-            DismissTurnIssue { target, run, thread, issue } => {
+            DismissTurnIssue {
+                target,
+                run,
+                thread,
+                issue,
+            } => {
                 return output(h.dismiss_turn_issue(k, &target, run, thread, &issue)?);
             }
             TurnProgress {
@@ -1839,22 +2351,38 @@ impl Core {
                 } else {
                     None
                 };
-                return Ok(
-                    json!({"turn":turn,"progress":progress,"thought":thought,"review":review,
-                    "resume_step":resume_step,"receipt":receipt}),
-                );
+                return output(TurnView {
+                    turn,
+                    progress,
+                    thought,
+                    review,
+                    resume_step,
+                    receipt,
+                });
             }
             Run { target, run } => {
                 h.check_run_target(k, run, &target)?;
                 let status = h.status(k, run)?;
                 let (progress, thought, review) = self.progress(&target, run, status.phase)?;
                 let resume_step = self.resume_step(&target, run, status.phase)?;
-                return Ok(
-                    json!({"run":run,"phase":status.phase,"origin":status.origin,"forwarded":status.forwarded,"question":status.question,
-                    "delivery":status.delivery,"over_budget":status.over_budget,"service":status.service,"model":status.model,"usage":status.usage,
-                    "progress":progress,"thought":thought,"operations":h.operations(k,run)?,"review":review,"resume_step":resume_step,
-                    "input_token":h.input_token(k,&target,run)?}),
-                );
+                return output(RunView {
+                    run,
+                    phase: status.phase,
+                    origin: status.origin,
+                    forwarded: status.forwarded,
+                    question: status.question,
+                    delivery: status.delivery,
+                    over_budget: status.over_budget,
+                    service: status.service,
+                    model: status.model,
+                    usage: status.usage,
+                    progress,
+                    thought,
+                    operations: h.operations(k, run)?,
+                    review,
+                    resume_step,
+                    input_token: h.input_token(k, &target, run)?,
+                });
             }
             CheckPrivateStep { target, run, step } => {
                 h.check_private_step(k, &target, run, &step)?;
@@ -1874,7 +2402,10 @@ impl Core {
                     return Err(Error::Denied);
                 }
                 let tail = resources.tail(&operation)?;
-                return Ok(json!({"total":tail.total,"bytes":tail.bytes}));
+                return output(TailView {
+                    total: tail.total,
+                    bytes: tail.bytes,
+                });
             }
             Stop { target, run } => {
                 h.check_run_target(k, run, &target)?;
@@ -1896,14 +2427,16 @@ impl Core {
                 edit,
                 seen,
             } => {
-                return output(h.prepare_replacement(
-                    k,
-                    &target,
-                    expected,
-                    &request,
-                    edit.as_deref(),
-                    &seen,
-                )?);
+                return output(chat::ReplacementReceipt {
+                    run: h.prepare_replacement(
+                        k,
+                        &target,
+                        expected,
+                        &request,
+                        edit.as_deref(),
+                        &seen,
+                    )?,
+                });
             }
             StartPrepared { target, run } => {
                 self.selected(&target)?;
@@ -1937,151 +2470,34 @@ impl Core {
                 Value::Null
             }
             Approvals {} => {
-                return Ok(
-                    json!({"channels":h.channel_approvals(k)?,"tools":self.inbox.pending()?}),
-                );
+                return output(ApprovalBoard {
+                    channels: h.channel_approvals(k)?,
+                    tools: self.inbox.pending()?,
+                });
             }
-            InspectReview {
-                target,
-                run,
-                operation,
-            } => {
-                h.check_run_target(k, run, &target)?;
-                let view = self.inbox.inspect(&target, run, &operation)?;
-                let resources = self.resources();
-                let file = resources.inspect_write(&view)?;
-                let large_write = resources.inspect_large_write(&view)?;
-                let reply = resources.inspect_private_reply(&view)?;
-                let media = resources.inspect_media(&view)?;
-                let approval = if view.owner_change() {
-                    json!({"action":"approve_change"})
-                } else if file.is_some() {
-                    json!({"action":"approve_write"})
-                } else if reply.is_some() {
-                    json!({"action":"approve_private_reply"})
-                } else if let Some(large) = &large_write {
-                    json!({"action":"approve_large_write","after_sha256":large["after_sha256"],"previous_id":large["previous"]["id"]})
-                } else if let Some(media) = &media {
-                    match view.audience.ok_or(Error::Stale)? {
-                        Audience::Private => {
-                            json!({"action":"approve_private_media","parts_sha256":media["parts_sha256"]})
-                        }
-                        audience => {
-                            json!({"action":"approve_scoped_parts","audience":audience,"parts_sha256":media["parts_sha256"]})
-                        }
-                    }
-                } else if view.needs_content() {
-                    Value::Null
-                } else {
-                    json!({"action":"review","approve":true})
-                };
-                let summary = resources.inspect_summary(&view)?;
-                let source = h.status(k, run)?;
-                return Ok(
-                    json!({"target":view.target,"run":view.run,"operation":view.operation,"call":view.call,"file":file,
-                        "large_write":large_write,"reply":reply,"private_media":media.as_ref().filter(|_|view.private),
-                        "scoped_parts":media.as_ref().filter(|_|!view.private),
-                        "approval":approval,"summary":summary,"forwarded_question":source.forwarded.then_some(source.question)}),
-                );
-            }
-            ApproveChange {
-                target,
-                run,
-                operation,
-            } => {
-                h.check_run_target(k, run, &target)?;
-                let view = self.inbox.inspect(&target, run, &operation)?;
-                self.resources().inspect_summary(&view)?;
-                self.inbox
-                    .decide(&target, run, &operation, Answer::AcceptChange)?;
+            InspectReview { target, run, operation } => return output(self.review_view(target, run, operation)?),
+            ApproveChange { target, run, operation } => {
+                self.allow_review(target, run, operation, ReviewIntent::ApproveChange)?;
                 Value::Null
             }
-            ApprovePrivateReply {
-                target,
-                run,
-                operation,
-            } => {
-                let view = self.inbox.inspect(&target, run, &operation)?;
-                self.resources()
-                    .inspect_private_reply(&view)?
-                    .ok_or(Error::Stale)?;
-                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
+            ApprovePrivateReply { target, run, operation } => {
+                self.allow_review(target, run, operation, ReviewIntent::ApprovePrivateReply)?;
                 Value::Null
             }
-            ApprovePrivateMedia {
-                target,
-                run,
-                operation,
-                parts_sha256,
-            } => {
-                let view = self.inbox.inspect(&target, run, &operation)?;
-                if !view.private || view.audience != Some(Audience::Private) {
-                    return Err(Error::Denied);
-                }
-                let inspected = self.resources().inspect_media(&view)?.ok_or(Error::Stale)?;
-                if inspected.get("parts_sha256").and_then(Value::as_str)
-                    != Some(parts_sha256.as_str())
-                {
-                    return Err(Error::Stale);
-                }
-                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
+            ApprovePrivateMedia { target, run, operation, parts_sha256 } => {
+                self.allow_review(target, run, operation, ReviewIntent::ApprovePrivateMedia { parts_sha256 })?;
                 Value::Null
             }
-            ApproveScopedParts {
-                target,
-                run,
-                operation,
-                audience,
-                parts_sha256,
-            } => {
-                h.check_run_target(k, run, &target)?;
-                let view = self.inbox.inspect(&target, run, &operation)?;
-                if audience == Audience::Private || view.audience != Some(audience) {
-                    return Err(Error::Denied);
-                }
-                let inspected = self.resources().inspect_media(&view)?.ok_or(Error::Stale)?;
-                if inspected["parts_sha256"] != parts_sha256 {
-                    return Err(Error::Stale);
-                }
-                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
+            ApproveScopedParts { target, run, operation, audience, parts_sha256 } => {
+                self.allow_review(target, run, operation, ReviewIntent::ApproveScopedParts { audience, parts_sha256 })?;
                 Value::Null
             }
-            ApproveWrite {
-                target,
-                run,
-                operation,
-            } => {
-                // Unlike a full owner review, the panel identifies the destination
-                // by its visible name. Resolve the same immutable operation again:
-                // another window may have added a lookalike since inspection.
-                let view = self.inbox.inspect(&target, run, &operation)?;
-                self.resources().inspect_write(&view)?.ok_or(Error::Stale)?;
-                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
+            ApproveWrite { target, run, operation } => {
+                self.allow_review(target, run, operation, ReviewIntent::ApproveWrite)?;
                 Value::Null
             }
-            ApproveLargeWrite {
-                target,
-                run,
-                operation,
-                after_sha256,
-                previous_id,
-            } => {
-                let view = self.inbox.inspect(&target, run, &operation)?;
-                let inspected = self
-                    .resources()
-                    .inspect_large_write(&view)?
-                    .ok_or(Error::Stale)?;
-                let actual_after = inspected.get("after_sha256").and_then(Value::as_str);
-                let actual_prev = inspected
-                    .get("previous")
-                    .and_then(|p| p.get("id"))
-                    .and_then(Value::as_str);
-                if actual_after != Some(after_sha256.as_str())
-                    || actual_prev != previous_id.as_deref()
-                {
-                    return Err(Error::Stale);
-                }
-                self.inbox.decide(&target, run, &operation, Answer::Allow)?;
+            ApproveLargeWrite { target, run, operation, after_sha256, previous_id } => {
+                self.allow_review(target, run, operation, ReviewIntent::ApproveLargeWrite { after_sha256, previous_id })?;
                 Value::Null
             }
             ReadReviewWrite {
@@ -2129,16 +2545,11 @@ impl Core {
                 approve,
             } => {
                 h.check_run_target(k, run, &target)?;
-                let answer = if approve {
-                    // A delivery has its own recipient and content review.
-                    if self.inbox.inspect(&target, run, &operation)?.delivery() {
-                        return Err(Error::Denied);
-                    }
-                    Answer::Allow
+                if approve {
+                    self.allow_review(target, run, operation, ReviewIntent::Review { approve: true })?;
                 } else {
-                    Answer::Refuse
-                };
-                self.inbox.decide(&target, run, &operation, answer)?;
+                    self.inbox.decide(&target, run, &operation, Answer::Refuse)?;
+                }
                 Value::Null
             }
             Released {
@@ -2203,14 +2614,14 @@ impl Core {
             TaskEntry { link } => {
                 let item = h.task_entry(k, link)?;
                 let active = item.active;
-                let mut result = self.task_page(
+                let page = self.task_page(
                     channels::TaskPage {
                         entries: vec![item],
                         more: None,
                     },
                     active,
                 )?;
-                return Ok(result["entries"][0].take());
+                return output(page.entries.into_iter().next().ok_or(Error::Missing)?);
             }
             TaskTranscript { run } => return output(h.task_transcript(k, run)?),
             TaskOptions {} => {
@@ -2240,13 +2651,22 @@ impl Core {
                         .into_iter()
                         .map(dalapp_kernel::resources::TaskSpace::from)
                         .collect();
-                    people.push(json!({"target":target,"name":row.name,"policy":selected.policy,"modes":modes,
-                        "personal":dalapp_kernel::resources::TaskSpace::personal(&spaces),"workspaces":spaces}));
+                    people.push(TaskPerson {
+                        target,
+                        name: row.name,
+                        policy: selected.policy,
+                        modes,
+                        personal: dalapp_kernel::resources::TaskSpace::personal(&spaces).cloned(),
+                        workspaces: spaces,
+                    });
                 }
-                return Ok(
-                    json!({"people":people,"services":services,"title_limit":channels::MAX_TITLE,
-                    "instruction_limit":channels::MAX_INSTRUCTION,"min_minutes":channels::MIN_INTERVAL_MS/60000}),
-                );
+                return output(TaskChoices {
+                    people,
+                    services,
+                    title_limit: channels::MAX_TITLE,
+                    instruction_limit: channels::MAX_INSTRUCTION,
+                    min_minutes: channels::MIN_INTERVAL_MS / 60_000,
+                });
             }
             SavePlan { edit } => {
                 if let channels::Assignment::Assistant {
@@ -2275,11 +2695,9 @@ impl Core {
                 limit,
             } => {
                 let page = h.task_entries(k, active, before, limit)?;
-                return self.task_page(page, active);
+                return output(self.task_page(page, active)?);
             }
-            ChangeTimer { stamp, change } => {
-                output(h.change_timer(k, &stamp, change, &*self.ports.zones, pump::now()?)?)?
-            }
+            ChangeCalendar { stamp, change } => output(self.change_calendar(stamp, change)?)?,
             Schedule { target, spec } => {
                 self.selected(&target)?;
                 output(h.schedule(k, &target, &spec, &*self.ports.zones, pump::now()?)?)?
@@ -2306,21 +2724,16 @@ impl Core {
                 )?)?
             }
             Plan { id } => return output(h.plan(k, id)?),
-            Plans { after, limit } => return output(h.plans(k, after.unwrap_or(0), limit)?),
-            PlanRuns { id, before, limit } => return output(h.plan_runs(k, id, before, limit)?),
-            Pause { id, revision } => output(h.pause_plan(k, &self.plan_at(id, revision)?)?)?,
-            ResumePlan { id, revision } => {
-                let plan = self.plan_at(id, revision)?;
-                let service = h
-                    .services(k)?
-                    .into_iter()
-                    .find(|s| s.id == plan.service && s.models.iter().any(|m| m.name == plan.model))
-                    .ok_or(Error::Missing)?;
-                if !self.models()?.usable(&service.id, service.revision) {
-                    return Err(Error::Missing);
-                }
-                output(h.confirm_plan(k, &plan, &*self.ports.zones, pump::now()?)?)?
+            Plans { after, limit } => {
+                let plans = h.plans(k, after.unwrap_or(0), limit)?;
+                return output(plans.iter().map(|p| p.row()).collect::<Vec<_>>());
             }
+            PlanRuns { id, before, limit } => {
+                let runs = h.plan_runs(k, id, before, limit)?;
+                return output(runs.iter().map(|r| r.row()).collect::<Vec<_>>());
+            }
+            Pause { id, revision } => output(h.pause_plan(k, &self.plan_at(id, revision)?)?)?,
+            ResumePlan { id, revision } => output(self.confirm_scheduled_plan(&self.plan_at(id, revision)?)?)?,
             ResumePlanWithModel {
                 id,
                 revision,
@@ -2364,9 +2777,11 @@ impl Core {
                 h.check_run_target(k, run, &target)?;
                 if let Some(slot) = self.live.lock().map_err(|_| Error::Poisoned)?.get(&run) {
                     slot.request_yield();
-                    return Ok(json!({"yielding": true}));
+                    return output(Suspension::Yielding);
                 }
-                return Ok(json!({"yielding": false, "cursor": h.suspend_task(k, run)?}));
+                return output(Suspension::Suspended {
+                    cursor: h.suspend_task(k, run)?,
+                });
             }
             ResumeTask { cursor } => output(h.resume_task(k, &cursor)?)?,
             Group { room } => return output(h.group(k, room)?),
@@ -2424,6 +2839,17 @@ impl Core {
                     &self.context_meter(),
                 )?);
             }
+            GroupSummaryService { seen } => {
+                let (revision, definition) = h.service_definition(k, &seen.service)?;
+                if seen.revision != revision {
+                    return Err(Error::Stale);
+                }
+                let definition = definition.ok_or(Error::Missing)?;
+                return output(ServiceEntry {
+                    revision,
+                    definition: Some(definition),
+                });
+            }
             CompactGroup {
                 room,
                 revision,
@@ -2447,8 +2873,14 @@ impl Core {
                         .any(|item| item.phase != Phase::Unconfirmed);
                 let editable = activity.waiting.is_empty() && activity.active.is_empty();
                 let mut active = vec![];
-                let tools = self.inbox.pending()?;
-                let approvals = h.channel_approvals(k)?;
+                let mut tools = self.inbox.pending()?;
+                let mut approvals = h.channel_approvals(k)?;
+                let mut take_ticket = |run: i64| {
+                    approvals
+                        .iter()
+                        .position(|a| a.ticket.run == run)
+                        .map(|i| approvals.swap_remove(i))
+                };
                 for channels::MemberActivity {
                     assistant,
                     run,
@@ -2457,23 +2889,42 @@ impl Core {
                     compacting,
                 } in activity.active
                 {
-                    let ticket = approvals.iter().find(|a| a.ticket.run == run);
-                    let tool = tools.iter().find(|item| item["run"] == run);
                     let receipt = if phase == Phase::Unconfirmed {
                         h.pending_receipt(k, run, Some(&question))?
                     } else {
                         None
                     };
-                    active.push(json!({"assistant":assistant,"run":run,"replying":phase != Phase::Unconfirmed && !compacting,
-                        "compacting":compacting,"review":ticket,"tool":tool,"receipt":receipt}));
+                    active.push(MemberWork {
+                        replying: phase != Phase::Unconfirmed && !compacting,
+                        review: take_ticket(run),
+                        tool: tools
+                            .iter()
+                            .position(|item| item.run == run)
+                            .map(|i| tools.swap_remove(i)),
+                        assistant,
+                        run,
+                        compacting,
+                        receipt,
+                    });
                 }
-                let recovery = activity.recoverable.iter().map(|item| {
-                    let ticket = approvals.iter().find(|a| a.ticket.run == item.run);
-                    json!({"assistant":item.assistant,"run":item.run,"question":item.question,"review":ticket})
-                }).collect::<Vec<_>>();
-                return output(
-                    json!({"active":active,"waiting":activity.waiting,"recoverable":recovery,"running":running,"editable":editable}),
-                );
+                let recoverable = activity
+                    .recoverable
+                    .into_iter()
+                    .map(|item| MemberRecovery {
+                        review: take_ticket(item.run),
+                        assistant: item.assistant,
+                        run: item.run,
+                        question: item.question,
+                    })
+                    .collect();
+                return output(self::GroupWork {
+                    compacting: active.iter().find(|item| item.compacting).map(|item| item.assistant.clone()),
+                    active,
+                    waiting: activity.waiting,
+                    recoverable,
+                    running,
+                    editable,
+                });
             }
             Post {
                 room,
@@ -2494,14 +2945,17 @@ impl Core {
                 before,
                 search,
                 limit,
+                with_cursor,
             } => {
-                return output(h.group_page(
+                let limit = limit.unwrap_or(32);
+                let events = h.group_page(
                     k,
                     &h.group(k, room)?,
                     before,
                     search.as_deref().unwrap_or_default(),
-                    limit.unwrap_or(32),
-                )?);
+                    limit,
+                )?;
+                return GroupPostPage::read(events, limit, with_cursor);
             }
             Mention {
                 room,
@@ -2599,9 +3053,10 @@ impl Core {
                 }
                 return output(item);
             }
-            ProjectPermissions { target } => {
-                return output(self.resources().project_permissions(&target)?);
+            ProjectPermissions { target, destination } => {
+                return output(self.resources().workspace_choices(&target, destination)?);
             }
+            WorkspaceName { naming, raw } => return output(naming.preview(&raw)),
             SystemDocuments { operation } => return self.resources().system_documents(operation),
             Workspace { space, operation } => return self.resources().workspace(&space, operation),
             SetProjectAccess {
@@ -2671,7 +3126,7 @@ impl Core {
                 let (id, valid) = self
                     .resources()
                     .skill_identifier(&name, custom.as_deref())?;
-                return Ok(json!({"id":id,"valid":valid}));
+                return output(SkillName { id, valid });
             }
             ImportSkill { filename, markdown } => {
                 return output(self.resources().import_skill(&filename, &markdown)?);

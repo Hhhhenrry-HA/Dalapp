@@ -67,7 +67,7 @@ struct Criterion {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
+pub struct Plan {
     goal: String,
     steps: Vec<Step>,
     #[serde(default)]
@@ -125,12 +125,8 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
-    pub(super) fn display(&self) -> crate::Result<Option<Value>> {
+    pub(super) fn into_plan(self) -> Option<Plan> {
         self.current
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|_| crate::Error::Storage)
     }
 
     /// The last accepted plan among this run's committed pairs.

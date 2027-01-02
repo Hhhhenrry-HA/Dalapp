@@ -3,7 +3,7 @@
 // --regression --addons: DALAPP_PREVIOUS_APK (addons-7069931), DALAPP_CATALOG_DIR (dist/dalapp).
 // DALAPP_MOBILE_PLUGIN: local built plugin directory (adds Android WebView checks in regression).
 // DALAPP_WEBVIEW_ARTIFACTS: directory for PNG evidence (defaults to a temporary directory).
-// DALAPP_CURRENT_APK: APK under test (defaults to the local Debug build).
+// DALAPP_CURRENT_APK: signed APK under test, required for --regression.
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -43,7 +43,8 @@ if (addons) {
     '--addons must run alone with --regression and no preinstalled plugins')
   assert.ok(oldApk && process.env.DALAPP_CATALOG_DIR,
     '--addons requires DALAPP_PREVIOUS_APK (previous addons-7069931 APK) and DALAPP_CATALOG_DIR')
-  assert.notEqual(resolve(oldApk), resolve(currentApk ?? 'app/build/outputs/apk/debug/app-debug.apk'),
+  assert.ok(currentApk, 'Specify DALAPP_CURRENT_APK for the upgrade')
+  assert.notEqual(resolve(oldApk), resolve(currentApk),
     'The upgrade requires two different APKs')
 }
 const artifacts = (perf || long || addons || plugin || layout || dual || files) && regression && (process.env.DALAPP_WEBVIEW_ARTIFACTS

@@ -45,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireFolderEntry
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.CancellationException
@@ -56,10 +57,10 @@ private enum class EditorExit { LIST, QUOTE }
 @Composable
 internal fun WorkspaceEditor(
     binding: WorkspaceBinding,
-    selected: WorkspaceEntry,
+    selected: WireFolderEntry,
     original: String,
     close: () -> Unit,
-    quote: (WorkspaceEntry) -> Unit,
+    quote: (WireFolderEntry) -> Unit,
     saved: () -> Unit,
 ) {
     var entry by remember { mutableStateOf(selected) }

@@ -1,5 +1,7 @@
 package com.henry.dalapp.ui.screens
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -22,10 +24,10 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
 @Composable
-internal fun voiceLabel(choice: JsonObject?, names: Map<String, String> = emptyMap()): String {
+internal fun voiceLabel(choice: WireContactVoice?, names: Map<String, String> = emptyMap()): String {
     if (choice == null) return stringResource(R.string.friend_voice_default)
-    val fish = choice.string("provider") == TtsProvider.FISH_AUDIO.name
-    val id = choice.string("voiceId")
+    val fish = choice.provider == TtsProvider.FISH_AUDIO
+    val id = choice.voice_id
     return stringResource(R.string.friend_voice_bound,
         stringResource(if (fish) R.string.friend_voice_fish else R.string.friend_voice_openai),
         if (fish) names[id] ?: id else id)
@@ -33,25 +35,22 @@ internal fun voiceLabel(choice: JsonObject?, names: Map<String, String> = emptyM
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun FriendVoice(resident: AndroidResident, owner: String, profile: JsonObject,
-                         settings: () -> Unit, back: () -> Unit, saved: (JsonObject) -> Unit) {
+internal fun FriendVoice(resident: AndroidResident, owner: String, profile: WireProfile,
+                         settings: () -> Unit, back: () -> Unit, saved: (WireProfile) -> Unit) {
     val audio = LocalAudio.current
     val player = audio.player
     val scope = rememberCoroutineScope()
-    val bound = profile["voice"] as? JsonObject
+    val bound = profile.voice
     var service by remember { mutableStateOf<SpeechForm?>(null) }
     var library by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var issue by remember { mutableIntStateOf(0) }
-    var provider by rememberSaveable(owner) { mutableStateOf(bound?.string("provider")) }
-    var fish by rememberSaveable(owner) { mutableStateOf(bound?.takeIf { provider == TtsProvider.FISH_AUDIO.name }?.string("voiceId").orEmpty()) }
-    var openAi by rememberSaveable(owner) { mutableStateOf(bound?.takeIf { provider == TtsProvider.OPENAI.name }?.string("voiceId") ?: openAiVoicePresets.first()) }
-    val speaker = provider?.let { TtsProvider.valueOf(it) }
+    var provider by rememberSaveable(owner) { mutableStateOf(bound?.provider) }
+    var fish by rememberSaveable(owner) { mutableStateOf(bound?.takeIf { provider == TtsProvider.FISH_AUDIO }?.voice_id.orEmpty()) }
+    var openAi by rememberSaveable(owner) { mutableStateOf(bound?.takeIf { provider == TtsProvider.OPENAI }?.voice_id ?: openAiVoicePresets.first()) }
+    val speaker = provider
     val voiceId = if (speaker == TtsProvider.FISH_AUDIO) fish else openAi.trim()
-    val choice = speaker?.let { selected -> buildJsonObject {
-        put("provider", selected.name)
-        put("voiceId", voiceId)
-    } }
+    val choice = speaker?.let { WireContactVoice(it, voiceId) }
     val playback by player.playback.collectAsState()
     val previewId = "friend-voice:$owner"
     fun stop() { if (playback.sourceId == previewId || player.active == previewId) player.stopPlayback() }
@@ -63,13 +62,13 @@ internal fun FriendVoice(resident: AndroidResident, owner: String, profile: Json
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { issue = R.string.speech_settings_error_storage }
     }
-    val name = profile.string("name")
+    val name = profile.name
     val form = service
     if (library && form != null) {
         FishVoiceLibrary(player, form.voices[TtsProvider.FISH_AUDIO] ?: VoiceFields(), form.fishFavorites,
             onBack = { library = false },
             saveFavorites = { service = audio.binding.saveFishFavorites(it) },
-            onChoose = { id -> player.stopPlayback(); fish = id; provider = TtsProvider.FISH_AUDIO.name; library = false },
+            onChoose = { id -> player.stopPlayback(); fish = id; provider = TtsProvider.FISH_AUDIO; library = false },
             friendName = name, selectedId = fish)
         return
     }
@@ -82,7 +81,7 @@ internal fun FriendVoice(resident: AndroidResident, owner: String, profile: Json
                     TtsProvider.FISH_AUDIO to R.string.friend_voice_fish, TtsProvider.OPENAI to R.string.friend_voice_openai)) {
                     FilterChip(selected = kind == speaker, enabled = !saving, onClick = {
                         stop()
-                        provider = kind?.name
+                        provider = kind
                     }, label = { Text(stringResource(label)) })
                 }
             }
@@ -126,11 +125,11 @@ internal fun FriendVoice(resident: AndroidResident, owner: String, profile: Json
                 saving = true
                 scope.launch {
                     try {
-                        val next = JsonObject(profile + ("voice" to (choice ?: JsonNull)))
+                        val next = profile.copy(voice = choice)
                         val revision = resident.change {
-                            command("set_profile") { put("target", target(owner)); put("profile", next) }
+                            command(Command.SetProfile(recipient(owner), next)).jsonPrimitive.long
                         }
-                        saved(JsonObject(next + ("revision" to revision)))
+                        saved(next.copy(revision = revision))
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
                         issue = if (e.bindingCode() == "stale") R.string.profile_conflict else R.string.profile_save_failed

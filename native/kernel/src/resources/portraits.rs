@@ -7,8 +7,10 @@ use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Edit {
-    List,
+pub enum PortraitEdit {
+    List {
+        revision: Option<i64>,
+    },
     Read {
         hash: String,
     },
@@ -26,20 +28,26 @@ enum Edit {
     },
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ReviewedScene {
+    pub people: Vec<Person>,
+    pub surcharge: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct Scene {
     people: Vec<Person>,
     novel: bool,
 }
 
-#[derive(Clone, serde::Serialize)]
-struct Person {
-    name: String,
-    assistant: String,
-    appearance: String,
-    revision: i64,
-    photos: Vec<String>,
-    text_only: bool,
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Person {
+    pub name: String,
+    pub assistant: String,
+    pub appearance: String,
+    pub revision: i64,
+    pub photos: Vec<String>,
+    pub text_only: bool,
 }
 
 fn person(
@@ -78,7 +86,9 @@ impl Resources<'_> {
         &self,
         target: &Target,
         item: &super::Item,
-        req: &Value,
+        revision: i64,
+        prompt: &str,
+        photos: bool,
     ) -> Result<(Value, Vec<super::ImageReference>)> {
         let policy = self.host.portrait_policy(item);
         let state = self.home.state()?;
@@ -88,14 +98,12 @@ impl Resources<'_> {
             "SELECT 1 FROM res_items i JOIN res_grants g ON g.item=i.id
              WHERE i.id=? AND i.revision=? AND i.kind='image' AND g.assistant=? AND g.access=2 AND (i.owner IS NULL OR i.owner=g.assistant)"
         )?.exists(params![item.id,item.revision,target.assistant])? {return Err(Error::Denied)}
-        let text = match req["portrait_mode"].as_str() {
-            Some("description") => true,
-            Some("photos") if policy.people > 0 => false,
-            _ => return Err(Error::Denied),
-        };
+        if photos && policy.people == 0 {
+            return Err(Error::Denied);
+        }
         let mut size = 0;
-        let person = person(db, target.assistant.clone(), text, policy, &mut size)?;
-        if req["revision"] != person.revision || !text && person.photos.is_empty() {
+        let person = person(db, target.assistant.clone(), !photos, policy, &mut size)?;
+        if revision != person.revision || photos && person.photos.is_empty() {
             return Err(Error::Stale);
         }
         if size > super::MAX_INPUT_BYTES {
@@ -105,7 +113,7 @@ impl Resources<'_> {
             people: vec![person],
             novel: policy.novel,
         };
-        let spec = json!({"prompt":req["prompt"],"depicted":["self"],"portrait_mode":req["portrait_mode"]});
+        let spec = json!({"prompt":prompt,"depicted":["self"],"portrait_mode":if photos {"photos"} else {"description"}});
         let mut images = vec![];
         let prepared = scene.bind(db, &spec, &mut images)?;
         Ok((prepared, images))
@@ -197,8 +205,11 @@ impl Scene {
         }))
     }
 
-    pub(super) fn summary(&self) -> Value {
-        json!({"people":self.people,"surcharge":self.novel && self.people.iter().any(|p|!p.photos.is_empty())})
+    pub(super) fn summary(&self) -> ReviewedScene {
+        ReviewedScene {
+            people: self.people.clone(),
+            surcharge: self.novel && self.people.iter().any(|p| !p.photos.is_empty()),
+        }
     }
 
     pub(super) fn recheck(&self, db: &Connection, review: &super::Review) -> Result<()> {
@@ -272,16 +283,59 @@ impl Scene {
     }
 }
 
-fn list(db: &Connection, who: &str) -> Result<Value> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortraitRequest {
+    pub target: Target,
+    pub edit: PortraitEdit,
+}
+
+#[derive(serde::Serialize)]
+pub struct PortraitPhoto {
+    hash: String,
+    mime: String,
+    size: i64,
+    preferred: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortraitCollection {
+    name: String,
+    revision: i64,
+    photos: Vec<PortraitPhoto>,
+    limit: usize,
+    max_bytes: usize,
+    can_add: bool,
+}
+
+const PORTRAIT_LIMIT: usize = 4;
+
+fn list(db: &Connection, who: &str) -> Result<PortraitCollection> {
     let (name, revision): (String, i64) = db.query_row(
         "SELECT name,profile_revision FROM active_contacts WHERE id=?",
         [who],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut stmt=db.prepare("SELECT sha256,mime,length(bytes) FROM res_portraits WHERE assistant=? ORDER BY preferred DESC,slot")?;
-    let photos=stmt.query_map([who],|r| Ok(json!({"hash":r.get::<_,String>(0)?,"mime":r.get::<_,String>(1)?,"size":r.get::<_,i64>(2)?})))?
+    let mut stmt=db.prepare("SELECT sha256,mime,length(bytes),preferred FROM res_portraits WHERE assistant=? ORDER BY preferred DESC,slot")?;
+    let photos = stmt
+        .query_map([who], |r| {
+            Ok(PortraitPhoto {
+                hash: r.get(0)?,
+                mime: r.get(1)?,
+                size: r.get(2)?,
+                preferred: r.get(3)?,
+            })
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"name":name,"revision":revision,"photos":photos,"limit":4,"maxBytes":MAX_FILE_BYTES}))
+    Ok(PortraitCollection {
+        name,
+        revision,
+        can_add: photos.len() < PORTRAIT_LIMIT,
+        photos,
+        limit: PORTRAIT_LIMIT,
+        max_bytes: MAX_FILE_BYTES,
+    })
 }
 
 pub(super) fn original(db: &Connection, who: &str, hash: &str) -> Result<Vec<u8>> {
@@ -304,11 +358,10 @@ impl Resources<'_> {
     pub fn portraits(
         &self,
         target: &Target,
-        action: Value,
+        action: PortraitEdit,
         bytes: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let action: Edit = serde_json::from_value(action).map_err(|_| Error::Invalid)?;
-        if bytes.is_some() != matches!(action, Edit::Save { .. }) {
+        if bytes.is_some() != matches!(action, PortraitEdit::Save { .. }) {
             return Err(Error::Invalid);
         }
         let incoming = if let Some(raw) = bytes {
@@ -328,16 +381,22 @@ impl Resources<'_> {
         self.authorize(&state.db, target)?;
         let who = &target.assistant;
         let revision = match &action {
-            Edit::List => return Ok(list(&state.db, who)?.to_string().into_bytes()),
-            Edit::Read { hash } => return original(&state.db, who, hash),
-            Edit::Save { revision, .. }
-            | Edit::Remove { revision, .. }
-            | Edit::Prefer { revision, .. } => *revision,
+            PortraitEdit::List { revision } => {
+                let collection = list(&state.db, who)?;
+                if revision.is_some_and(|expected| expected != collection.revision) {
+                    return Err(Error::Stale);
+                }
+                return serde_json::to_vec(&collection).map_err(|_| Error::Storage);
+            }
+            PortraitEdit::Read { hash } => return original(&state.db, who, hash),
+            PortraitEdit::Save { revision, .. }
+            | PortraitEdit::Remove { revision, .. }
+            | PortraitEdit::Prefer { revision, .. } => *revision,
         };
         let tx = state.db.transaction()?;
         if tx.execute("UPDATE assistants SET profile_revision=profile_revision+1 WHERE id=? AND profile_revision=? AND retired=0",params![who,revision])?!=1 {return Err(Error::Stale)}
         let changed = match action {
-            Edit::Save { replace, .. } => {
+            PortraitEdit::Save { replace, .. } => {
                 let (hash, mime, raw) = incoming.ok_or(Error::Invalid)?;
                 if tx
                     .prepare("SELECT 1 FROM res_portraits WHERE assistant=? AND sha256=?")?
@@ -352,7 +411,7 @@ impl Resources<'_> {
                     tx.execute("INSERT INTO res_portraits(assistant,slot,sha256,mime,bytes,preferred) VALUES (?,?,?,?,?,NOT EXISTS(SELECT 1 FROM res_portraits WHERE assistant=?))",params![who,slot,hash,mime,raw,who])?
                 }
             }
-            Edit::Prefer { hash, .. } => {
+            PortraitEdit::Prefer { hash, .. } => {
                 tx.execute(
                     "UPDATE res_portraits SET preferred=0 WHERE assistant=?",
                     [who],
@@ -362,7 +421,7 @@ impl Resources<'_> {
                     params![who, hash],
                 )?
             }
-            Edit::Remove { hash, .. } => tx.execute(
+            PortraitEdit::Remove { hash, .. } => tx.execute(
                 "DELETE FROM res_portraits WHERE assistant=? AND sha256=?",
                 params![who, hash],
             )?,
@@ -372,8 +431,8 @@ impl Resources<'_> {
             return Err(Error::Stale);
         }
         tx.execute("UPDATE res_portraits SET preferred=1 WHERE assistant=?1 AND slot=(SELECT min(slot) FROM res_portraits WHERE assistant=?1) AND NOT EXISTS(SELECT 1 FROM res_portraits WHERE assistant=?1 AND preferred=1)",[who])?;
-        let result = list(&tx, who)?;
+        let result = serde_json::to_vec(&list(&tx, who)?).map_err(|_| Error::Storage)?;
         tx.commit()?;
-        Ok(result.to_string().into_bytes())
+        Ok(result)
     }
 }

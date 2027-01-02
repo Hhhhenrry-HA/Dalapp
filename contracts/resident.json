@@ -1,0 +1,693 @@
+{
+  "kernel/src/resources/delivery.rs": [
+    "Audience",
+    "Reply",
+    "Part"
+  ],
+  "kernel/src/resources/access.rs": [
+    "Kind",
+    "TaskSpace",
+    "Access",
+    {"output":"Item"}
+  ],
+  "kernel/src/resources/memory.rs": [
+    "MemoryBook",
+    "MemoryCursor",
+    "MemoryEdit",
+    "MemoryKey",
+    {"output":"MemoryRow"},
+    {"output":"MemoryPage"},
+    {"output":"MemoryDoc"}
+  ],
+  "kernel/src/channels/tasks.rs": [
+    "Schedule",
+    "TaskKind",
+    "TaskOutcome",
+    "TaskNotice",
+    {"output":"PlanState"},
+    {"output":"PlanToggle"},
+    {"output":"PlanRow"},
+    {"output":"BatchTally"},
+    {"output":"RunRow"},
+    {"output":"TaskLog"}
+  ],
+  "kernel/src/resources/skills.rs": [
+    "SkillDraft",
+    "SkillSource",
+    {"output":"Skill"},
+    {"output":"SkillLibrary"}
+  ],
+  "kernel/src/lib.rs": [
+    "Target",
+    "Ticket",
+    "Version",
+    "Phase",
+    {"output":"Receipt"}
+  ],
+  "kernel/src/channels/mod.rs": [
+    "ApprovalMode"
+  ],
+  "kernel/src/channels/tasks/page.rs": [
+    "BeforeTask",
+    {"output":"CalendarKind"},
+    {"output":"CalendarState"},
+    {"output":"TaskEntry"},
+    {"output":"AssistantPlan"},
+    {"output":"PlanCard"}
+  ],
+  "kernel/src/channels/tasks/clock.rs": [
+    "ClockChange",
+    {"output":"ReleaseIssue"}
+  ],
+  "kernel/src/channels/tasks/batches.rs": [
+    "Cursor",
+    {"output":"Report"},
+    {"output":"Review"},
+    {"output":"TaskAction"},
+    {"output":"TaskCall"},
+    {"output":"Effect"},
+    {"output":"TaskReceipt"},
+    {"output":"TaskBatch"}
+  ],
+  "kernel/src/channels/groups.rs": [
+    "GroupInput",
+    {"output":"FormerMember"},
+    {"output":"Group"},
+    {"output":"GroupSnapshotMember"},
+    {"output":"GroupSnapshot"},
+    {"output":"GroupPost"},
+    {"output":"PublicPost"}
+  ],
+  "mobile/src/devices/phone_link/reply.rs": [
+    {"output":"VisitorRow"},
+    {"output":"GuestRow"},
+    {"output":"VisitReply"},
+    {"output":"VisitLine"},
+    {"output":"VisitTurn"},
+    {"output":"VisitPage"},
+    {"output":"PhoneProblem"},
+    {"output":"PhoneRecovery"},
+    {"output":"PhoneReply"}
+  ],
+  "mobile/src/devices/peers/bindings.rs": [
+    {"output":"PublishChoices"}
+  ],
+  "mobile/src/devices/peers/sync.rs": [
+    {"output":"SyncCopy"},
+    {"output":"SyncConflict"},
+    {"output":"SyncState"}
+  ],
+  "mobile/src/devices/peers/rooms.rs": [
+    {"output":"RoomBlock"},
+    {"output":"RoomPlan"},
+    {"output":"RoomParticipant"},
+    {"output":"RoomReceipt"},
+    {"output":"RoomBinding"},
+    {"output":"RoomLink"},
+    {"output":"RoomEnd"},
+    {"output":"RoomPost"},
+    {"output":"RoomView"},
+    {"output":"RoomCount"}
+  ],
+  "kernel/src/channels/groups/context.rs": [
+    "GroupMeterDraft",
+    "GroupStamp",
+    "GroupHistory",
+    {"output":"GroupPublicStats"},
+    {"output":"GroupMemberReading"},
+    {"output":"GroupRing"},
+    {"output":"GroupUsage"}
+  ],
+  "kernel/src/channels/journal.rs": [
+    "JournalCursor",
+    "JournalScope",
+    {"output":"JournalHit"},
+    {"output":"JournalPage"},
+    {"output":"JournalLocation"}
+  ],
+  "kernel/src/channels/approvals.rs": [
+    "Notice",
+    "NoticeKind",
+    {"output":"Action"},
+    {"output":"Approval"}
+  ],
+  "kernel/src/channels/phone.rs": [
+    "PhoneControls",
+    "WidgetAction",
+    {"output":"PhoneRun"},
+    {"output":"PhoneCard"},
+    {"output":"PhoneSignals"},
+    {"output":"QuickAnswer"},
+    {"output":"PhoneWidget"},
+    {"output":"PendingPhoneReply"}
+  ],
+  "kernel/src/channels/tasks/board.rs": [
+    "PlanEdit",
+    "PlanStamp",
+    "Assignment"
+  ],
+  "kernel/src/channels/tasks/signals.rs": [
+    "TaskAlert",
+    "TaskLink",
+    "AlertType",
+    {"output":"TaskSignals"}
+  ],
+  "kernel/src/channels/tasks/calendar.rs": [
+    "Timing",
+    "RepeatChoice",
+    "Repeat"
+  ],
+  "kernel/src/chat/mod.rs": [
+    {"output":"ToolCall"},
+    {"output":"Message"},
+    {"output":"Usage"},
+    {"output":"UsageSource"},
+    {"output":"TurnUsage"}
+  ],
+  "kernel/src/chat/progress.rs": [
+    {"output":"Failure"},
+    {"output":"TurnProgress"}
+  ],
+  "resident/src/pump.rs": [
+    {"output":"LiveDraft"}
+  ],
+  "kernel/src/chat/effects.rs": [
+    {"output":"Outcome"},
+    {"output":"Operation"},
+    {"output":"PendingReceipt"}
+  ],
+  "kernel/src/chat/timeline.rs": [
+    {"output":"Line"},
+    {"output":"Transcript"},
+    {"output":"Checkpoint"},
+    {"output":"Timeline"},
+    {"output":"HistorySeverity"},
+    {"output":"HistoryOutcome"},
+    {"output":"HistoryContent"},
+    {"output":"HistoryDetail"},
+    {"output":"HistoryDetails"}
+  ],
+  "kernel/src/channels/background.rs": [
+    "WorkCompression",
+    "WorkSubmission",
+    {"output":"WorkHead"},
+    {"output":"WorkListing"},
+    {"output":"WorkPage"}
+  ],
+  "kernel/src/channels/delegation.rs": [
+    {"output":"HandoffStatus"},
+    {"output":"Followup"},
+    {"output":"DelegationCard"},
+    {"output":"DelegationPanel"}
+  ],
+  "kernel/src/chat/compact.rs": [
+    "CompactionChoice",
+    {"output":"SummaryRejection"}
+  ],
+  "kernel/src/chat/history.rs": [
+    "Cursor"
+  ],
+  "kernel/src/chat/input.rs": [
+    "Input"
+  ],
+  "kernel/src/chat/media.rs": [
+    "MediaRules",
+    "Rule"
+  ],
+  "kernel/src/chat/profile.rs": [
+    "Profile",
+    "TtsProvider",
+    "ContactVoice",
+    {"output":"ProfileField"},
+    {"output":"ProfileDifference"},
+    {"output":"OwnerProfile"}
+  ],
+  "kernel/src/chat/services.rs": [
+    "ModelRecord",
+    "Preset",
+    "ReasoningEffort",
+    "Service",
+    {"output":"Selection"},
+    {"output":"Composer"}
+  ],
+  "adapters/src/rules.rs": [
+    {"output":"ModelSuggestion"}
+  ],
+  "resident/src/lib.rs": [
+    {"output":"Fault"},
+    {"output":"State"}
+  ],
+  "resident/src/stream.rs": [
+    "Protocol"
+  ],
+  "resident/src/connect.rs": [
+    "Auth",
+    "Connection",
+    "Setting"
+  ],
+  "mobile/src/providers.rs": [
+    "ProviderBrand",
+    "EditorAuth",
+    "ModelForm",
+    "ProviderInput",
+    "ProviderEdit",
+    {"output":"EndpointForm"},
+    {"output":"ModelIdentity"},
+    {"output":"RestoredProvider"}
+  ],
+  "kernel/src/chat/question.rs": [
+    "Seen",
+    {"output":"ReplacementReceipt"}
+  ],
+  "kernel/src/chat/plan.rs": [
+    "StepStatus", "Status", "Step", "Criterion", {"output":"Plan"}
+  ],
+  "kernel/src/chat/translate.rs": [
+    "Translate", "TranslationOutcome", "Translation", "DialogNotes",
+    {"output":"TranslationUpdate"}
+  ],
+  "resident/src/dialog.rs": [
+    "DialogAddition", "DialogActions", "DialogTurn", "DialogContext", "DialogPage"
+  ],
+  "resident/src/transfer.rs": [
+    "Block",
+    "Delivery"
+  ],
+  "kernel/src/device/appearance.rs": [
+    "Display",
+    {"output":"Appearance"}
+  ],
+  "kernel/src/chat/context.rs": [
+    "Reading"
+  ],
+  "kernel/src/inbox.rs": [
+    {"output":"Entry"},
+    "Change",
+    "Draft",
+    "GroupDraft",
+    "GroupDraftEdit"
+  ],
+  "kernel/src/outbox.rs": [
+    "Change",
+    "Event",
+    {"output":"Delivery"},
+    {"output":"Outgoing"}
+  ],
+  "kernel/src/outbox/local.rs": [
+    "Post",
+    "Attempt",
+    "Destination",
+    "UserMessage",
+    "Letter",
+    {"output":"PendingState"},
+    {"output":"PendingLetter"}
+  ],
+  "kernel/src/resources/workspace/documents.rs": [
+    "DocumentAction",
+    {"output":"SharedDocument"},
+    {"output":"SharedChildren"},
+    {"output":"DocumentChoice"},
+    {"output":"DocumentShare"}
+  ],
+  "kernel/src/resources/files.rs": [
+    "FileVersion",
+    "ImportTarget",
+    {"output":"ImageIssue"},
+    {"output":"FileImage"}
+  ],
+  "kernel/src/resources/workspace.rs": [
+    "Workspace",
+    {"output":"WorkspaceChoice"},
+    "WorkspaceRead",
+    "WorkspaceAction",
+    "WorkspaceFile",
+    "EntryKey",
+    {"output":"FilePreview"}
+  ],
+  "kernel/src/resources/workspace/tree.rs": [
+    "WorkspaceNaming",
+    {"output":"WorkspaceNamePreview"},
+    {"output":"FolderEntry"},
+    {"output":"FolderListing"}
+  ],
+  "kernel/src/resources/portraits.rs": [
+    "PortraitEdit",
+    "PortraitRequest",
+    {"output":"PortraitPhoto"},
+    {"output":"PortraitCollection"},
+    {"output":"Person"},
+    {"output":"ReviewedScene"}
+  ],
+  "kernel/src/resources/proposals.rs": [
+    {"output":"ReviewedSkill"},
+    {"output":"ReviewedChange"}
+  ],
+  "kernel/src/resources/shell.rs": [
+    {"output":"ShellReview"},
+    {"output":"ShellOutputInfo"},
+    {"output":"ShellHistoryState"},
+    {"output":"ShellHistoryTermination"},
+    {"output":"ShellHistoryOutput"},
+    {"output":"ShellHistoryDetails"}
+  ],
+  "kernel/src/resources/references.rs": [{"output":"ReviewedReference"}],
+  "kernel/src/chat/attachments/reader.rs": [{"output":"ReviewedAttachment"}],
+  "kernel/src/resources/tools.rs": [
+    "WriteSide",
+    {"output":"TextVersion"},
+    {"output":"WritePreview"},
+    {"output":"LargeReason"},
+    {"output":"PreviousFile"},
+    {"output":"LargeWrite"},
+    {"output":"PartFile"},
+    {"output":"MediaPart"},
+    {"output":"MediaPreview"},
+    {"output":"ReviewSummaryResource"},
+    {"output":"ReviewedProject"},
+    {"output":"ReviewedDevice"},
+    {"output":"ReviewedPart"},
+    {"output":"ReviewedTransfer"},
+    {"output":"ReviewDetail"},
+    {"output":"ReviewSummary"}
+  ],
+  "kernel/src/chat/attachments.rs": [
+    "AttachmentInput",
+    "Attachment"
+  ],
+  "kernel/src/work.rs": [
+    {"output":"Contact"},
+    "ReplySurface",
+    {"output":"PhoneReplyReceipt"}
+  ],
+  "resident/src/approvals.rs": [
+    {"output":"ReviewResource"},
+    {"output":"PendingTool"}
+  ],
+  "kernel/src/channels/remote_jobs.rs": [{"output":"CommissionView"}],
+  "resident/src/api.rs": [
+    "Envelope",
+    "Intent",
+    {"output":"ContactRow"},
+    {"output":"ServiceCatalog"},
+    {"output":"ServiceEntry"},
+    {"output":"ServiceFault"},
+    {"output":"ModelChoices"},
+    {"output":"Identity"},
+    {"output":"TailView"},
+    {"output":"ApprovalBoard"},
+    {"output":"Suspension"},
+    {"output":"Code"},
+    {"output":"Response"},
+    {"output":"Posted"},
+    {"output":"ContactRemoved"},
+    {"output":"MediaRulesView"},
+    {"output":"SkillName"},
+    {"output":"ReviewIntent"},
+    {"output":"ReviewView"},
+    {"output":"RunView"},
+    {"output":"TurnView"},
+    {"output":"MemberWork"},
+    {"output":"MemberRecovery"},
+    {"output":"GroupWork"},
+    {"output":"TaskRow"},
+    {"output":"TaskRows"},
+    {"output":"TaskPerson"},
+    {"output":"TaskChoices"},
+    "TaskDraft",
+    {"output":"TaskPreview"},
+    {"output":"GroupPostPage"}
+  ],
+  "resident/src/management.rs": [
+    "MemberRequest",
+    {"output":"MemberAccess"},
+    {"output":"MemberPage"},
+    "WebEdit",
+    "Method",
+    "Request",
+    "Snapshot",
+    {"output":"ServiceEventKind"},
+    {"output":"ServiceEvent"}
+  ],
+  "mobile/src/devices/peers/contract.rs": [
+    "BindingSource",
+    "PublishedBinding",
+    {"output":"BindingState"},
+    "GuestOperation",
+    "PeerAddress",
+    "PeerMessage",
+    "PeerDraft",
+    "RoomStamp",
+    "TransferSource",
+    "SyncKind",
+    "PeerOperation",
+    {"output":"PeerDispatch"}
+  ],
+  "mobile/src/devices/protocol.rs": [
+    "PcAction",
+    "PcRelay",
+    "JobServer",
+    "PcJob",
+    "TerminalAction",
+    "RemoteFileAction",
+    "PhoneAction",
+    "ShellStamp",
+    "DeviceRoute",
+    "DeviceCommand"
+  ],
+  "mobile/src/devices/reply.rs": [
+    {"output":"Endpoint"},
+    {"output":"ServerRow"},
+    {"output":"ComputerRow"},
+    {"output":"PairingCheck"},
+    {"output":"AccountRow"},
+    {"output":"InstalledPlan"},
+    {"output":"CallOutcome"},
+    {"output":"McpCall"},
+    {"output":"DeviceService"},
+    {"output":"DeviceOverview"},
+    {"output":"AccountReply"},
+    {"output":"SshSetup"},
+    {"output":"SshLogin"},
+    "SshOutcome",
+    {"output":"TerminalOpenReply"},
+    {"output":"TerminalEnd"},
+    {"output":"TerminalReply"},
+    {"output":"McpInstallProblem"},
+    {"output":"McpInstallReply"},
+    {"output":"McpManageReply"}
+  ],
+  "mobile/src/devices/peers/family.rs": [
+    "MemberKey",
+    {"output":"Invitation"},
+    {"output":"InvitationPreview"},
+    {"output":"ReplyCheck"},
+    {"output":"FamilyDirectory"}
+  ],
+  "host/src/management/access.rs": [
+    {"output":"FamilyAccess"},
+    {"output":"FamilyMember"}
+  ],
+  "host/src/local/desktop/pairing/jobs.rs": [
+    {"output":"JobLink"}
+  ],
+  "mobile/src/devices/owner.rs": [
+    {"output":"HostRecovery"},
+    {"output":"BindingProgress"},
+    {"output":"BindingProblem"},
+    {"output":"HostFailure"},
+    {"output":"HostReply"},
+    {"output":"HostPhase"},
+    {"output":"HostPanel"},
+    "HostAction",
+    "ServiceDraft",
+    "HostTool",
+    {"output":"HostToolRow"}
+  ],
+  "mobile/src/devices/dsh.rs": [
+    "DshCommand",
+    {"output":"Device"},
+    {"output":"DshDeviceStatus"},
+    {"output":"DshDeviceReply"},
+    {"output":"DshWatchReply"},
+    {"output":"DshRouteReply"}
+  ],
+  "mobile/src/devices/peers/letters.rs": [
+    "MailOperation",
+    "MailChange",
+    "MailHost",
+    "MailRoute",
+    {"output":"MailRecovery"},
+    {"output":"MailItem"},
+    {"output":"MailView"},
+    {"output":"MailRow"},
+    {"output":"MailDirectory"}
+  ],
+  "kernel/src/portable/backup.rs": [
+    "BackupSelection",
+    {"output":"BackupReceipt"},
+    {"output":"ImportSummary"}
+  ],
+  "mobile/src/backup.rs": [
+    "ArchiveCommand",
+    {"output":"ArchiveRow"},
+    {"output":"ArchiveLine"},
+    {"output":"ArchivePage"},
+    {"output":"ArchiveCopy"},
+    {"output":"ArchiveCatalog"}
+  ],
+  "adapters/src/image.rs": [
+    "Engine",
+    "Profile"
+  ],
+  "adapters/src/image/choices.rs": [
+    {"output":"AddressHint"},
+    {"output":"WorkflowNode"},
+    {"output":"FixedSampling"},
+    {"output":"DrawingControls"}
+  ],
+  "mobile/src/assembly/protocol.rs": [
+    "OwnerRequest",
+    "OwnerAction",
+    "ToolStamp",
+    "ChannelSelection",
+    "ChannelEdit",
+    "ChannelChange",
+    "McpDraft",
+    "ToolCommand",
+    "DrawingDraft",
+    "ToolPreview",
+    "PreviewRequest"
+  ],
+  "mobile/src/assembly/reply.rs": [
+    {"output":"ToolStatus"},
+    {"output":"Trial"},
+    {"output":"ToolFields"},
+    {"output":"ChannelChoice"},
+    {"output":"ChannelSummary"},
+    {"output":"ChannelState"},
+    {"output":"ToolRow"},
+    {"output":"ToolSummary"},
+    {"output":"ToolInfo"},
+    {"output":"DrawingModels"},
+    {"output":"DrawingMapping"},
+    {"output":"McpDiscovery"},
+    {"output":"TrialDrawingHeader"}
+  ],
+  "resident/src/tools/sources.rs": [
+    {"output":"SourceIssue"},
+    {"output":"McpSource"}
+  ],
+  "mobile/src/speech/mod.rs": [
+    "AsrProvider",
+    {"output":"SpeechError"},
+    {"output":"SpeechFailure"},
+    "SpeechRequest",
+    "SpeechOperation",
+    "SpeechDelivery",
+    "FishVoiceType",
+    "FishLanguage",
+    "FishSort",
+    "VoiceQuery",
+    "VoiceProfile",
+    "VoiceSettings",
+    {"output":"SpeechPlayback"},
+    {"output":"SpeechSegments"},
+    {"output":"FishVoice"},
+    {"output":"VoicePage"}
+  ],
+  "mobile/src/network/protocol.rs": [
+    "NetworkRequest",
+    "NetworkAction",
+    {"output":"ReleaseRoute"},
+    {"output":"NetworkPanelStatus"},
+    {"output":"NetworkPanelNode"},
+    {"output":"NetworkPanelSource"},
+    {"output":"NetworkPanel"},
+    {"output":"NetworkLatency"}
+  ],
+  "mobile/src/browser.rs": [
+    "Site",
+    "SiteClear",
+    "Login"
+  ],
+  "mobile/src/browser/operation.rs": [
+    {"output":"BrowserMode"},
+    {"output":"NativeAction"},
+    {"output":"CaptureBudget"},
+    {"output":"BrowserWork"},
+    {"output":"BrowserNext"}
+  ],
+  "mobile/src/browser/protocol.rs": [
+    "BrowserGesture",
+    "PageGesture",
+    "BrowserCommand"
+  ],
+  "kernel/src/channels/notices.rs": [
+    {"output":"MemoryCounts"}
+  ],
+  "kernel/src/chat/consolidation/changes.rs": [
+    {"output":"MemoryChange"},
+    {"output":"MemoryChanges"},
+    {"output":"MemoryChangeDetail"}
+  ],
+  "kernel/src/chat/diagnostics.rs": [
+    {"output":"LogOutcome"},
+    {"output":"DiagnosticsLogEntry"},
+    {"output":"DiagnosticsReport"}
+  ],
+  "kernel/src/chat/reply.rs": [
+    {"output":"ReplySettings"}
+  ],
+  "mobile/src/devices/files.rs": [
+    {"output":"RemoteFileProblem"},
+    {"output":"RemoteFileEntry"},
+    {"output":"RemoteFileReply"}
+  ],
+  "resident/src/desktop_link.rs": [
+    {"output":"PcRelayView"},
+    {"output":"PcLinkView"}
+  ],
+  "kernel/src/chat/timeline/tool_history.rs": [
+    {"output":"FileHistoryEdit"},
+    {"output":"FileHistoryDetails"},
+    {"output":"ToolHistoryName"},
+    {"output":"ToolHistoryStatus"},
+    {"output":"ToolHistorySummary"},
+    {"output":"ToolHistoryView"}
+  ],
+  "mobile/src/updates.rs": [
+    {"output":"ReleaseOffer"},
+    {"output":"ReleaseSelection"}
+  ],
+  "resident/src/management/settings.rs": [
+    {"output":"HostToolKind"},
+    "BindingStep",
+    {"output":"BindingIssue"}
+  ],
+  "mobile/src/devices/dsh/events.rs": [
+    {"output":"DshNoticeKind"},
+    {"output":"DshNoticeAction"},
+    {"output":"DshNoticeActions"}
+  ],
+  "adapters/src/formats/mod.rs": [
+    {"output":"DocumentPreview"}
+  ],
+  "adapters/src/formats/office_text.rs": [
+    {"output":"DocumentPreviewPage"},
+    {"output":"DocumentPreviewCell"},
+    {"output":"DocumentPreviewBox"},
+    {"output":"DocumentPreviewShape"}
+  ],
+  "mobile/src/http.rs": [
+    "WebSystem",
+    "WebMetadata"
+  ],
+  "mobile/src/network/transport.rs": [
+    {"output":"ProxyServer"},
+    {"output":"TransportRoute"},
+    {"output":"WebGateway"}
+  ],
+  "mobile/src/browser/fetch.rs": [
+    {"output":"WebResourceHeader"}
+  ]
+}

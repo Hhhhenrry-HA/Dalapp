@@ -1,4 +1,5 @@
 use super::*;
+use wire::{GuestCall, GuestFrame, GuestRequest};
 use jni::{JavaVM, objects::GlobalRef};
 use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
@@ -19,12 +20,8 @@ pub(super) fn pin(book: &Book) -> String {
         .collect()
 }
 
-pub(super) fn private_ip(req: &Value) -> Option<Ipv4Addr> {
-    req["ip"]
-        .as_str()?
-        .parse::<Ipv4Addr>()
-        .ok()
-        .filter(Ipv4Addr::is_private)
+pub(super) fn private_ip(ip: Option<&str>) -> Option<Ipv4Addr> {
+    ip?.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private)
 }
 
 struct Gate {
@@ -147,30 +144,28 @@ impl Gate {
             wire::Timed::new(tcp, Instant::now() + Duration::from_secs(12), &stop)?,
         );
         wire::send(&mut io, &wire::hello(&self.home), 512)?;
-        let frame = wire::receive(&mut io, 400 * 1024)?;
-        let reply = match self.dispatch(&frame, &epoch) {
-            Ok(value) => json!({"status":"ok","visitor":frame["visitor"],"value":value}),
-            Err(e) => json!({"status":"error","code":dalapp_resident::Code::from(e)}),
-        };
-        wire::send(&mut io, &reply, wire::RESPONSE)
+        let raw = wire::receive(&mut io, dalapp_resident::FORWARD_LIMIT)?;
+        let result = serde_json::from_value::<GuestFrame>(raw).map_err(|_| Error::Invalid)
+            .and_then(|frame| self.dispatch(frame, &epoch));
+        let reply = result.unwrap_or_else(|error| wire::GuestReply::Error { code: dalapp_resident::Code::from(error) });
+        wire::send(&mut io, &json!(reply), wire::RESPONSE)
     }
-    fn dispatch(&self, frame: &Value, epoch: &std::cell::Cell<Option<u64>>) -> Result<Value> {
+    fn dispatch(&self, frame: GuestFrame, epoch: &std::cell::Cell<Option<u64>>) -> Result<wire::GuestReply> {
         let host = resident(self.handle)?;
-        let id = field(frame, "visitor")?;
-        let peer = field(frame, "phone")?;
-        let secret = field(frame, "secret")?;
+        let id = frame.visitor.as_str();
+        let peer = frame.phone.as_str();
+        let secret = frame.secret.as_str();
         if !hex(id, 32)
             || !hex(peer, 32)
             || !hex(secret, 64)
             || peer == self.home
-            || frame["home"] != self.home
+            || frame.home != self.home
             || host.identity() != self.home
             || host.stopping().load(Ordering::Acquire)
         {
             return Err(Error::Denied);
         }
         let verifier = crate::fingerprint(secret);
-        let data = &frame["data"];
         let state = self.state.upgrade().ok_or(Error::Stale)?;
         let mut state = state.lock().map_err(|_| Error::Poisoned)?;
         if !self.active.load(Ordering::Acquire)
@@ -189,14 +184,16 @@ impl Gate {
         let slot = key(&self.home);
         let vault = self.vault.as_obj();
         let mut book: Book = read(&mut env, vault, &slot)?;
-        if frame["method"] == "join" && !book.visitors.contains_key(id) {
+        if let GuestCall::Join(invite) = &frame.call && !book.visitors.contains_key(id) {
             let offer = state
                 .offer
                 .as_ref()
                 .filter(|o| {
                     o.until > Instant::now()
-                        && data["code"] == o.code
-                        && data["assistant"] == o.assistant
+                        && invite.code == o.code
+                        && invite.assistant == o.assistant
+                        && invite.address.home == self.home
+                        && invite.address.pin == pin(&book)
                 })
                 .ok_or(Error::Denied)?;
             if book.visitors.len() >= 32 {
@@ -215,86 +212,55 @@ impl Gate {
             save(&mut env, vault, &slot, &book)?;
             state.offer = None;
         }
-        let v = book
-            .visitors
-            .get_mut(id)
-            .filter(|v| {
-                v.peer == peer && v.verifier == verifier && data["assistant"] == v.assistant
-            })
+        let v = book.visitors.get_mut(id)
+            .filter(|v| v.peer == peer && v.verifier == verifier && frame.call.assistant() == v.assistant)
             .ok_or(Error::Denied)?;
-        match field(frame, "method")? {
-            "join" => Ok(v.summary(id)),
-            "visit" => {
-                if data["op"] == "send" {
+        let value = match frame.call {
+            GuestCall::Join(_) => json!(v.summary(id)),
+            GuestCall::Visit(request) => {
+                if matches!(&request, GuestRequest::Send { .. }) {
                     let (origin, _) = v.forward.ok_or(Error::Stale)?;
                     if v.receipt_origin != Some(origin) {
                         v.receipt_origin = Some(origin);
                         save(&mut env, vault, &slot, &book)?;
                     }
                 }
-                visit(&host, &book.visitors[id], id, data)
+                visit(&host, &book.visitors[id], id, request)?
             }
-            _ => Err(Error::Denied),
-        }
+        };
+        Ok(wire::GuestReply::Ok { visitor: frame.visitor, value })
     }
 }
 
-fn visit(host: &Resident, v: &Visitor, id: &str, data: &Value) -> Result<Value> {
-    let target = json!({"home":host.identity(),"assistant":v.assistant});
-    if data["op"] == "dialog" {
-        let page = run(
-            host,
-            json!({"action":"peer_dialog","target":target,"after":data["after"]}),
-        )?;
-        let mut records = Vec::new();
-        for record in page["records"].as_array().ok_or(Error::Content)? {
-            let mut lines = vec![json!({"user":true,"text":record["question"]})];
-            if let Some(parts) = record["additions"].as_array() {
-                for part in parts {
-                    lines.push(json!({"user":true,"text":part["text"]}));
-                }
-            }
-            if let Some(text) = record["answer"].as_str() {
-                lines.push(json!({"text":text}));
-            }
-            records.push(json!({"lines":lines,"phase":record["phase"]}));
-        }
-        return Ok(
-            json!({"records":records,"next":page["next"],"ready":page["ready"],"send":v.forward.is_some(),
-            "selection":page["selection"],"history":page["history"],"policy":page["policy"]}),
-        );
-    }
-    let nonce = field(data, "request")?;
-    if !hex(nonce, 32) {
-        return Err(Error::Invalid);
-    }
-    let request = format!("guest:{id}:{nonce}");
-    if data["op"] == "lookup" {
-        let origin = v.receipt_origin.ok_or(Error::Missing)?;
-        run(
-            host,
-            json!({"action":"lookup","target":target,"request":request,"origin":origin}),
-        )?;
-        return Ok(json!(true));
-    }
-    if data["op"] != "send" {
-        return Err(Error::Denied);
-    }
-    let (_, token) = v.forward.ok_or(Error::Denied)?;
-    let seen = dalapp_kernel::chat::Seen {
-        history: data["history"].as_i64().ok_or(Error::Invalid)?,
-        selection: data["selection"].as_i64().ok_or(Error::Invalid)?,
-        policy: data["policy"].as_i64().ok_or(Error::Invalid)?,
-        compaction: None,
+fn visit(host: &Resident, v: &Visitor, id: &str, input: GuestRequest) -> Result<Value> {
+    let target = dalapp_kernel::Target {
+        home: host.identity().into(),
+        assistant: v.assistant.clone(),
     };
-    let message =
-        json!({"protocol":PROTOCOL,"target":target,"request":request,"text":field(data,"text")?});
+    let key = |nonce: String| -> Result<String> {
+        if !hex(&nonce, 32) { return Err(Error::Invalid); }
+        Ok(format!("guest:{id}:{nonce}"))
+    };
+    let (request, text, seen) = match input {
+        GuestRequest::Dialog { after, .. } => {
+            let page = host.visitor_dialog(target, after, v.forward.is_some())?;
+            return Ok(json!(page));
+        }
+        GuestRequest::Lookup { request, .. } => {
+            let origin = v.receipt_origin.ok_or(Error::Missing)?;
+            run(host, Intent::Lookup { target, request: key(request)?, origin: Some(origin) })?;
+            return Ok(json!(true));
+        }
+        GuestRequest::Send { request, text, history, selection, policy, .. } => (
+            key(request)?, text, dalapp_kernel::chat::Seen { history, selection, policy, compaction: None },
+        ),
+    };
+    let (_, token) = v.forward.ok_or(Error::Denied)?;
+    let message = serde_json::to_vec(&dalapp_resident::ForwardMessage {
+        protocol: PROTOCOL, target, request, text,
+    }).map_err(|_| Error::Invalid)?;
     use dalapp_resident::Code;
-    match host.forward_seen(
-        &Credential::restore(token),
-        message.to_string().as_bytes(),
-        seen,
-    ) {
+    match host.forward_seen(&Credential::restore(token), &message, seen) {
         Response::Ok(_) => Ok(json!(true)),
         Response::Error(Code::Busy) => Err(Error::Busy),
         Response::Error(Code::Stale | Code::Missing) => Err(Error::Stale),

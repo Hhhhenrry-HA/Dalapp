@@ -1,5 +1,7 @@
 package com.henry.dalapp
 
+import com.henry.dalapp.contract.resident.*
+
 import android.widget.Toast
 import androidx.compose.runtime.*
 import androidx.compose.ui.hapticfeedback.HapticFeedback
@@ -7,12 +9,31 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import com.henry.dalapp.mobile.*
+import com.henry.dalapp.model.StaticPalette
+import com.henry.dalapp.model.ThemeMode
 import com.henry.dalapp.storage.AppSettings
-import com.henry.dalapp.storage.ResidentJson
 import com.henry.dalapp.ui.theme.DalappTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.JsonNull
+
+private fun WireDisplay.settings() = AppSettings(
+    themeMode = ThemeMode.valueOf(theme_mode),
+    dynamicColor = dynamic_color,
+    amoledDark = amoled_dark,
+    staticPalette = StaticPalette.valueOf(static_palette),
+    fontScale = font_scale,
+    hapticFeedback = haptic_feedback,
+)
+
+private fun AppSettings.wire() = WireDisplay(
+    theme_mode = themeMode.name,
+    dynamic_color = dynamicColor,
+    amoled_dark = amoledDark,
+    static_palette = staticPalette.name,
+    font_scale = fontScale,
+    haptic_feedback = hapticFeedback,
+)
 
 private object NoVibration : HapticFeedback {
     override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) = Unit
@@ -30,8 +51,8 @@ internal fun PhoneTheme(
         fun report() = Toast.makeText(context, R.string.profile_appearance_failed, Toast.LENGTH_LONG).show()
         var saved = try {
             resident.read {
-                val row = command("display_settings")
-                if (row == JsonNull) AppSettings() else Json.decodeFromJsonElement<AppSettings>(row)
+                val row = command(Command.DisplaySettings)
+                if (row == JsonNull) AppSettings() else WireDisplay.read(row).settings()
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { report(); return@LaunchedEffect }
@@ -40,7 +61,7 @@ internal fun PhoneTheme(
             if (next == saved) continue
             try {
                 resident.read {
-                    command("set_display_settings") { put("value", ResidentJson.encodeToJsonElement(next)) }
+                    command(Command.SetDisplaySettings(next.wire()))
                 }
                 saved = next
             } catch (e: CancellationException) { throw e }

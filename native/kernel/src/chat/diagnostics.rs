@@ -1,9 +1,10 @@
 //! Local diagnostics live only as long as their operation and the last
 //! 200 model requests. Never store headers, wire bodies or generated text.
-use super::{Selection, Usage};
+use super::{Selection, Usage, compact::SummaryRejection};
 use crate::{Credential, Error, Grant, Home, Result};
 use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::time::Instant;
 
 pub(super) fn begin(db: &Connection, op: &str, selected: &Selection) -> Result<()> {
@@ -98,8 +99,49 @@ impl Report {
     }
 }
 
+/// The diagnostics journal combines model, memory and translation records.
+/// Its lower-case spellings are also the existing SQLite operation names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogOutcome {
+    Sent,
+    Confirmed,
+    Failed,
+    Unknown,
+    Reconciled,
+    Superseded,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsLogEntry {
+    pub id: String,
+    pub created_at: i64,
+    pub service: String,
+    pub model: String,
+    pub status_code: Option<u16>,
+    pub duration_ms: Option<i64>,
+    pub usage: Option<Usage>,
+    pub outcome: LogOutcome,
+    pub summary: bool,
+    pub memory: bool,
+    pub translation: bool,
+    pub error: Option<String>,
+    pub rejection: Option<SummaryRejection>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsReport {
+    pub total_requests: usize,
+    pub total_prompt_tokens: Option<u64>,
+    pub total_completion_tokens: Option<u64>,
+    pub cache_hit_ratio: Option<f64>,
+    pub logs: Vec<DiagnosticsLogEntry>,
+}
+
 impl Home {
-    pub fn diagnostics(&self, owner: &Credential) -> Result<Value> {
+    pub fn diagnostics(&self, owner: &Credential) -> Result<DiagnosticsReport> {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
         let mut stmt=state.db.prepare(
@@ -132,18 +174,30 @@ impl Home {
                     }
                 }
             }
-            logs.push(json!({"id":r.get::<_,String>(0)?,"createdAt":r.get::<_,i64>(1)?,
-                "service":r.get::<_,String>(2)?,"model":r.get::<_,String>(3)?,
-                "statusCode":r.get::<_,Option<u16>>(4)?,"durationMs":r.get::<_,Option<i64>>(5)?,
-                "usage":counts,"outcome":r.get::<_,String>(7)?,"summary":r.get::<_,String>(8)?=="summary",
-                "memory":r.get::<_,String>(8)?=="memory","translation":r.get::<_,String>(8)?=="translation",
-                "error":r.get::<_,Option<String>>(9)?,"rejection":r.get::<_,Option<String>>(10)?}));
+            let kind: String = r.get(8)?;
+            logs.push(DiagnosticsLogEntry {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                service: r.get(2)?,
+                model: r.get(3)?,
+                status_code: r.get(4)?,
+                duration_ms: r.get(5)?,
+                usage: counts,
+                outcome: crate::stored_variant(r.get_ref(7)?.as_str().map_err(|_| Error::Storage)?)?,
+                summary: kind == "summary",
+                memory: kind == "memory",
+                translation: kind == "translation",
+                error: r.get(9)?,
+                rejection: r.get(10)?,
+            });
         }
-        Ok(
-            json!({"totalRequests":logs.len(),"totalPromptTokens":has_input.then_some(input),
-            "totalCompletionTokens":has_output.then_some(output),
-            "cacheHitRatio":(eligible>0).then(||cached as f64/eligible as f64),"logs":logs}),
-        )
+        Ok(DiagnosticsReport {
+            total_requests: logs.len(),
+            total_prompt_tokens: has_input.then_some(input),
+            total_completion_tokens: has_output.then_some(output),
+            cache_hit_ratio: (eligible > 0).then(|| cached as f64 / eligible as f64),
+            logs,
+        })
     }
     pub fn clear_diagnostics(&self, owner: &Credential) -> Result<()> {
         let mut state = self.state()?;

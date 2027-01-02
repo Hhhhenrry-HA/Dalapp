@@ -15,19 +15,22 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
-import com.henry.dalapp.mobile.*
+import com.henry.dalapp.contract.resident.WireAccountRow
+import com.henry.dalapp.contract.resident.WireDeviceCommand
+import com.henry.dalapp.contract.resident.WireRemoteFileAction
+import com.henry.dalapp.contract.resident.WireRemoteFileEntry
+import com.henry.dalapp.contract.resident.WireRemoteFileReply
 import com.henry.dalapp.ui.components.*
-import kotlinx.serialization.json.*
 
-private data class Document(val path: String, val original: String, val nonce: Long?)
+private data class Document(val path: String, val original: String, val nonce: ULong?)
 private enum class Naming { Folder, Copy }
 
 @Composable
-internal fun RemoteFiles(devices: DeviceList, account: JsonObject, close: () -> Unit) {
+internal fun RemoteFiles(devices: DeviceList, account: WireAccountRow, close: () -> Unit) {
     val context = LocalContext.current
     var folder by remember { mutableStateOf("") }
-    var listing by remember { mutableStateOf<JsonObject?>(null) }
-    var entries by remember { mutableStateOf(emptyList<JsonObject>()) }
+    var listing by remember { mutableStateOf<WireRemoteFileReply.Listing?>(null) }
+    var entries by remember { mutableStateOf(emptyList<WireRemoteFileEntry>()) }
     var opened by remember { mutableStateOf<Document?>(null) }
     var text by remember { mutableStateOf("") }
     var naming by remember { mutableStateOf<Naming?>(null) }
@@ -35,29 +38,28 @@ internal fun RemoteFiles(devices: DeviceList, account: JsonObject, close: () -> 
     var reload by remember { mutableIntStateOf(0) }
     val file = opened
     val changed = file != null && file.original != text
-    fun request(method: String, path: String, fields: JsonObjectBuilder.() -> Unit = {}, done: (JsonObject) -> Unit) {
-        devices.request("files", {
-            put("account", account.string("id"))
-            put("pin", account.string("pin"))
-            put("method", method)
-            put("path", path)
-            fields()
-        }, done)
+    fun request(input: WireRemoteFileAction, done: (WireRemoteFileReply) -> Unit) {
+        devices.remoteFile(WireDeviceCommand.Files(account.id, account.pin, input), done)
     }
-    fun load(path: String, after: JsonElement? = null) {
-        request("list", path, { if (after != null) put("after", after) }) { page ->
-            val rows = page.getValue("entries").jsonArray.map { it.jsonObject }
-            entries = if (after == null) rows else entries + rows
+    fun load(path: String, after: String? = null) {
+        request(WireRemoteFileAction.List(path, after)) { result ->
+            val page = result as WireRemoteFileReply.Listing
+            entries = if (after == null) page.entries else entries + page.entries
             folder = path
             listing = page
         }
     }
+    fun showDocument(document: WireRemoteFileReply.Document) {
+        text = document.text
+        opened = Document(document.path, document.text, document.nonce)
+    }
     fun save(name: String?) {
-        request(if (name == null) "save" else "create", if (name == null) checkNotNull(file).path else folder, {
-            if (name == null) put("nonce", checkNotNull(file?.nonce)) else put("name", name)
-            put("text", text)
-        }) { result ->
-            opened = Document(result.string("path"), text, result.number("nonce"))
+        val input = if (name == null) {
+            val document = checkNotNull(file)
+            WireRemoteFileAction.Save(document.path, checkNotNull(document.nonce), text)
+        } else WireRemoteFileAction.Create(folder, name, text)
+        request(input) { result ->
+            showDocument(result as WireRemoteFileReply.Document)
             naming = null
             Toast.makeText(context, R.string.remote_files_saved, Toast.LENGTH_SHORT).show()
         }
@@ -70,12 +72,12 @@ internal fun RemoteFiles(devices: DeviceList, account: JsonObject, close: () -> 
         reload++
     }
     fun back() {
-        val parent = listing?.get("up")
+        val parent = listing?.up
         when {
             devices.busy -> return
             changed -> discard = true
             file != null -> finishEditing()
-            parent != null -> load(parent.jsonPrimitive.content)
+            parent != null -> load(parent)
             else -> close()
         }
     }
@@ -84,8 +86,8 @@ internal fun RemoteFiles(devices: DeviceList, account: JsonObject, close: () -> 
     SubPageScaffold(stringResource(R.string.devices_files), ::back) { padding ->
         Column(Modifier.dalappPageWidth().fillMaxSize().padding(padding).imePadding().padding(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(account.string("id"), style = MaterialTheme.typography.titleSmall)
-            val root = account.string("root").ifBlank { stringResource(R.string.remote_files_home) }
+            Text(account.id, style = MaterialTheme.typography.titleSmall)
+            val root = account.root.ifBlank { stringResource(R.string.remote_files_home) }
             val path = file?.path ?: folder
             Text(when {
                 path.isNotEmpty() -> root.trimEnd('/') + "/" + path
@@ -120,22 +122,20 @@ internal fun RemoteFiles(devices: DeviceList, account: JsonObject, close: () -> 
                 key(folder) {
                     LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
                         if (listing != null && entries.isEmpty()) item { Text(stringResource(R.string.remote_files_empty)) }
-                        items(entries, key = { it.string("name") }) { entry ->
-                            val directory = entry.flag("directory")
+                        items(entries, key = { it.name }) { entry ->
                             TextButton({
-                                val path = entry.string("path")
-                                if (directory) load(path) else request("read", path) { result ->
-                                    text = result.string("text")
-                                    opened = Document(result.string("path"), text, result.number("nonce"))
+                                if (entry.directory) load(entry.path)
+                                else request(WireRemoteFileAction.Read(entry.path)) { result ->
+                                    showDocument(result as WireRemoteFileReply.Document)
                                 }
                             }, Modifier.fillMaxWidth(), enabled = !devices.busy) {
-                                Icon(if (directory) Icons.Rounded.Folder else Icons.Rounded.Description,
-                                    if (directory) stringResource(R.string.remote_files_directory) else null)
+                                Icon(if (entry.directory) Icons.Rounded.Folder else Icons.Rounded.Description,
+                                    if (entry.directory) stringResource(R.string.remote_files_directory) else null)
                                 Spacer(Modifier.width(10.dp))
-                                Text(entry.string("name"), Modifier.weight(1f))
+                                Text(entry.name, Modifier.weight(1f))
                             }
                         }
-                        listing?.get("after")?.let { after ->
+                        listing?.after?.let { after ->
                             item { TextButton({ load(folder, after) }, enabled = !devices.busy) {
                                 Text(stringResource(R.string.remote_files_more))
                             } }
@@ -162,7 +162,8 @@ internal fun RemoteFiles(devices: DeviceList, account: JsonObject, close: () -> 
                 devices.Status()
             } },
             confirmButton = { TextButton({
-                if (addFolder) request("mkdir", folder, { put("name", name) }) {
+                if (addFolder) request(WireRemoteFileAction.Mkdir(folder, name)) { result ->
+                    check(result == WireRemoteFileReply.DirectoryCreated)
                     naming = null
                     reload++
                 } else save(name)

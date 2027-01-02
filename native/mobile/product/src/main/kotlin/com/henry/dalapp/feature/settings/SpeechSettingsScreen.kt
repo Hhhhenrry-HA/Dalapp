@@ -197,7 +197,7 @@ internal fun SpeechSettingsScreen(
                                 apiKey = config.apiKey, hasKey = config.hasKey,
                                 enabled = !saving,
                                 keyError = connectionRequired.takeIf { validationRequested && asrInvalid },
-                                onUrl = { v -> editAsr { it.copy(baseUrl = v, hasKey = false, apiKey = "") } },
+                                onUrl = { v -> editAsr { it.copy(baseUrl = v, apiKey = "") } },
                                 onModel = { v -> editAsr { it.copy(model = v) } },
                                 onKey = { v -> editAsr { it.copy(apiKey = v) } },
                                 modelChoices = if (openAiAsr) openAiAsrModels else null,
@@ -239,7 +239,7 @@ internal fun SpeechSettingsScreen(
                                     apiKey = config.apiKey, hasKey = config.hasKey,
                                     enabled = !saving,
                                     keyError = connectionRequired.takeIf { validationRequested && ttsInvalid },
-                                    onUrl = { v -> editTts { it.copy(baseUrl = v, hasKey = false, apiKey = "") } },
+                                    onUrl = { v -> editTts { it.copy(baseUrl = v, apiKey = "") } },
                                     onModel = { v -> editTts { it.copy(model = v) } },
                                     onKey = { v -> editTts { it.copy(apiKey = v) } },
                                     modelChoices = if (draft.output == TtsProvider.OPENAI) openAiTtsModels else emptyList(),
@@ -313,24 +313,20 @@ internal fun SpeechSettingsScreen(
                         Button(
                             onClick = {
                                 validationRequested = true
-                                if (asrInvalid || ttsInvalid) {
-                                    saveFeedback = R.string.speech_settings_review_fields
-                                } else {
-                                    val pending = draft
-                                    saving = true
-                                    saveFeedback = null
-                                    scope.launch {
-                                        try {
-                                            val config = binding.save(pending)
-                                            draft = config
-                                            saved = config
-                                            validationRequested = false
-                                            saveFeedback = R.string.speech_settings_saved
-                                        } catch (error: SpeechException) {
-                                            saveFeedback = R.string.speech_settings_save_failure
-                                        } finally {
-                                            saving = false
-                                        }
+                                val pending = draft
+                                saving = true
+                                saveFeedback = null
+                                scope.launch {
+                                    try {
+                                        val config = binding.save(pending)
+                                        draft = config
+                                        saved = config
+                                        validationRequested = false
+                                        saveFeedback = R.string.speech_settings_saved
+                                    } catch (error: SpeechException) {
+                                        saveFeedback = error.error.settingsMessage()
+                                    } finally {
+                                        saving = false
                                     }
                                 }
                             },
@@ -363,7 +359,7 @@ internal fun SpeechSettingsScreen(
                                         player.clearCache()
                                         cacheFeedback = R.string.speech_settings_cache_cleared
                                     } catch (error: SpeechException) {
-                                        cacheFeedback = R.string.speech_settings_cache_failure
+                                        cacheFeedback = error.error.settingsMessage()
                                     } finally {
                                         clearingCache = false
                                     }
@@ -377,7 +373,7 @@ internal fun SpeechSettingsScreen(
                             }
                             Text(stringResource(label), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         }
-                        cacheFeedback?.takeIf { it == R.string.speech_settings_cache_failure }?.let {
+                        cacheFeedback?.takeUnless { it == R.string.speech_settings_cache_cleared }?.let {
                             SpeechSettingsFeedback(it, isError = true)
                         }
                     }
@@ -409,7 +405,7 @@ internal fun SpeechSettingsScreen(
                             validationRequested = false
                             saveFeedback = R.string.speech_settings_saved
                         } catch (error: SpeechException) {
-                            if (saved == null) loadFailed = true else saveFeedback = R.string.speech_settings_save_failure
+                            if (saved == null) loadFailed = true else saveFeedback = error.error.settingsMessage()
                         } finally { saving = false }
                     }
                 }) { Text(stringResource(R.string.speech_settings_reset_confirm)) }
@@ -470,6 +466,8 @@ private fun SpeechConnectionFields(
     if (value.trim().startsWith("http:", ignoreCase = true)) Text(stringResource(R.string.settings_http_speech_network), style = MaterialTheme.typography.bodySmall)
     val supportingText: (@Composable () -> Unit)? = if (keyError != null) {
         { Text(keyError) }
+    } else if (hasKey) {
+        { Text(stringResource(R.string.speech_settings_key_target)) }
     } else {
         null
     }
@@ -597,7 +595,12 @@ private fun TtsProvider.label() = when (this) {
 internal fun SpeechError?.settingsMessage() = when (this) {
     SpeechError.WRONG_VOICE -> R.string.chat_read_voice_channel
     SpeechError.NOT_CONFIGURED -> R.string.speech_settings_error_config
-    SpeechError.INVALID_ENDPOINT -> R.string.speech_settings_error_endpoint
+    SpeechError.BINDING -> R.string.speech_settings_error_binding
+    SpeechError.INVALID_REQUEST -> R.string.speech_settings_error_request
+    SpeechError.STALE -> R.string.speech_settings_error_stale
+    SpeechError.UNCONFIRMED -> R.string.speech_settings_error_unconfirmed
+    SpeechError.LIMIT -> R.string.speech_settings_error_limit
+    SpeechError.BUSY -> R.string.speech_settings_error_busy
     SpeechError.INVALID_CREDENTIALS -> R.string.speech_settings_error_credentials
     SpeechError.STORAGE -> R.string.speech_settings_error_storage
     SpeechError.NETWORK -> R.string.speech_settings_error_network

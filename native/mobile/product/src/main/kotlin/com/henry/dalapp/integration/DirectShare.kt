@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import android.content.*
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
@@ -11,17 +13,15 @@ import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.screens.InboxRow
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 
 internal const val SHARE_PREFIX = "dalapp:share:"
-internal fun JsonObject.shareTargets() = getValue("share").jsonArray.map { it.jsonPrimitive.content }
 
 // Sharing shortcuts and explicitly pinned launcher icons have separate IDs.
 // Removing a contact from the Sharesheet must not remove its pinned icon.
 internal suspend fun Context.syncShareTargets(resident: AndroidResident, rows: List<InboxRow>) {
     if (Build.VERSION.SDK_INT < 29) return
     try {
-        val keys = resident.read { command("phone_controls").jsonObject.shareTargets() }
+        val keys = resident.read { WirePhoneControls.read(command(Command.PhoneControls())).share }
         withContext(Dispatchers.IO) {
             val service = checkNotNull(getSystemService(ShortcutManager::class.java))
             val byAddress = rows.associateBy { it.key }

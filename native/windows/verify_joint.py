@@ -77,14 +77,13 @@ def inspect_images(msi, previous):
     current, files = image(msi)
     config = Path(__file__).parent / "shell/tauri.conf.json"
     series = json.loads(config.read_bytes())["bundle"]["windows"]["wix"]["upgradeCode"]
-    version = os.environ.get("DALAPP_VERSION")
-    if version:
-        require(current["version"] == version and prior["series"] == current["series"] != series.lower()
-                and tuple(map(int, version.split("."))) > tuple(map(int, prior["version"].split("."))),
-                "upgrade would not replace the original installer")
-    else:
-        require(prior["series"] != current["series"] == series.lower(), "unsafe installer family")
-    require(prior["jar_count"] and any(name == "javaw.exe" for name, _ in old), "unexpected legacy image")
+    version = os.environ["DALAPP_VERSION"]
+    require(current["version"] == version and prior["series"] == current["series"] == series.lower()
+            and os.environ["DALAPP_PREVIOUS"] == "v" + prior["version"]
+            and tuple(map(int, version.split("."))) > tuple(map(int, prior["version"].split("."))),
+            "installer identity or version mismatch")
+    require(not prior["jar_count"] and any(name == "dalapp-host.exe" for name, _ in old),
+            "unexpected previous installer")
     require(sorted(name for name, _ in files) == ["dalapp-host.exe", "dalapp.exe", "microsoftedgewebview2setup.exe"],
             "unexpected desktop payload")
     prior.update(bytes=previous.stat().st_size, sha256=os.environ["PREVIOUS_SHA"])
@@ -139,36 +138,35 @@ def accept():
     program = account / "Programs/Dalapp Desktop/dalapp-host.exe"
     root = account / "Dalapp/Native/resident"
     require(not os.path.lexists(program.parent) and not os.path.lexists(root.parent.parent), "nonempty account")
-    legacy = account / "Dalapp/data"
-    legacy.mkdir(parents=True)
-    original = legacy / "fixture"
-    token = os.urandom(32)
-    with original.open("xb") as marker:
-        marker.write(token)
-
-    def original_untouched():
-        require(list(legacy.iterdir()) == [original] and original.read_bytes() == token,
-                "legacy data changed")
-
+    previous = temp / "previous.msi"
     root.parent.mkdir(parents=True)
-    installed(msi, True)
+    installed(previous, True)
+    active = previous
     try:
-        original_untouched()
+        # Restore using the last published host; upgrading must preserve the same data.
+        password = sample["fixture_key"]
+        restore = {"file": str(packet), "password": password, "receipt": receipt}
+        result = host(program, "restore-copy", root, data=restore)["summary"]
+        home = result["imported_home"]
+        prior_home = host(program, "check-home", root)["home"]
+        require(prior_home == home, "prior install failed to open its data")
+        installed(msi, True)
+        active = msi
+        require(host(program, "check-home", root)["home"] == home, "upgrade replaced the home")
         actual = sorted((p.relative_to(program.parent).as_posix().casefold(), p.stat().st_size)
                         for p in program.parent.rglob("*") if p.is_file())
         require(expected == actual, "installed files differ from the package")
         info = host(program, "build-info")
         require(info == {"platform": "windows", "arch": "x86_64", "protocol": sample["protocol"],
                          "frontend": sample["frontend"]}, "different desktop frontend or protocol")
-        password = sample["fixture_key"]
         require(host(program, "inspect-backup", packet, data={"password": password}) == receipt,
                 "incorrect source or archive")
-        restore = {"file": str(packet), "password": password, "receipt": receipt}
         tool = Path(__file__).resolve().parents[2] / "tools/cutover/recovery_faults.py"
         subprocess.run([sys.executable, "-I", "-B", tool, program],
                        input=json.dumps(restore).encode(), timeout=240, check=True)
-        result = host(program, "restore-copy", root, data=restore)["summary"]
-        home = result["imported_home"]
+        copy = host(program, "restore-copy", temp / "current-copy", data=restore)["summary"]
+        require(copy["imported_home"] != home and copy["imported_assistants"] == [sample["assistant"]],
+                "copy reused an identity or lost its assistant")
         if not recheck:
             require(len({receipt["source_home"], home, phone["home"]}) == 3, "phone recovery identity reused")
         require(home != receipt["source_home"]
@@ -177,35 +175,28 @@ def accept():
         identity = {"home": home, "protocol": sample["protocol"]}
         running(program, root, identity)
     finally:
-        installed(msi, False)
-    original_untouched()
+        installed(active, False)
     require(not program.exists() and root.is_dir(), "uninstall lost data or left the executable")
     installed(msi, True)
     try:
-        original_untouched()
         require(host(program, "check-home", root) == identity, "home changed after reinstall")
         check_export(program, root, sample, home)
         subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File",
                         Path(__file__).with_name("verify_window.ps1"), "-ExpectedHome", home],
                        timeout=300, check=True)
         require(host(program, "check-home", root) == identity, "desktop did not release the restored home")
-        original_untouched()
         check_export(program, root, sample, home)
     finally:
         installed(msi, False)
-    original_untouched()
 
     report = {"commit": phone["commit"] if recheck else os.environ["GITHUB_SHA"],
               "fixture_sha": sample["commit"], "linux_manifest": sample["manifest"],
-              "legacy_marker_intact": True,
+              "previous": os.environ["DALAPP_PREVIOUS"], "windows_upgrade": True,
               "frontend": info["frontend"], "protocol": info["protocol"], "images": images,
               "archive_sha256": digest(packet), "inspection": os.environ["GITHUB_SHA"],
               "windows_reinstall": True, "desktop_hide_and_reopen": True, "apk": phone["apk"],
               "msi": {"bytes": msi.stat().st_size, "sha256": digest(msi)}}
-    if not recheck:
-        report["independent_homes"] = True
-    if os.environ.get("DALAPP_VERSION"):
-        report.update(version=os.environ["DALAPP_VERSION"], upgrade_apk=phone["upgrade_apk"])
+    report.update(independent_homes=True, version=os.environ["DALAPP_VERSION"])
     output = json.dumps(report, indent=2)
     (temp / "joint.json").write_text(output, encoding="utf-8")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:

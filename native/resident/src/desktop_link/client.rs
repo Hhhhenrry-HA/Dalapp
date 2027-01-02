@@ -123,12 +123,125 @@ fn connect<'a>(
     Ok(stream)
 }
 
-pub fn exchange(
+/// Only a local failure before submission permits another route. A code
+/// in an application reply is not evidence that nothing was written.
+pub enum Delivery {
+    Before(Value),
+    Attempted(Result<Value>),
+}
+
+impl Delivery {
+    pub fn response(self) -> Result<Value> {
+        match self {
+            Self::Before(reply) => Ok(reply),
+            Self::Attempted(result) => result,
+        }
+    }
+}
+
+/// Direct TLS and the relay share the same preflight. Once writing begins,
+/// even an InvalidInput from the stream says nothing about remote execution.
+pub fn submit(stream: &mut (impl io::Read + io::Write), frame: &Value) -> Result<Delivery> {
+    let bytes = protocol::frame_bytes(frame, protocol::REQUEST).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidInput => Error::Budget,
+        _ => Error::Content,
+    })?;
+    let reply = protocol::write_frame(stream, &bytes)
+        .and_then(|_| protocol::receive(stream, protocol::RESPONSE))
+        .map_err(|_| Error::Unconfirmed)
+        .and_then(|reply| {
+            if crate::management::valid_reply(&reply) { Ok(reply) } else { Err(Error::Unconfirmed) }
+        });
+    Ok(Delivery::Attempted(reply))
+}
+
+pub enum GuestFailure {
+    Before(Error),
+    Rejected(Error),
+    Unknown,
+}
+
+pub enum GuestResult {
+    Joined(crate::generated::web::Visitor),
+    Dialog(crate::generated::web::VisitDialog),
+    Confirmed,
+}
+
+/// A visit has its own connection, one request and one response. A dropped
+/// send acknowledgement permits one read of that exact request, never a send.
+pub fn visit(
+    address: &mut Address,
+    mut frame: protocol::GuestFrame,
+    cancel: &dyn Fn() -> bool,
+) -> std::result::Result<GuestResult, GuestFailure> {
+    use protocol::{GuestCall::Visit, GuestRequest};
+    if let Visit(GuestRequest::Send { request, text, .. }) = &frame.call
+        && (!protocol::hex(request, 32) || !GuestRequest::valid_text(text))
+    {
+        return Err(GuestFailure::Before(Error::Invalid));
+    }
+    match visit_once(address, &frame, cancel) {
+        Err(GuestFailure::Unknown) if !cancel() => {
+            let Visit(GuestRequest::Send { assistant, request, .. }) = frame.call else {
+                return Err(GuestFailure::Unknown);
+            };
+            frame.call = Visit(GuestRequest::Lookup { assistant, request });
+            // Not found, revoked or offline *during lookup* says nothing
+            // about whether the earlier submission was admitted.
+            visit_once(address, &frame, cancel).map_err(|_| GuestFailure::Unknown)
+        }
+        result => result,
+    }
+}
+
+fn visit_once(
+    address: &mut Address,
+    frame: &protocol::GuestFrame,
+    cancel: &dyn Fn() -> bool,
+) -> std::result::Result<GuestResult, GuestFailure> {
+    use GuestFailure::{Before, Rejected, Unknown};
+    use crate::Code;
+    use protocol::{GuestCall, GuestReply, GuestRequest};
+    let data = serde_json::to_value(frame).map_err(|_| Before(Error::Invalid))?;
+    let raw = match deliver(address, &frame.home, &data, cancel).map_err(Before)? {
+        Delivery::Before(status) if status["code"] == "PC_OFFLINE" => return Err(Before(Error::Missing)),
+        Delivery::Before(_) => return Err(Before(Error::Denied)),
+        Delivery::Attempted(reply) => reply.map_err(|_| Unknown)?,
+    };
+    let value = match serde_json::from_value(raw).map_err(|_| Unknown)? {
+        GuestReply::Ok { visitor, value } if visitor == frame.visitor => value,
+        GuestReply::Error { code } => return Err(match code {
+            Code::Busy => Rejected(Error::Busy),
+            Code::Denied => Rejected(Error::Denied),
+            Code::Stale => Rejected(Error::Stale),
+            Code::Missing if matches!(frame.call, GuestCall::Visit(GuestRequest::Send { .. })) => Rejected(Error::Stale),
+            Code::Invalid => Rejected(Error::Invalid),
+            _ => Unknown,
+        }),
+        _ => return Err(Unknown),
+    };
+    match &frame.call {
+        GuestCall::Join(invite) => {
+            let row: crate::generated::web::Visitor = serde_json::from_value(value).map_err(|_| Unknown)?;
+            if row.id != frame.visitor || row.peer != frame.phone || row.assistant != invite.assistant {
+                return Err(Unknown);
+            }
+            Ok(GuestResult::Joined(row))
+        }
+        GuestCall::Visit(GuestRequest::Dialog { .. }) => {
+            serde_json::from_value(value).map(GuestResult::Dialog).map_err(|_| Unknown)
+        }
+        GuestCall::Visit(_) if value == true => Ok(GuestResult::Confirmed),
+        _ => Err(Unknown),
+    }
+}
+
+pub fn deliver(
     address: &mut Address,
     expected: &str,
     frame: &Value,
     cancel: &dyn Fn() -> bool,
-) -> Result<Value> {
+) -> Result<Delivery> {
     if !address.valid() || address.home != expected {
         return Err(Error::Storage);
     }
@@ -158,7 +271,7 @@ fn direct(
     config: Arc<ClientConfig>,
     frame: &Value,
     cancel: &dyn Fn() -> bool,
-) -> Result<Value> {
+) -> Result<Delivery> {
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut candidates = address.addresses.clone().into_iter();
     let mut discovery = true;
@@ -192,20 +305,13 @@ fn direct(
         address.addresses.truncate(protocol::ADDRESSES);
         // From here on, a write may already have been accepted. Do not
         // proceed to another address, even if the first reply is lost.
-        protocol::send(&mut stream, frame, protocol::REQUEST).map_err(|e| {
-            if e.kind() == io::ErrorKind::InvalidInput {
-                Error::Budget
-            } else {
-                Error::Unconfirmed
-            }
-        })?;
-        return protocol::receive(&mut stream, protocol::RESPONSE).map_err(|_| Error::Unconfirmed);
+        return submit(&mut stream, frame);
     }
     if cancel() {
         return Err(Error::Stale);
     }
     if mismatch {
-        return Ok(fail("PC_IDENTITY"));
+        return Ok(Delivery::Before(fail("PC_IDENTITY")));
     }
-    Ok(fail("PC_OFFLINE"))
+    Ok(Delivery::Before(fail("PC_OFFLINE")))
 }

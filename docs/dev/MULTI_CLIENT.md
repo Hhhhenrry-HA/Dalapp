@@ -1,5 +1,7 @@
 # 多客户端接入同一台 VPS
 
+> 历史提案。下文的单手机约束和实现链接按当时版本阅读；当前配对、邀请与使用端授权见[运行边界](ARCHITECTURE.md#使用端授权)。
+
 2026-12-23 提案 · 对应[家庭互联](BLUEPRINT.md#产品路线)，1A～1D 是提案内的批次。Windows 运行同一套宿主程序（见[决策 #204](DECISIONS.md#204-windows-是又一台-vps2026-12-26)），下文的“VPS”同样适用于 Windows 宿主；只有安装与连接方式随系统不同。现有 VPS [配对与管理](ARCHITECTURE.md#dalapp-服务器上的助手2026-12-19)仍只有一个手机端。下文 A 是已配对手机，B 是新手机，VPS 上已有小白和老陈。两端均为主人自己的设备，不是多人租户隔离。
 
 ## 从第二部手机看完整流程
@@ -13,12 +15,12 @@
 
 | 位置 | 现状与开发约束 |
 |---|---|
-| [ServerStore](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L107-L158)、[读取与配对](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L222-L261) | `device` 只有一个加密 token；`sharing` 的主键是种类与条目 ID，主人档案和共享记忆各只有一份。不能把两个手机各自产生的修订号直接比较。 |
-| [ServerSharing](../../server/src/main/kotlin/com/henry/dalapp/server/ServerSharing.kt#L27-L48)、[ServerEngine](../../server/src/main/kotlin/com/henry/dalapp/server/ServerEngine.kt#L60-L110) | 首次配对占用空 token，此后比较同一凭据。认证只返回布尔值；列表未按客户端过滤，认证后可分派配置同步、聊天、审批和删除等操作。已有模型授权并不是客户端授权。 |
-| [HostFleet 配对](../../core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L478-L513)、[配置同步](../../core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L872-L924)、[手机审批](../../core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L960-L1025) | 发送前持久化凭据以便丢回包后恢复，成功后立即同步。新增客户端不能复用管理端自动推送入口；涉及主人档案、技能库的审批只能由有权保存原件的管理端完成。 |
-| [HostDevice.models](../../core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L90-L102) | 当前从本机模型列表、摘要和已确认授权拼出可用模型。B 没有相同配置时列表为空。仅增加第二个 token 并不能完成聊天。 |
-| [SSH 管理和通信](../../core/environment/src/main/kotlin/com/henry/dalapp/env/DalappSshHost.kt#L48-L85) | 当前连接基于 SSH，安装管理与 RPC 均依赖该设备连接。持有完整服务账户 Shell 的人可直接访问服务数据；应用授权不能限制服务器管理员。 |
-| [AssistantLane](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L653-L669)、[历史事务](../../server/src/main/kotlin/com/henry/dalapp/server/ServerChatHistory.kt#L53-L84) | 已有运行、审批编号和清空时的历史修订与末条检查。复用现有运行槽、回执及分页，不建第二份私聊或新消息总线。 |
+| [ServerStore](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L107-L158)、[读取与配对](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L222-L261) | `device` 只有一个加密 token；`sharing` 的主键是种类与条目 ID，主人档案和共享记忆各只有一份。不能把两个手机各自产生的修订号直接比较。 |
+| [ServerSharing](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/ServerSharing.kt#L27-L48)、[ServerEngine](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/ServerEngine.kt#L60-L110) | 首次配对占用空 token，此后比较同一凭据。认证只返回布尔值；列表未按客户端过滤，认证后可分派配置同步、聊天、审批和删除等操作。已有模型授权并不是客户端授权。 |
+| [HostFleet 配对](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L478-L513)、[配置同步](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L872-L924)、[手机审批](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L960-L1025) | 发送前持久化凭据以便丢回包后恢复，成功后立即同步。新增客户端不能复用管理端自动推送入口；涉及主人档案、技能库的审批只能由有权保存原件的管理端完成。 |
+| [HostDevice.models](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/data/src/main/kotlin/com/henry/dalapp/storage/HostFleet.kt#L90-L102) | 当前从本机模型列表、摘要和已确认授权拼出可用模型。B 没有相同配置时列表为空。仅增加第二个 token 并不能完成聊天。 |
+| [SSH 管理和通信](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/environment/src/main/kotlin/com/henry/dalapp/env/DalappSshHost.kt#L48-L85) | 当前连接基于 SSH，安装管理与 RPC 均依赖该设备连接。持有完整服务账户 Shell 的人可直接访问服务数据；应用授权不能限制服务器管理员。 |
+| [AssistantLane](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L653-L669)、[历史事务](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/ServerChatHistory.kt#L53-L84) | 已有运行、审批编号和清空时的历史修订与末条检查。复用现有运行槽、回执及分页，不建第二份私聊或新消息总线。 |
 
 ## 目标边界
 
@@ -33,7 +35,7 @@
 ### 1A · 身份与撤销（先在开发分支验证，不开放第二端写入）
 
 - 分离服务器身份与客户端身份。服务器持久保存客户端编号、凭据验证材料、管理身份、状态及授权代次；邀请保存到使用、取消或过期，使用与建档同事务。断线后同一申请核对原结果，不能重复建档。撤权后旧身份不可复活；禁止撤销唯一管理端。提供经服务器管理员独立确认的丢机恢复路径，旧凭据失效，不把重装视为首次配对。
-- 升级时把旧配对一次性迁为唯一管理端，保留原服务器 ID、历史、任务、授权和未确认配对。空配对保留未初始化状态；旧凭据无法解密则停止升级，不重置。生成媒体迁移已有固定终点；新增客户端迁移前，先将[群副本迁移](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L129-L138)也固定在它自己的版本，避免提升 `SCHEMA` 后误重跑。用真实旧库和旧手机配对样本覆盖升级、重启和中断；不长期保留双认证。协议升级和安装检查一起核对。
+- 升级时把旧配对一次性迁为唯一管理端，保留原服务器 ID、历史、任务、授权和未确认配对。空配对保留未初始化状态；旧凭据无法解密则停止升级，不重置。生成媒体迁移已有固定终点；新增客户端迁移前，先将[群副本迁移](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt#L129-L138)也固定在它自己的版本，避免提升 `SCHEMA` 后误重跑。用真实旧库和旧手机配对样本覆盖升级、重启和中断；不长期保留双认证。协议升级和安装检查一起核对。
 - 服务端认证返回身份，集中检查每个操作，未知操作默认拒绝。新客户端在 1B 完成前只允许核对自身配对状态。撤权与新操作准入串行；授权变更后复查排队写入、长轮询返回和分块读取，旧连接不能继续使用。已提交的工作由宿主管理，撤销客户端不等于停止助手或撤销模型资源。
 - 验收：首次配对竞争、旧端升级、邀请过期和重复确认、丢回包、重启后撤权、已打开通道及排队请求失效、管理端不被锁死。先证明受限连接可用，不能只靠隐藏按钮。
 

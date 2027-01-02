@@ -6,6 +6,25 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.HostMethod
+import com.henry.dalapp.contract.resident.WireHostAction
+import com.henry.dalapp.contract.resident.WirePcAction
+import com.henry.dalapp.contract.resident.WireDeviceRoute
+import com.henry.dalapp.contract.resident.WireMailHost
+import com.henry.dalapp.contract.resident.WireAccountRow
+import com.henry.dalapp.contract.resident.WireServerRow
+import com.henry.dalapp.contract.resident.WireComputerRow
+import com.henry.dalapp.contract.resident.WireHostPanel
+import com.henry.dalapp.contract.resident.WireHostPhase
+import com.henry.dalapp.contract.resident.WireHostRecovery
+import com.henry.dalapp.contract.resident.WireHostReply
+import com.henry.dalapp.contract.resident.WireHostFailure
+import com.henry.dalapp.contract.resident.WireBindingProgress
+import com.henry.dalapp.contract.resident.WireBindingStep
+import androidx.compose.foundation.text.selection.SelectionContainer
+import com.henry.dalapp.contract.resident.WireDeviceCommand
+import com.henry.dalapp.contract.resident.WirePeerOperation
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
@@ -17,120 +36,149 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
 import kotlinx.coroutines.*
 
-internal fun JsonObject.on(key: String) = get(key) == JsonPrimitive(true)
-internal fun JsonObject.obj(key: String) = getValue(key).jsonObject
-internal fun JsonObject.rows(key: String) = getValue(key).jsonArray.map { it.jsonObject }
-internal fun JsonObject.text(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
+internal fun WireServerRow.route() = WireDeviceRoute(id, pin, windows = false, paired = server)
+internal fun WireMailHost.route() = WireDeviceRoute(id, pin, windows = false, paired = server)
+internal fun WireComputerRow.route() = WireDeviceRoute(id, pin, windows)
 
-internal class VpsPage(
+internal fun WireHostReply.hostValue() = when (this) {
+    is WireHostReply.Ok -> value
+    is WireHostReply.Error -> throw HomeFailure(failure)
+    is WireHostReply.Permission -> throw HomeFailure(denied)
+}
+
+@Composable
+internal fun HostIssue(message: Int, failure: WireHostFailure?) {
+    val binding = failure?.binding
+    if (failure == null || binding == null) {
+        Text(stringResource(message), color = MaterialTheme.colorScheme.error)
+        return
+    }
+    val progress = when (binding.progress) {
+        WireBindingProgress.NotSent -> R.string.vps_binding_not_sent
+        WireBindingProgress.Pending -> R.string.vps_binding_pending
+        WireBindingProgress.Rejected -> R.string.vps_binding_rejected
+        WireBindingProgress.SaveReceipt -> R.string.vps_binding_save_receipt
+        WireBindingProgress.Applied -> R.string.vps_binding_applied
+    }
+    Text(stringResource(progress), color = MaterialTheme.colorScheme.error)
+    if (binding.progress != WireBindingProgress.Applied) {
+        Text(stringResource(R.string.vps_binding_code, failure.code), style = MaterialTheme.typography.bodySmall)
+    }
+    binding.issues.forEach { issue ->
+        val reason = when (issue.step) {
+            WireBindingStep.BindingCleanup -> R.string.vps_binding_cleanup
+            WireBindingStep.BindingRestart -> R.string.vps_binding_restart
+            WireBindingStep.BindingRuntime -> R.string.vps_binding_runtime
+        }
+        Text(stringResource(reason), color = MaterialTheme.colorScheme.error)
+        issue.code?.let { Text(stringResource(R.string.vps_binding_code, it), style = MaterialTheme.typography.bodySmall) }
+    }
+    binding.clear_error?.let { code ->
+        Text(stringResource(R.string.vps_binding_clear), color = MaterialTheme.colorScheme.error)
+        Text(stringResource(R.string.vps_binding_code, code), style = MaterialTheme.typography.bodySmall)
+    }
+    SelectionContainer {
+        Text(stringResource(R.string.vps_binding_reference, binding.operation), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+internal class VpsPage<T>(
     val title: Int,
-    val load: suspend Vps.() -> JsonElement,
+    private val load: suspend Vps.() -> T,
     val fullScreen: Boolean = false,
-    val content: @Composable Vps.(JsonElement) -> Unit,
-)
+    private val content: @Composable Vps.(T) -> Unit,
+) {
+    suspend fun prepare(ui: Vps): @Composable () -> Unit {
+        val data = load(ui)
+        return { content(ui, data) }
+    }
+}
 internal class VpsConfirmation(val label: Int, val reason: Int, val subject: String, val action: () -> Unit)
 
 internal class Vps(
     private val devices: DeviceList,
-    private val account: JsonObject?,
+    private val account: WireDeviceRoute?,
     private val scope: CoroutineScope,
-    first: VpsPage? = null,
+    first: VpsPage<*>? = null,
     private val interactive: Boolean = true,
 ) {
-    val windows = account?.on("windows") == true
+    val workspaceNames get() = devices.workspaceNames
+    val windows = account?.windows == true
     val remoteLabel get() = if (windows) R.string.pc_name else R.string.peer_server
-    val id = account?.string("id").orEmpty()
+    val id = account?.account.orEmpty()
     val label = if (windows) id.takeLast(8) else id
-    private val pages = mutableStateListOf(
-        first ?: VpsPage(R.string.vps_manage, { inspectHost() }) { Overview(it.jsonObject) }
+    private val pages = mutableStateListOf<VpsPage<*>>(
+        first ?: VpsPage(R.string.vps_manage, { inspectHost() }) { Overview(it) }
     )
-    private var seen: JsonObject? = null
-    private var phoneActions: Boolean? = null
+    private var panel: WireHostPanel? = null
+    private val seen get() = panel?.seen
+    val availableTools get() = checkNotNull(panel).tools
+    val isolatedAccount get() = seen?.isolated == true
     val page get() = pages.last()
     val root get() = pages.size == 1
-    var result by mutableStateOf<JsonElement?>(null)
+    var result by mutableStateOf<(@Composable () -> Unit)?>(null)
         private set
     var prompt by mutableStateOf<VpsConfirmation?>(null)
     var issue by mutableIntStateOf(0)
         private set
     var busy by mutableStateOf(false)
         private set
-    private var uncertain by mutableStateOf(false)
-    val ready get() = !busy && !uncertain
+    var failure by mutableStateOf<WireHostFailure?>(null)
+        private set
+    var recovery by mutableStateOf<WireHostRecovery?>(null)
+        private set
+    val ready get() = !busy && recovery != WireHostRecovery.Recheck && recovery != WireHostRecovery.CheckReceipt
     private var job: Job? = null
 
-    suspend fun call(method: String, data: JsonObject = buildJsonObject {}, destination: JsonObject? = account): JsonElement {
-        val reply = devices.connect("vps", buildJsonObject {
-            put("account", destination?.string("id").orEmpty())
-            if (destination?.on("windows") == true || method == "pc_preview" || method == "pc_pair") put("windows", true)
-            destination?.let { put("pin", it.string("pin")) }
-            put("method", method)
-            seen?.let { put("seen", it) }
-            put("data", data)
-        }, interactive) ?: throw HomeFailure("permission")
-        when (val status = reply.string("status")) {
-            "ok" -> return reply.getValue("value")
-            "error" -> throw HomeFailure(reply.string("code"))
-            else -> throw HomeFailure(status)
-        }
-    }
+    private fun route(destination: WireDeviceRoute? = account) =
+        (destination ?: WireDeviceRoute(account = "", windows = false)).copy(seen = seen)
 
-    suspend fun inspectHost() = call("inspect").jsonObject.also {
-        if (seen != it) phoneActions = null
-        seen = it
-    }
+    suspend fun call(method: HostMethod) = call(WireHostAction.Control(method))
 
-    // 38/39 do not understand the newer phone actions. Check the running host,
-    // not the version packed into the phone. Never probe with a real mutation.
-    suspend fun hasPhoneActions(): Boolean {
-        phoneActions?.let { return it }
-        val view = checkNotNull(seen)
-        val status = try {
-            intent("phone_actions").jsonObject
-        } catch (failure: HomeFailure) {
-            if (failure.code in setOf("invalid", "unsupported")) {
-                phoneActions = false
-                return false
-            }
-            throw failure
-        }
-        if (status.getValue("home") != view.getValue("home")) throw HomeFailure("AUTH")
-        phoneActions = true
-        return true
-    }
+    suspend fun call(input: WireHostAction) = dispatch(WireDeviceCommand.Host(route(), input))
 
-    suspend fun requirePhoneActions() {
-        if (!hasPhoneActions()) throw HomeFailure("PHONE_ACTIONS")
-    }
+    suspend fun computer(input: WirePcAction, destination: WireDeviceRoute? = account) =
+        dispatch(WireDeviceCommand.Computer(route(destination), input))
 
-    suspend fun intent(action: String, fields: JsonObjectBuilder.() -> Unit = {}) =
-        call("request", buildJsonObject { put("action", action); fields() })
+    suspend fun peer(operation: WirePeerOperation) =
+        dispatch(WireDeviceCommand.Collaborate(route(), operation))
+
+    private suspend fun dispatch(input: WireDeviceCommand): JsonElement =
+        devices.host(input, interactive).hostValue()
+
+    suspend fun inspectHost() = WireHostPanel.read(call(HostMethod.Inspect)).also { panel = it }
+
+    suspend fun intent(command: Command) = call(WireHostAction.Request(command))
 
     fun launch(action: suspend Vps.() -> Unit) {
         if (busy) return
         busy = true
         issue = 0
+        failure = null
         job = scope.launch {
             try {
                 action()
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
-                val code = failure.bindingCode()
-                issue = connectionIssue(code)
-                if (issue == R.string.vps_unknown || issue == R.string.vps_changed ||
-                    issue == R.string.vps_check_edit || issue == R.string.vps_auth || issue == R.string.pc_auth ||
-                    code == "SPACE_SAVED") uncertain = true
+                this@Vps.failure = (failure as? HomeFailure)?.host
+                issue = connectionIssue(failure.bindingCode())
+                recovery = this@Vps.failure?.recovery ?: WireHostRecovery.Recheck
             } finally { if (isActive) busy = false }
         }
     }
 
     private suspend fun read() {
-        result = page.load(this)
-        uncertain = false
+        result = page.prepare(this)
+        recovery = null
     }
 
     fun refresh() = launch {
-        if (uncertain && !root) {
+        if (recovery == WireHostRecovery.CheckReceipt) {
+            // Refresh the authenticated route first. The services page then
+            // checks the original receipt, without replaying the edit.
+            inspectHost()
+        }
+        if (recovery == WireHostRecovery.Recheck && !root) {
             // Redisplaying a draft cannot confirm a lost write.
             while (!root) pages.removeAt(pages.lastIndex)
             result = null
@@ -138,14 +186,14 @@ internal class Vps(
         read()
     }
 
-    fun open(title: Int, load: suspend Vps.() -> JsonElement, fullScreen: Boolean = false, render: @Composable Vps.(JsonElement) -> Unit) {
+    fun <T> open(title: Int, load: suspend Vps.() -> T, fullScreen: Boolean = false, render: @Composable Vps.(T) -> Unit) {
         if (!ready) return
         pages.add(VpsPage(title, load, fullScreen, render))
         result = null
         refresh()
     }
 
-    fun back(entry: VpsPage, exit: () -> Unit) {
+    fun back(entry: VpsPage<*>, exit: () -> Unit) {
         job?.cancel()
         busy = false
         if (root || page === entry) return exit()
@@ -175,7 +223,6 @@ internal class Vps(
 }
 
 internal fun Vps.connectionIssue(code: String?) = when {
-    windows && code == "PHONE_ACTIONS" -> R.string.remote_upgrade_computer
     windows && code == "AUTH" -> R.string.pc_auth
     windows && code == "CHECK_EDIT" -> R.string.vps_unknown
     windows && code in setOf("unsupported", "unavailable") -> R.string.pc_runtime
@@ -183,7 +230,6 @@ internal fun Vps.connectionIssue(code: String?) = when {
 }
 
 internal fun vpsIssue(code: String?) = when (code) {
-    "PHONE_ACTIONS" -> R.string.remote_upgrade_server
     "PC_OFFLINE" -> R.string.pc_offline
     "PC_IDENTITY" -> R.string.pc_identity
     "RELAYED" -> R.string.pc_relay_home
@@ -197,6 +243,7 @@ internal fun vpsIssue(code: String?) = when (code) {
     "WEB_WRONG_SITE" -> R.string.web_wrong_site
     "EXPIRED" -> R.string.peer_expired
     "MEMBER", "MEMBER_KEYS", "MEMBER_LIMIT" -> R.string.peer_key_problem
+    "MEMBER_LOGIN_REQUIRED" -> R.string.peer_login_required
     "MEMBER_REVOKED" -> R.string.peer_revoked
     "RECEIPT" -> R.string.peer_receipt_issue
     "ROSTER" -> R.string.peer_roster_changed
@@ -208,8 +255,6 @@ internal fun vpsIssue(code: String?) = when (code) {
     "CHANGED", "stale", "missing", "PENDING_SWITCH" -> R.string.vps_changed
     "AUTH", "denied" -> R.string.vps_auth
     "INACTIVE", "UNCLEAN_EXIT", "ACTIVE", "BOOT" -> R.string.vps_inactive
-    "OLD_WRITER" -> R.string.vps_old_service
-    "OLD_IDENTITY" -> R.string.vps_old_identity
     "SQLITE" -> R.string.vps_sqlite
     "IDENTITY", "FOREIGN_UNIT", "EXISTING_HOME" -> R.string.vps_identity
     "PACKAGE", "ARTIFACT_MISMATCH", "MANIFEST_PIN" -> R.string.vps_package
@@ -235,9 +280,9 @@ internal fun vpsIssue(code: String?) = when (code) {
 }
 
 @Composable
-internal fun VpsScreen(devices: DeviceList, account: JsonObject, exit: () -> Unit) {
+internal fun VpsScreen(devices: DeviceList, account: WireAccountRow, exit: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val ui = remember(account) { Vps(devices, account, scope) }
+    val ui = remember(account) { Vps(devices, WireDeviceRoute(account.id, account.pin, windows = false), scope) }
     VpsPages(ui, exit)
 }
 
@@ -248,10 +293,10 @@ internal fun VpsPages(ui: Vps, exit: () -> Unit) {
     BackHandler(onBack = back)
     LaunchedEffect(ui) { if (ui.root) ui.refresh() }
     if (ui.page.fullScreen && ui.result != null) {
-        key(ui.page) { ui.page.content(ui, checkNotNull(ui.result)) }
+        key(ui.page) { ui.result?.invoke() }
         return
     }
-    if (ui.windows && ui.root && ui.issue == R.string.pc_offline) with(ui) { Reconnect() }
+    if (ui.windows && ui.root && ui.recovery == WireHostRecovery.Reconnect) with(ui) { Reconnect() }
     SubPageScaffold(stringResource(ui.page.title), back, actions = {
         IconButton(enabled = !ui.busy, onClick = ui::refresh) {
             Icon(Icons.Rounded.Refresh, stringResource(R.string.remote_files_refresh))
@@ -263,19 +308,19 @@ internal fun VpsPages(ui: Vps, exit: () -> Unit) {
             if (ui.busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
             if (ui.issue != 0) {
                 Column(Modifier.padding(horizontal = DalappSpacing.Page)) {
-                    Text(stringResource(ui.issue), color = MaterialTheme.colorScheme.error)
-                    if (ui.issue == R.string.vps_local_group_write && ui.id.isNotEmpty() && !ui.windows && ui.root) {
-                        with(ui) { Control(R.string.vps_protect, "protect-local", R.string.vps_protect_note) }
+                    HostIssue(ui.issue, ui.failure)
+                    if (ui.recovery == WireHostRecovery.Protect && ui.id.isNotEmpty() && !ui.windows && ui.root) {
+                        with(ui) { Control(R.string.vps_protect, HostMethod.ProtectLocal, R.string.vps_protect_note) }
                     }
                     TextButton(onClick = ui::refresh) {
-                        Text(stringResource(if (!ui.ready && !ui.root) R.string.vps_recheck_home else R.string.vps_recheck))
+                        Text(stringResource(if (ui.recovery == WireHostRecovery.Recheck && !ui.root) R.string.vps_recheck_home else R.string.vps_recheck))
                     }
                 }
             }
             key(ui.page) {
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(DalappSpacing.Page),
                     verticalArrangement = Arrangement.spacedBy(DalappSpacing.Page)) {
-                    ui.result?.let { ui.page.content(ui, it) }
+                    ui.result?.invoke()
                 }
             }
         }
@@ -304,7 +349,7 @@ internal fun Vps.Menu(label: Int, click: () -> Unit) {
 }
 
 @Composable
-private fun Vps.Control(label: Int, method: String, reason: Int = 0) {
+private fun Vps.Control(label: Int, method: HostMethod, reason: Int = 0) {
     Action(label) {
         val apply = { change { call(method) } }
         if (reason == 0) apply() else confirm(label, reason, action = apply)
@@ -312,88 +357,84 @@ private fun Vps.Control(label: Int, method: String, reason: Int = 0) {
 }
 
 @Composable
-private fun Vps.Overview(state: JsonObject) {
-    val installed = state.text("slot").isNotEmpty()
-    val known = state.text("home").isNotEmpty()
-    val allowed = state.on("authorized")
-    val pending = state.on("pending")
-    val legacy = state.text("legacy").isNotEmpty()
-    val active = state.on("active")
-    val status = when {
-        known && !allowed -> R.string.vps_locked
-        pending -> R.string.vps_pending
-        legacy -> R.string.vps_legacy
-        !installed -> if (known) R.string.vps_retained else R.string.vps_new
-        state.on("failed") -> R.string.vps_failed
-        active -> R.string.vps_running
-        else -> R.string.vps_stopped
+private fun Vps.Overview(panel: WireHostPanel) {
+    val state = panel.seen
+    val actions = panel.controls
+    val status = when (panel.phase) {
+        WireHostPhase.Locked -> R.string.vps_locked
+        WireHostPhase.Pending -> R.string.vps_pending
+        WireHostPhase.Retained -> R.string.vps_retained
+        WireHostPhase.New -> R.string.vps_new
+        WireHostPhase.Failed -> R.string.vps_failed
+        WireHostPhase.Running -> R.string.vps_running
+        WireHostPhase.Stopped -> R.string.vps_stopped
     }
-    SectionCard(stringResource(status), if (legacy) "" else state.string("arch").uppercase()) {
-        when {
-            known && !allowed -> {
-                val replace = state.on("linked")
+    SectionCard(stringResource(status), state.arch.orEmpty().uppercase()) {
+        when (panel.phase) {
+            WireHostPhase.Locked -> {
+                val replace = state.linked == true
                 Text(stringResource(if (replace) R.string.vps_transfer_info else R.string.vps_authorize_info))
-                Control(if (replace) R.string.vps_transfer else R.string.vps_authorize, "authorize",
+                Control(if (replace) R.string.vps_transfer else R.string.vps_authorize, HostMethod.Authorize,
                     if (replace) R.string.vps_transfer_info else R.string.vps_authorize_info)
             }
-            pending -> {
+            WireHostPhase.Pending -> {
                 Text(stringResource(R.string.vps_pending_info))
-                Control(R.string.vps_continue, "resume", R.string.vps_switch_info)
-                if (state.on("rollback")) Control(R.string.vps_rollback, "rollback", R.string.vps_rollback_info)
+                Control(R.string.vps_continue, HostMethod.Resume, R.string.vps_switch_info)
+                if (HostMethod.Rollback in actions) Control(R.string.vps_rollback, HostMethod.Rollback, R.string.vps_rollback_info)
             }
-            !installed -> {
-                val info = if (legacy) R.string.vps_recover_info else R.string.vps_install_info
-                val names = (state["people"] as? JsonArray)?.joinToString("、") { it.jsonPrimitive.content }
-                if (!names.isNullOrBlank()) Text(names, style = MaterialTheme.typography.titleMedium)
-                Text(stringResource(info))
+            WireHostPhase.Retained, WireHostPhase.New -> {
+                Text(stringResource(R.string.vps_install_info))
                 val setup = when {
-                    state.on("protect") -> R.string.vps_recover_protect
-                    state.on("isolated") -> R.string.vps_recover_isolate
+                    state.protect == true -> R.string.vps_install_protect
+                    state.isolated == true -> R.string.vps_install_isolate
                     else -> 0
                 }
                 val detail = if (setup == 0) "" else stringResource(setup)
                 if (detail.isNotEmpty()) Text(detail)
-                if (state.on("bundled")) {
-                    val label = if (legacy) R.string.vps_recover else R.string.vps_install
-                    val subject = listOfNotNull(id, names, detail).filter { it.isNotBlank() }.joinToString("\n")
-                    Action(label) { confirm(label, info, subject) { change { call("install") } } }
+                if (HostMethod.Install in actions) {
+                    val subject = listOf(id, detail).filter { it.isNotBlank() }.joinToString("\n")
+                    Action(R.string.vps_install) {
+                        confirm(R.string.vps_install, R.string.vps_install_info, subject) {
+                            change { call(HostMethod.Install) }
+                        }
+                    }
                 }
                 else Text(stringResource(R.string.vps_package))
             }
             else -> {
-                Text(stringResource(if (state.on("enabled")) R.string.vps_auto_on else R.string.vps_auto_off))
-                if (!state.on("linger")) Text(stringResource(R.string.vps_linger))
+                Text(stringResource(if (state.enabled == true) R.string.vps_auto_on else R.string.vps_auto_off))
+                if (state.linger == false) Text(stringResource(R.string.vps_linger))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (active) Control(R.string.vps_stop, "stop", R.string.vps_stop_info)
-                    else if (!state.on("failed")) Control(R.string.vps_start, "start")
-                    Control(R.string.vps_restart, "restart", R.string.vps_restart_info)
-                    if (state.on("enabled")) Control(R.string.vps_disable, "disable")
-                    else if (active && state.on("linger")) Control(R.string.vps_enable, "enable")
+                    if (HostMethod.Stop in actions) Control(R.string.vps_stop, HostMethod.Stop, R.string.vps_stop_info)
+                    if (HostMethod.Start in actions) Control(R.string.vps_start, HostMethod.Start)
+                    Control(R.string.vps_restart, HostMethod.Restart, R.string.vps_restart_info)
+                    if (HostMethod.Disable in actions) Control(R.string.vps_disable, HostMethod.Disable)
+                    if (HostMethod.Enable in actions) Control(R.string.vps_enable, HostMethod.Enable)
                 }
             }
         }
     }
-    if (!allowed) return
-    if (active) {
+    if (HostMethod.Revoke !in actions) return
+    if (panel.phase == WireHostPhase.Running) {
         PreferenceBlock {
             Menu(R.string.vps_assistants) { assistants() }
             Menu(R.string.peer_title) { collaborate() }
-            if (!pending) Menu(R.string.web_access) { webAccess() }
+            Menu(R.string.web_access) { webAccess() }
             Menu(R.string.vps_providers) { providers() }
             Menu(R.string.vps_skills) { skills() }
             Menu(R.string.vps_tasks) { tasks() }
         }
     }
-    if (installed) Menu(R.string.vps_logs) { logs() }
+    if (HostMethod.Logs in actions) Menu(R.string.vps_logs) { logs() }
     SectionCard(stringResource(R.string.vps_management)) {
-        if (installed && !pending) {
+        if (HostMethod.Uninstall in actions) {
             when {
-                !state.on("bundled") -> Text(stringResource(R.string.vps_package))
-                state.on("update") -> Control(R.string.vps_upgrade, "upgrade", R.string.vps_switch_info)
+                !panel.bundled -> Text(stringResource(R.string.vps_package))
+                HostMethod.Upgrade in actions -> Control(R.string.vps_upgrade, HostMethod.Upgrade, R.string.vps_switch_info)
                 else -> Text(stringResource(R.string.vps_current))
             }
         }
-        Control(R.string.vps_revoke, "revoke", R.string.vps_revoke_info)
-        if (installed && !pending) Control(R.string.vps_uninstall, "uninstall", R.string.vps_uninstall_info)
+        Control(R.string.vps_revoke, HostMethod.Revoke, R.string.vps_revoke_info)
+        if (HostMethod.Uninstall in actions) Control(R.string.vps_uninstall, HostMethod.Uninstall, R.string.vps_uninstall_info)
     }
 }

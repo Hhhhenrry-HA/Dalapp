@@ -1,10 +1,10 @@
-"""Local systemd user service controls. No root manager or automatic linger changes."""
+"""Inspect systemd on disposable CI accounts independently of the Rust host."""
 
 import os
 
 import layout
 import release as r
-from linux_runtime import Failure, invoke, private_file, receipt
+from linux_runtime import invoke, private_file
 
 MANAGER = "/usr/bin/systemctl"
 LOGINCTL = "/usr/bin/loginctl"
@@ -45,41 +45,3 @@ def managed_state(path):
     r.require(info["LoadState"] == "loaded" and info["FragmentPath"] == str(path)
               and not info["DropInPaths"] and info["NeedDaemonReload"] == "no", "FOREIGN_UNIT")
     return info
-
-
-def stopped(info):
-    return (info["ActiveState"] == "inactive" and info["MainPID"] == "0" and info["Result"] == "success"
-            and info["ExecMainCode"] in ("0", "1") and info["ExecMainStatus"] == "0")
-
-
-def confirm_running(path, program, root, expected):
-    info = managed_state(path)
-    pid = int(info["MainPID"])
-    if info["ActiveState"] != "active" or info["SubState"] != "running" or pid <= 0 or not info["InvocationID"]:
-        raise Failure("health", "INACTIVE", detail=info["Result"])
-    # The host disables core dumps. The kernel's peer PID from the actual
-    # handshake works without ptrace access or reading /proc/<pid>/exe.
-    observed, peer = receipt(program, "wait-ready", root)
-    r.require(peer == pid, "OLD_WRITER")
-    r.require(observed == expected, "IDENTITY")
-    current = managed_state(path)
-    r.require(current["ActiveState"] == "active" and current["SubState"] == "running" and current["MainPID"] == str(pid) and
-              current["InvocationID"] == info["InvocationID"], "CHANGED")
-    return {"active": True, "pid": pid, "home": observed}
-
-
-def stop(path):
-    info = managed_state(path)
-    if stopped(info):
-        return {"active": False, "already_stopped": True}
-    # "systemctl stop" on a failed unit can reset its failure without having
-    # stopped a live process. Preserve the failure for explicit recovery.
-    if info["ActiveState"] in ("inactive", "failed"):
-        raise Failure("stop", "UNCLEAN_EXIT", detail=info["Result"])
-    control("stop")
-    after = managed_state(path)
-    # systemd may garbage-collect a stopped unit's transient status fields.
-    # ExecStopPost makes an unclean exit fail the unit instead of disappearing.
-    if not stopped(after):
-        raise Failure("stop", "UNCLEAN_EXIT", detail=after["Result"])
-    return {"active": False, "stopped": True}

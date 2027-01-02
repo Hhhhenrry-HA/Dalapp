@@ -9,8 +9,42 @@ use crate::{
     chat::{ProfileChange, ToolCall},
 };
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum ReviewedSkill {
+    Library { draft: SkillDraft },
+    Individual { name: String, body: String },
+}
+
+impl ReviewedSkill {
+    fn individual(item: &super::Item) -> Self {
+        Self::Individual {
+            name: item.name.clone(),
+            body: item.body.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewedChange {
+    Profile {
+        fields: Vec<crate::chat::ProfileDifference>,
+    },
+    DeleteSkill {
+        before: ReviewedSkill,
+    },
+    CreateSkill {
+        after: ReviewedSkill,
+    },
+    UpdateSkill {
+        before: ReviewedSkill,
+        after: ReviewedSkill,
+    },
+}
 
 #[derive(Clone)]
 pub(super) enum Proposal {
@@ -27,7 +61,7 @@ pub(super) enum Proposal {
     Delete {
         item: String,
         revision: i64,
-        preview: Value,
+        preview: ReviewedSkill,
     },
 }
 
@@ -68,8 +102,8 @@ impl Proposal {
                 return Err(Error::Stale);
             }
             let preview = match skills::get(db, &item) {
-                Ok(skill) => json!(skill.draft),
-                Err(Error::Missing) => json!(grant.item),
+                Ok(skill) => ReviewedSkill::Library { draft: skill.draft },
+                Err(Error::Missing) => ReviewedSkill::individual(&grant.item),
                 Err(e) => return Err(e),
             };
             grants.push(grant);
@@ -134,17 +168,38 @@ impl Proposal {
         Ok(Self::Library { previous, next })
     }
 
-    pub(super) fn summary(&self) -> Value {
+    pub(super) fn summary(&self) -> ReviewedChange {
         match self {
-            Self::Profile(change) => change.preview.clone(),
-            Self::Delete { preview, .. } => json!({"kind":"delete_skill","before":preview}),
+            Self::Profile(change) => ReviewedChange::Profile {
+                fields: change.preview.clone(),
+            },
+            Self::Delete { preview, .. } => ReviewedChange::DeleteSkill {
+                before: preview.clone(),
+            },
             Self::Individual {
                 previous,
                 name,
                 body,
-            } => json!({"kind":"entry","before":previous,"after":{"name":name,"body":body}}),
+            } => ReviewedChange::UpdateSkill {
+                before: ReviewedSkill::individual(previous),
+                after: ReviewedSkill::Individual {
+                    name: name.clone(),
+                    body: body.clone(),
+                },
+            },
             Self::Library { previous, next } => {
-                json!({"kind":"skill","before":previous.as_ref().map(|s|&s.draft),"after":next})
+                let after = ReviewedSkill::Library {
+                    draft: next.clone(),
+                };
+                match previous {
+                    Some(skill) => ReviewedChange::UpdateSkill {
+                        before: ReviewedSkill::Library {
+                            draft: skill.draft.clone(),
+                        },
+                        after,
+                    },
+                    None => ReviewedChange::CreateSkill { after },
+                }
             }
         }
     }

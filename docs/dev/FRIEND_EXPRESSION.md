@@ -1,5 +1,7 @@
 # 好友的声音、外貌与聊天表达
 
+> 用户旅程与验收标准保留。下文的实现记录、链接和进度为原版基线，当前进度以[交接](STATUS.md#当前交接)为准。
+
 2026-12-24 · **已确认，四批代码已落地，尚未构建或实机验收。** 范围是手机与 VPS 好友在私聊、群聊里的日常回复。这里的「主动」指好友在一次回复中自己选择表达方式，不新增后台唤醒或主动发起对话。实现边界见[决策 #174](DECISIONS.md#174-好友资料与一次有序答复2026-12-24)，验证状态见[当前交接](STATUS.md#当前交接)。
 
 ## 先验收一段聊天
@@ -14,12 +16,12 @@
 
 | 现有实现 | 对方案的约束 |
 |---|---|
-| [好友设定](../../feature/memory/src/main/kotlin/com/henry/dalapp/feature/memory/ProfileScreens.kt#L98-L150)共用页面；[手机保存](../../core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt#L322-L352)核对原值，[VPS 编辑](../../feature/memory/src/main/kotlin/com/henry/dalapp/feature/memory/HostedMemoryEditor.kt#L87-L104)还核对修订号。 | 扩展同一份好友资料。改名、改模型、审批人设变更，都不能用旧字段覆盖新设定。 |
-| [Fish 音色库](../../feature/settings/src/main/kotlin/com/henry/dalapp/feature/settings/SpeechSettingsScreen.kt#L168-L184)选用写入全局草稿；[聊天朗读](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatSpeech.kt#L125-L158)读取当前服务；[合成工具](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/SpeechTool.kt#L20-L59)允许指定音色。 | 复用选择器和合成服务，增加明确的选用对象；好友说话时不开放任意换声。 |
-| [绘图渠道](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/ImageGenClient.kt#L89-L103)中，GPT 绘图（Responses）和 Gemini 原生支持参考图。[原图校验](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/ImageGenClient.kt#L297-L312)拒绝不支持的请求。 | 先用这两个渠道做出镜闭环。不能把普通参考图、角色主图和聊天里的最近一张图混用。 |
-| [主循环](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/AgentRunner.kt#L233-L251)记录工具结果，只有结束型调用成功才直接收尾。[本机可选交付](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/DeliverResponseTools.kt#L57-L94)要求文字正文，[群聊点名](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/GroupTurn.kt#L132-L166)另有结束路径。 | 将多媒体作为最终答复，不依赖先生成文件再让聊天模型补一句，也不强迫开启本机交付设置。 |
-| [私聊记录](../../core/model/src/main/kotlin/com/henry/dalapp/agent/AgentContracts.kt#L202-L249)和[群发言](../../core/model/src/main/kotlin/com/henry/dalapp/agent/GroupThread.kt#L91-L97)分开保存正文和附件。[群界面](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/GroupChatScreen.kt#L397-L407)正文排在附件前；[历史投影](../../core/model/src/main/kotlin/com/henry/dalapp/agent/HistoryProjector.kt#L85-L90)跳过无正文、无调用的助手记录。 | 单改界面无法保序。消息、历史、摘要与重答都要识别纯媒体。 |
-| [服务授权](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostServiceKind.kt#L8-L22)按设备和服务分开；[群交付](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/GroupTurn.kt#L178-L218)按工具回执筛选；[VPS 下载](../../server/src/main/kotlin/com/henry/dalapp/server/ServerGroups.kt#L66-L83)复核原运行。 | 扩展明确可公开的成品范围，不把所有附件都当作群消息。沿用已有授权、私有存储、回执和中断取回机制。 |
+| [好友设定](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/feature/memory/src/main/kotlin/com/henry/dalapp/feature/memory/ProfileScreens.kt#L98-L150)共用页面；[手机保存](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/data/src/main/kotlin/com/henry/dalapp/storage/DalappRepository.kt#L322-L352)核对原值，[VPS 编辑](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/feature/memory/src/main/kotlin/com/henry/dalapp/feature/memory/HostedMemoryEditor.kt#L87-L104)还核对修订号。 | 扩展同一份好友资料。改名、改模型、审批人设变更，都不能用旧字段覆盖新设定。 |
+| [Fish 音色库](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/feature/settings/src/main/kotlin/com/henry/dalapp/feature/settings/SpeechSettingsScreen.kt#L168-L184)选用写入全局草稿；[聊天朗读](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatSpeech.kt#L125-L158)读取当前服务；[合成工具](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/runtime/src/main/kotlin/com/henry/dalapp/agent/SpeechTool.kt#L20-L59)允许指定音色。 | 复用选择器和合成服务，增加明确的选用对象；好友说话时不开放任意换声。 |
+| [绘图渠道](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/runtime/src/main/kotlin/com/henry/dalapp/agent/ImageGenClient.kt#L89-L103)中，GPT 绘图（Responses）和 Gemini 原生支持参考图。[原图校验](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/runtime/src/main/kotlin/com/henry/dalapp/agent/ImageGenClient.kt#L297-L312)拒绝不支持的请求。 | 先用这两个渠道做出镜闭环。不能把普通参考图、角色主图和聊天里的最近一张图混用。 |
+| [主循环](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/runtime/src/main/kotlin/com/henry/dalapp/agent/AgentRunner.kt#L233-L251)记录工具结果，只有结束型调用成功才直接收尾。[本机可选交付](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/runtime/src/main/kotlin/com/henry/dalapp/agent/DeliverResponseTools.kt#L57-L94)要求文字正文，[群聊点名](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/runtime/src/main/kotlin/com/henry/dalapp/agent/GroupTurn.kt#L132-L166)另有结束路径。 | 将多媒体作为最终答复，不依赖先生成文件再让聊天模型补一句，也不强迫开启本机交付设置。 |
+| [私聊记录](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/model/src/main/kotlin/com/henry/dalapp/agent/AgentContracts.kt#L202-L249)和[群发言](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/model/src/main/kotlin/com/henry/dalapp/agent/GroupThread.kt#L91-L97)分开保存正文和附件。[群界面](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/GroupChatScreen.kt#L397-L407)正文排在附件前；[历史投影](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/model/src/main/kotlin/com/henry/dalapp/agent/HistoryProjector.kt#L85-L90)跳过无正文、无调用的助手记录。 | 单改界面无法保序。消息、历史、摘要与重答都要识别纯媒体。 |
+| [服务授权](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/host/src/main/kotlin/com/henry/dalapp/host/HostServiceKind.kt#L8-L22)按设备和服务分开；[群交付](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/runtime/src/main/kotlin/com/henry/dalapp/agent/GroupTurn.kt#L178-L218)按工具回执筛选；[VPS 下载](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/server/src/main/kotlin/com/henry/dalapp/server/ServerGroups.kt#L66-L83)复核原运行。 | 扩展明确可公开的成品范围，不把所有附件都当作群消息。沿用已有授权、私有存储、回执和中断取回机制。 |
 
 ## 目标结构
 
@@ -47,7 +49,7 @@
 | 语音与绘图设置 | 维护服务、凭据、默认值、本机收藏。好友只存音色绑定，不复制凭据或收藏别名。文字朗读在手机执行，按消息作者解析绑定；语音气泡播放已存成品。服务撤权不删除旧消息。 |
 | `core:model`、`core:runtime` | 前者定义实际交付的有序段落与历史投影；后者负责当轮意图校验、渠道能力、生成及收尾。只保留必要的已提交结果和已有恢复记录，不新增第二套消息库；输入草稿、试听、试画与生成进度不是长期档案。 |
 | `core:data`、`core:host`、`server` | 本地事务、远端协议、按好友保存、媒体读取与清理。手机备份包含本机好友的资料、绑定和已保存参考图，范围在导出前列明；不带 VPS 好友、本机收藏或语音密钥。历史格式只在受支持的升级/导入入口一次转换；手机与 VPS 配套升级，不清库、不靠新旧结构双写。 |
-| `feature:memory`、`feature:settings`、`feature:chat`、`app` | 分别承接资料、服务、消息与路由。由应用传递选择目标和返回结果，避免功能模块互相依赖。复用[图片和语音组件](../../feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatAttachments.kt#L173-L206)，不复制播放器或音色库。 |
+| `feature:memory`、`feature:settings`、`feature:chat`、`app` | 分别承接资料、服务、消息与路由。由应用传递选择目标和返回结果，避免功能模块互相依赖。复用[图片和语音组件](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/feature/chat/src/main/kotlin/com/henry/dalapp/feature/chat/ChatAttachments.kt#L173-L206)，不复制播放器或音色库。 |
 
 ## 执行与验收顺序
 

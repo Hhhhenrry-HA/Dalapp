@@ -86,6 +86,10 @@ impl From<ProjectPermission> for TaskSpace {
 }
 
 impl TaskSpace {
+    pub(crate) fn reviewable(&self) -> bool {
+        super::review_text::label(&self.name)
+    }
+
     pub(crate) fn for_schedule(db: &Connection, target: &Target) -> Result<Option<Self>> {
         let spaces = projects(db, target)?
             .into_iter()
@@ -125,7 +129,7 @@ impl TaskSpace {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub kind: Kind,
@@ -171,7 +175,11 @@ pub(super) fn by_id(db: &Connection, id: &str) -> Result<Item> {
 
 pub(super) fn validate(kind: Kind, name: &str, body: &str) -> Result<()> {
     // SSH reviews must show the complete user@host:port destination.
-    let max_name = if matches!(kind, Kind::Memory | Kind::Command) { 512 } else { 160 };
+    let max_name = if matches!(kind, Kind::Memory | Kind::Command) {
+        512
+    } else {
+        160
+    };
     if name.trim().is_empty() || name.len() > max_name || name.chars().any(char::is_control) {
         return Err(Error::Invalid);
     }
@@ -596,7 +604,9 @@ pub(super) fn memory_permit(db: &Connection, target: &Target, id: &str) -> Resul
         &format!("{AUTHORIZED} AND i.id=?3 AND i.kind='memory'"),
         params![target.assistant, Option::<i64>::None, id],
         decode_permit,
-    ).optional()?.ok_or(Error::Denied)
+    )
+    .optional()?
+    .ok_or(Error::Denied)
 }
 
 /// Current owner view, not authority for any already-admitted model run.

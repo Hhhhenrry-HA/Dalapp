@@ -6,6 +6,10 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireAccess
+import com.henry.dalapp.contract.resident.WireClockChange
+import com.henry.dalapp.contract.resident.WireTaskSignals
 import com.henry.dalapp.feature.chat.TaskBinding
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.*
@@ -72,10 +76,7 @@ internal class TaskJourneyTest : OriginalScreenJourney() {
                 id
             }
             val personal = runBlocking { resident.workspaceProjects(id).single() }
-            val project = h.command("project") {
-                put("target", h.target(id))
-                put("name", reports)
-            }.jsonObject.string("id")
+            val project = h.command(Command.Project(h.recipient(id), reports)).jsonObject.string("id")
             screen(resident) {
                 center()
                 icon(getString(R.string.local_tasks_add))
@@ -108,7 +109,7 @@ internal class TaskJourneyTest : OriginalScreenJourney() {
             assertEquals("timer", Json.parseToJsonElement(calls.single().body).jsonObject.string("model"))
             assertTrue(calls.single().body.contains(instruction))
             assertTrue(calls.single().body.contains(project))
-            assertFalse(calls.single().body.contains(personal.id))
+            assertFalse(calls.single().body.contains(personal.space.project))
             assertNull(runBlocking { resident.chat.page(id).latest })
             id
         }
@@ -122,9 +123,10 @@ internal class TaskJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.local_tasks_plans))
                 await { has(revised) }
             }
-            val alert = h.command("task_signals") { put("foreground", false) }.jsonObject
-                .getValue("alerts").jsonArray.single().jsonObject
-            val intent = Intent().setData(taskLocation(alert.getValue("link").jsonObject))
+            val signals = WireTaskSignals.read(h.command(Command.TaskSignals(foreground = false)))
+            val notified = signals.alerts.single().link
+            val intent = Intent().setData(taskLocation(notified))
+            assertEquals(notified, intent.taskLink())
             screen(resident, checkNotNull(intent.taskLink())) {
                 await { has(title) && has(instruction) && has(answer) }
                 assertFalse(has(revised))
@@ -133,18 +135,14 @@ internal class TaskJourneyTest : OriginalScreenJourney() {
             runBlocking {
                 val binding = TaskBinding(resident)
                 val plan = binding.calendars().single()
-                val space = checkNotNull(plan.workspace)
-                val logged = binding.entries(false).getValue("entries").jsonArray.single().jsonObject
-                assertEquals(reports, logged.getValue("workspace").jsonObject.string("name"))
-                assertNotEquals(logged["workspace"], space)
-                for (level in listOf("none", "write")) {
-                    h.command("set_project_access") {
-                        put("target", h.target(owner))
-                        put("project", space.string("id"))
-                        put("access", level)
-                    }
-                    assertTrue(binding.calendars().single().workspaceMissing)
-                    val rejected = runCatching { binding.change(plan, TaskBinding.Change.Run, "old-choice") }
+                val space = checkNotNull(plan.assistant?.workspace)
+                val logged = binding.entries(false).entries.single()
+                assertEquals(reports, checkNotNull(logged.workspace).name)
+                assertNotEquals(logged.workspace, space)
+                for (level in listOf(WireAccess.None, WireAccess.Write)) {
+                    h.command(Command.SetProjectAccess(h.recipient(owner), space.id, level))
+                    assertTrue(binding.calendars().single().assistant?.workspace_missing == true)
+                    val rejected = runCatching { binding.change(plan, WireClockChange.Run("old-choice")) }
                     assertTrue(rejected.exceptionOrNull() is HomeFailure)
                 }
             }

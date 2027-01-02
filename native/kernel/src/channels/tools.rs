@@ -272,7 +272,7 @@ impl Tools for ChannelTools<'_> {
                 let host = self.work.and_then(|w| w.external()).ok_or(Error::Denied)?;
                 drop(state);
                 let arg = |key: &str| call.arguments[key].as_str().ok_or(Error::Invalid);
-                if call.name == REMOTE {
+                let outcome = if call.name == REMOTE {
                     let instruction = arg("instruction")?;
                     if !valid(instruction, 32000) {
                         return Err(Error::Invalid);
@@ -280,7 +280,8 @@ impl Tools for ChannelTools<'_> {
                     host.submit(target, operation, arg("link")?, instruction, cancelled)?
                 } else {
                     host.status(target, arg("receipt")?)?
-                }
+                };
+                serde_json::to_value(outcome).map_err(|_| Error::Content)?
             }
             SEND => {
                 let request: Assignment = args(&call.arguments)?;

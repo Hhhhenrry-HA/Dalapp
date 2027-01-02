@@ -1,6 +1,10 @@
 package com.henry.dalapp.mobile
 
 import android.content.Context
+import com.henry.dalapp.contract.resident.WireProxyServer
+import com.henry.dalapp.contract.resident.WireTransportRoute
+import com.henry.dalapp.contract.resident.WireWebMetadata
+import com.henry.dalapp.contract.resident.WireWebSystem
 import com.henry.dalapp.network.AndroidProxy
 import com.henry.dalapp.network.WebSockets
 import java.io.IOException
@@ -32,6 +36,8 @@ internal class AndroidHttp(
 ) : HttpChannel {
     // JNI entry point. Rust selects the pinned destination and channel type.
     fun ssh(): AndroidSsh = JschChannel(context)
+    fun catalog(): ByteArray = AndroidLinuxPackages.catalog(checkNotNull(context).assets)
+    fun linuxAsset(arch: String) = AndroidLinuxPackages.upload(checkNotNull(context).assets, arch)
 
     private val client = base.newBuilder()
         .retryOnConnectionFailure(false)
@@ -53,19 +59,12 @@ internal class AndroidHttp(
         } catch (_: UnknownHostException) {
             emptyArray<InetAddress>()
         }
-        return buildJsonObject {
-            put("type", selected.type().name)
-            (selected.address() as? InetSocketAddress)?.let {
-                put("server", it.hostString)
-                put("port", it.port)
-            }
-            network?.let { put("network", it.networkHandle) }
-            put("vpn", vpn)
-            put("registrable", request.topPrivateDomain() != null)
-            putJsonArray("addresses") {
-                addresses.forEach { add(checkNotNull(it.hostAddress).substringBefore('%')) }
-            }
-        }.toString().encodeToByteArray()
+        val endpoint = selected.address() as? InetSocketAddress
+        return WireWebSystem(
+            selected.type().name, endpoint?.hostString, endpoint?.port, network?.networkHandle,
+            vpn, request.topPrivateDomain() != null,
+            addresses.map { checkNotNull(it.hostAddress).substringBefore('%') },
+        ).wire().toString().encodeToByteArray()
     }
 
     override fun deviceAddresses() =
@@ -98,60 +97,68 @@ internal class AndroidHttp(
         return Exchange(routed, request, dispatch, route, context)
     }
 
-    private fun OkHttpClient.Builder.applyRoute(value: String): JsonObject? {
-        if (!value.startsWith("{")) {
-            val endpoint = ("http://" + value).toHttpUrl()
-            proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(endpoint.host, endpoint.port)))
-            return null
-        }
-        val route = Json.parseToJsonElement(value).jsonObject
-        val mode = route.string("mode")
-        if (route.containsKey("network")) {
-            val expected = route["network"]?.jsonPrimitive?.longOrNull
+    private fun OkHttpClient.Builder.applyRoute(value: String): WireTransportRoute.Core? {
+        if (value.startsWith("{")) return applyRoute(WireTransportRoute.read(Json.parseToJsonElement(value)))
+        // Explicit, Rust-validated service endpoint in HttpChannel's host:port format.
+        val endpoint = ("http://" + value).toHttpUrl()
+        proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(endpoint.host, endpoint.port)))
+        return null
+    }
+
+    private fun OkHttpClient.Builder.applyRoute(route: WireTransportRoute): WireTransportRoute.Core? {
+        fun bindNetwork(expected: Long?, systemProxy: Boolean) {
             val active = context?.getSystemService(android.net.ConnectivityManager::class.java)?.activeNetwork
             if (active?.networkHandle != expected) throw HttpChannel.NotSentException("network")
             active?.let { socketFactory(it.socketFactory) }
-            if (mode == "system_http" && active != null) {
+            if (systemProxy && active != null) {
                 dns(object : okhttp3.Dns {
                     override fun lookup(hostname: String) = active.getAllByName(hostname).toList()
                 })
             }
         }
-        val deadline = route["timeoutMs"]?.jsonPrimitive?.longOrNull
-        if (deadline != null) {
-            callTimeout(deadline, TimeUnit.MILLISECONDS)
+        fun deadline(ms: Long?) {
+            if (ms == null) return
+            callTimeout(ms, TimeUnit.MILLISECONDS)
             connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS))
         }
-        if (mode == "direct" || (mode == "core" && route.containsKey("addresses"))) {
+        fun direct(host: String?, pins: List<String>?, ms: Long?) {
+            deadline(ms)
             proxy(Proxy.NO_PROXY)
-            route["addresses"]?.jsonArray?.let { pins ->
-                val host = route.string("host")
-                val resolved = pins.map { InetAddress.getByName(it.jsonPrimitive.content) }
-                dns(object : okhttp3.Dns {
-                    override fun lookup(hostname: String): List<InetAddress> {
-                        if (hostname != host || resolved.isEmpty()) throw UnknownHostException()
-                        return resolved
-                    }
-                })
-                if (deadline != null) retryOnConnectionFailure(true)
-            }
-            return route.takeIf { mode == "core" }
-        }
-        if (mode == "core") return route
-        val config = route.getValue("config").jsonObject
-        val address = InetSocketAddress.createUnresolved(config.string("server"), config.getValue("port").jsonPrimitive.int)
-        when (mode) {
-            "http", "system_http" -> {
-                proxy(Proxy(Proxy.Type.HTTP, address))
-                val user = config["username"]?.jsonPrimitive?.content
-                val password = config["password"]?.jsonPrimitive?.content
-                if (user != null || password != null) {
-                    val basic = okhttp3.Credentials.basic(user.orEmpty(), password.orEmpty())
-                    proxyAuthenticator(credentials(basic))
+            if (pins == null) return
+            val resolved = pins.map { InetAddress.getByName(it) }
+            dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    if (hostname != host || resolved.isEmpty()) throw UnknownHostException()
+                    return resolved
                 }
+            })
+            if (ms != null) retryOnConnectionFailure(true)
+        }
+        fun via(server: WireProxyServer, type: Proxy.Type, ms: Long?) {
+            deadline(ms)
+            proxy(Proxy(type, InetSocketAddress.createUnresolved(server.server, server.port)))
+            if (type == Proxy.Type.HTTP && (server.username != null || server.password != null)) {
+                val basic = okhttp3.Credentials.basic(server.username.orEmpty(), server.password.orEmpty())
+                proxyAuthenticator(credentials(basic))
             }
-            "socks" -> proxy(Proxy(Proxy.Type.SOCKS, address))
-            else -> throw HttpChannel.NotSentException("route")
+        }
+        when (route) {
+            is WireTransportRoute.Direct -> direct(route.host, route.addresses, route.timeout_ms)
+            is WireTransportRoute.SystemDirect -> {
+                bindNetwork(route.network, false)
+                direct(route.host, route.addresses, route.timeout_ms)
+            }
+            is WireTransportRoute.SystemHttp -> {
+                bindNetwork(route.network, true)
+                via(route.config, Proxy.Type.HTTP, route.timeout_ms)
+            }
+            is WireTransportRoute.Http -> via(route.config, Proxy.Type.HTTP, route.timeout_ms)
+            is WireTransportRoute.Socks -> via(route.config, Proxy.Type.SOCKS, route.timeout_ms)
+            is WireTransportRoute.Core -> {
+                if (route.addresses == null) deadline(route.timeout_ms)
+                else direct(route.host, route.addresses, route.timeout_ms)
+                return route
+            }
         }
         return null
     }
@@ -170,7 +177,7 @@ internal class AndroidHttp(
 
     // Keep the selected node alive until the last APK byte has been read.
     internal suspend fun <T> releaseClient(
-        route: String?, action: suspend (OkHttpClient) -> T
+        route: WireTransportRoute?, action: suspend (OkHttpClient) -> T
     ): T {
         val builder = client.newBuilder().followRedirects(true)
         val core = route?.let { builder.applyRoute(it) }
@@ -192,7 +199,7 @@ internal class AndroidHttp(
         private val builder: OkHttpClient.Builder,
         private val request: Request,
         private val dispatch: Dispatch,
-        private val route: JsonObject?,
+        private val route: WireTransportRoute.Core?,
         private val context: Context?,
     ) : HttpChannel.Request {
         private val cancelled = AtomicBoolean()
@@ -204,7 +211,7 @@ internal class AndroidHttp(
                 if (route != null) {
                     val instance = AndroidProxy.acquire(context ?: return false, route, cancelled::get)
                     lease = instance
-                    if (route.containsKey("addresses")) {
+                    if (route.addresses != null) {
                         builder.socketFactory(WebSockets(instance)).protocols(listOf(okhttp3.Protocol.HTTP_1_1))
                     } else {
                         builder.proxy(Proxy(Proxy.Type.HTTP, instance.address))
@@ -234,22 +241,17 @@ internal class AndroidHttp(
         override fun status() = checkNotNull(response).code
         override fun mcpSession() = checkNotNull(response).header("Mcp-Session-Id")?.encodeToByteArray()
         override fun webMetadata() = checkNotNull(response).let { response ->
-            buildJsonObject {
-                response.body.contentType()?.let { media ->
-                    put("mime", media.type + "/" + media.subtype)
-                    media.charset()?.let { put("encoding", it.name()) }
-                }
-                response.header("Location")?.let { put("location", it) }
-                val disposition = response.header("Content-Disposition")
-                disposition?.let { put("disposition", it) }
-                put("filename", android.webkit.URLUtil.guessFileName(
+            val media = response.body.contentType()
+            val mime = media?.let { "${it.type}/${it.subtype}" }
+            val disposition = response.header("Content-Disposition")
+            WireWebMetadata(
+                mime, media?.charset()?.name(), response.header("Location"), disposition,
+                android.webkit.URLUtil.guessFileName(
                     response.request.url.newBuilder().query(null).fragment(null).build().toString(),
-                    disposition, response.body.contentType()?.let { "${it.type}/${it.subtype}" }
-                ))
-                putJsonArray("policies") {
-                    response.headers("Content-Security-Policy").forEach { add(it) }
-                }
-            }.toString().encodeToByteArray()
+                    disposition, mime,
+                ),
+                response.headers("Content-Security-Policy"),
+            ).wire().toString().encodeToByteArray()
         }
         override fun read(maxBytes: Int): ByteArray? {
             val source = checkNotNull(response).body.source()

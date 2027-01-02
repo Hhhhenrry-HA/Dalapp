@@ -1,4 +1,5 @@
-# The shared frontend version is derived from the embedded bytes on each OS.
-native/host/src/webui/*.html text eol=lf
-native/host/src/webui/*.js text eol=lf
-native/host/src/webui/*.css text eol=lf
+# All hosts consume one deterministic desktop. Generated bindings are checked byte for byte.
+/web/** text eol=lf
+/contracts/** text eol=lf
+/native/resident/src/generated/** text eol=lf
+/native/mobile/product/src/main/kotlin/com/henry/dalapp/contract/** text eol=lf

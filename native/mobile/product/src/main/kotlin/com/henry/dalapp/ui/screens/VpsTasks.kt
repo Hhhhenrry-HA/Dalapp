@@ -7,8 +7,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.HostMethod
+import com.henry.dalapp.contract.resident.WirePlanEdit
+import com.henry.dalapp.contract.resident.WirePlanRow
+import com.henry.dalapp.contract.resident.WirePlanState
+import com.henry.dalapp.contract.resident.WirePlanToggle
+import com.henry.dalapp.contract.resident.WireRunRow
+import com.henry.dalapp.contract.resident.WireServiceEvent
+import com.henry.dalapp.contract.resident.WireServiceEventKind
+import com.henry.dalapp.contract.resident.WireTaskOutcome
+import com.henry.dalapp.contract.resident.WireTarget
+import com.henry.dalapp.contract.resident.WireTaskChoices
 import com.henry.dalapp.feature.chat.TaskEditorScreen
-import com.henry.dalapp.feature.chat.taskOptions
+import com.henry.dalapp.feature.chat.TaskOptions
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.serialization.json.*
@@ -19,45 +31,36 @@ private fun timestamp(time: Long) = DateFormat.getDateTimeInstance().format(Date
 
 internal fun Vps.tasks(after: Long? = null) {
     open(R.string.vps_tasks, {
-        intent("plans") { put("after", after); put("limit", PLAN_PAGE) }
+        intent(Command.Plans(after, PLAN_PAGE))
     }) { result ->
-        val rows = result.jsonArray.map { it.jsonObject }
+        val rows = result.jsonArray.map(WirePlanRow::read)
         Action(R.string.local_tasks_add) { createRemoteTask() }
         if (rows.isEmpty()) Text(stringResource(R.string.vps_empty))
         rows.forEach { plan ->
-            val paused = plan.on("paused")
-            val due = plan["due"]?.jsonPrimitive?.longOrNull
-            val state = when {
-                plan.on("needs_confirmation") -> stringResource(R.string.vps_needs_review)
-                paused -> stringResource(R.string.vps_paused)
-                due != null -> stringResource(R.string.vps_due, timestamp(due))
-                else -> stringResource(R.string.vps_ended)
+            val state = when (val s = plan.state) {
+                WirePlanState.Review -> stringResource(R.string.vps_needs_review)
+                WirePlanState.Paused -> stringResource(R.string.vps_paused)
+                is WirePlanState.Due -> stringResource(R.string.vps_due, timestamp(s.at))
+                WirePlanState.Ended -> stringResource(R.string.vps_ended)
             }
-            SectionCard(plan.string("title"), state) {
-                Text(plan.string("instruction"))
-                Text(plan.string("service") + " · " + plan.string("model"), style = MaterialTheme.typography.labelMedium)
+            SectionCard(plan.title, state) {
+                Text(plan.instruction)
+                Text(plan.service + " · " + plan.model, style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Action(R.string.vps_history) { runs(plan.number("id")) }
+                    Action(R.string.vps_history) { runs(plan.id) }
                     Action(R.string.local_tasks_delete) {
-                        confirm(R.string.local_tasks_delete, R.string.remote_task_delete, plan.string("title")) {
-                            change {
-                                requirePhoneActions()
-                                intent("delete_plan") {
-                                    put("id", plan.number("id"))
-                                    put("revision", plan.number("revision"))
-                                }
-                            }
+                        confirm(R.string.local_tasks_delete, R.string.remote_task_delete, plan.title) {
+                            change { intent(Command.DeletePlan(plan.id, plan.revision)) }
                         }
                     }
-                    if (paused || due != null) {
-                        val label = if (paused) R.string.vps_resume else R.string.vps_pause
+                    plan.toggle?.let { toggle ->
+                        val resume = toggle == WirePlanToggle.Resume
+                        val label = if (resume) R.string.vps_resume else R.string.vps_pause
                         Action(label) {
-                            confirm(label, if (paused) R.string.vps_resume_info else R.string.vps_pause_info,
-                                plan.string("title")) {
+                            confirm(label, if (resume) R.string.vps_resume_info else R.string.vps_pause_info, plan.title) {
                                 change {
-                                    intent(if (paused) "resume_plan" else "pause") {
-                                        put("id", plan.number("id")); put("revision", plan.number("revision"))
-                                    }
+                                    intent(if (resume) Command.ResumePlan(plan.id, plan.revision)
+                                        else Command.Pause(plan.id, plan.revision))
                                 }
                             }
                         }
@@ -65,22 +68,22 @@ internal fun Vps.tasks(after: Long? = null) {
                 }
             }
         }
-        if (rows.size == PLAN_PAGE) Action(R.string.vps_next) { tasks(rows.last().number("id")) }
+        if (rows.size == PLAN_PAGE) Action(R.string.vps_next) { tasks(rows.last().id) }
     }
 }
 
 private fun Vps.createRemoteTask() {
-    open(R.string.local_tasks_add, { requirePhoneActions(); intent("task_options") }, fullScreen = true) { result ->
-        var options by remember(result) { mutableStateOf(result.jsonObject.taskOptions()) }
+    open(R.string.local_tasks_add, { intent(Command.TaskOptions) }, fullScreen = true) { result ->
+        var options by remember(result) { mutableStateOf(TaskOptions(WireTaskChoices.read(result))) }
         TaskEditorScreen(
-            original = null, options = options, assistant = options.people.singleOrNull()?.id,
+            original = null, options = options, assistant = options.choices.people.singleOrNull()?.target?.assistant,
             saving = !ready, failed = issue.takeIf { it != 0 },
             remoteDevice = label, onBack = { backToParent() },
             onCreateWorkspace = { target, name ->
                 launch {
-                    intent("project") { put("target", target); put("name", name) }
+                    intent(Command.Project(target, name))
                     try {
-                        options = intent("task_options").jsonObject.taskOptions()
+                        options = TaskOptions(WireTaskChoices.read(intent(Command.TaskOptions)))
                     } catch (cancel: kotlinx.coroutines.CancellationException) {
                         throw cancel
                     } catch (failure: Exception) {
@@ -89,7 +92,7 @@ private fun Vps.createRemoteTask() {
                 }
             }
         ) { edit ->
-            change(up = true) { intent("save_plan") { put("edit", edit) } }
+            change(up = true) { intent(Command.SavePlan(edit)) }
         }
     }
 }
@@ -99,56 +102,53 @@ private const val RUN_PAGE = 5
 
 private fun Vps.runs(id: Long, before: Long? = null) {
     open(R.string.vps_history, {
-        intent("plan_runs") { put("id", id); put("before", before); put("limit", RUN_PAGE) }
+        intent(Command.PlanRuns(id, before, RUN_PAGE))
     }) { result ->
-        val runs = result.jsonArray.map { it.jsonObject }
+        val runs = result.jsonArray.map(WireRunRow::read)
         if (runs.isEmpty()) Text(stringResource(R.string.vps_empty))
         runs.forEach { run ->
-            val outcome = when (run.string("outcome")) {
-                "Active" -> R.string.vps_running
-                "Approval" -> R.string.vps_approval
-                "Suspended" -> R.string.vps_paused
-                "Completed" -> R.string.vps_completed
-                "Matched" -> R.string.vps_matched
-                "Clear" -> R.string.vps_clear
-                "Repeated" -> R.string.vps_repeated
-                "Failed" -> R.string.vps_run_failed
-                "Denied" -> R.string.vps_denied
-                "Stopped" -> R.string.vps_stopped
-                "Interrupted" -> R.string.vps_interrupted
-                else -> R.string.vps_unknown
+            val outcome = when (run.outcome) {
+                WireTaskOutcome.Active -> R.string.vps_running
+                WireTaskOutcome.Baseline -> R.string.resident_release_first
+                WireTaskOutcome.Approval -> R.string.vps_approval
+                WireTaskOutcome.Suspended -> R.string.vps_paused
+                WireTaskOutcome.Completed -> R.string.vps_completed
+                WireTaskOutcome.Matched -> R.string.vps_matched
+                WireTaskOutcome.Clear -> R.string.vps_clear
+                WireTaskOutcome.Repeated -> R.string.vps_repeated
+                WireTaskOutcome.Failed -> R.string.vps_run_failed
+                WireTaskOutcome.Denied -> R.string.vps_denied
+                WireTaskOutcome.Stopped -> R.string.vps_stopped
+                WireTaskOutcome.Interrupted -> R.string.vps_interrupted
+                WireTaskOutcome.Unknown -> R.string.vps_unknown
             }
-            SectionCard(stringResource(outcome), stringResource(R.string.vps_run, run.number("run"))) {
-                run.rows("batches").forEach { batch ->
-                    val receipts = batch.rows("receipts")
-                    val ok = receipts.count { (it["effect"] as? JsonObject)?.containsKey("Confirmed") == true }
-                    val failed = receipts.count { (it["effect"] as? JsonObject)?.containsKey("Failed") == true }
-                    Text(stringResource(R.string.vps_batch, batch.number("number"), ok, failed,
-                        batch.rows("calls").size - ok - failed))
+            SectionCard(stringResource(outcome), stringResource(R.string.vps_run, run.run)) {
+                run.batches.forEach { batch ->
+                    Text(stringResource(R.string.vps_batch, batch.number, batch.confirmed, batch.failed, batch.unknown))
                 }
-                run.text("answer").takeIf { it.isNotEmpty() }?.let { Text(it) }
+                run.answer?.let { Text(it) }
             }
         }
-        if (runs.size == RUN_PAGE) Action(R.string.vps_next) { runs(id, runs.last().number("run")) }
+        if (runs.size == RUN_PAGE) Action(R.string.vps_next) { runs(id, runs.last().run) }
     }
 }
 
 internal fun Vps.logs() {
-    open(R.string.vps_logs, { call("logs") }) { result ->
-        val events = result.jsonArray.map { it.jsonObject }
+    open(R.string.vps_logs, { call(HostMethod.Logs) }) { result ->
+        val events = result.jsonArray.map(WireServiceEvent::read)
         if (events.isEmpty()) Text(stringResource(R.string.vps_empty))
         events.forEach { event ->
-            val label = when (event.string("kind")) {
-                "start" -> R.string.vps_start
-                "stop" -> R.string.vps_stop
-                "restart" -> R.string.vps_restart
-                "exit" -> R.string.vps_exit
-                else -> R.string.vps_event
+            val label = when (event.kind) {
+                WireServiceEventKind.Start -> R.string.vps_start
+                WireServiceEventKind.Stop -> R.string.vps_stop
+                WireServiceEventKind.Restart -> R.string.vps_restart
+                WireServiceEventKind.Exit -> R.string.vps_exit
+                WireServiceEventKind.Event -> R.string.vps_event
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(timestamp(event.number("time")), Modifier.weight(1f))
+                Text(timestamp(event.time.toLong()), Modifier.weight(1f))
                 Text(stringResource(label))
-                if (event.on("error")) Text(stringResource(R.string.vps_failed), color = MaterialTheme.colorScheme.error)
+                if (event.error) Text(stringResource(R.string.vps_failed), color = MaterialTheme.colorScheme.error)
             }
         }
     }

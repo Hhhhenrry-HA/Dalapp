@@ -75,21 +75,8 @@ impl Host {
         let base = base()?;
         fs::create_dir_all(&base)?;
         let root = base.join("resident");
-        if !root.join("home").try_exists()? {
-            let old = base
-                .parent()
-                .ok_or(io::ErrorKind::InvalidData)?
-                .join("data");
-            let mut launch = if old.try_exists()? {
-                let mut command = host(&root, "upgrade37")?;
-                command.arg(old);
-                command
-            } else {
-                host(&root, "init")?
-            };
-            if !launch.status()?.success() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+        if !root.try_exists()? && !host(&root, "init")?.status()?.success() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         let window = connect(&root)?;
         Ok(Self {

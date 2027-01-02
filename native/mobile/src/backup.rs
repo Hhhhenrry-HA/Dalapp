@@ -6,12 +6,11 @@ use super::{
 };
 use dalapp_kernel::{
     Credential, Error, Home, Result, Target,
-    chat::{Cursor, Message, Transcript},
+    chat::{self, Message, Transcript},
     portable,
 };
 use dalapp_resident::Code;
 use jni::{JNIEnv, objects::JObject};
-use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Mutex, time::UNIX_EPOCH};
 
 static ACCESS: Mutex<()> = Mutex::new(());
@@ -19,12 +18,47 @@ const COPY: &str = "restored-";
 const TRANSFER: &str = "transfer-";
 const PAGE: usize = 24;
 
-fn id(text: &str) -> bool {
-    text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ArchiveCommand {
+    List,
+    Export {
+        selection: portable::BackupSelection,
+        password: String,
+    },
+    Readable {
+        selection: portable::BackupSelection,
+    },
+    Restore {
+        password: String,
+    },
+    Delete,
+    Inbox,
+    Group {
+        room: i64,
+        before: Option<i64>,
+    },
+    Private {
+        address: String,
+        before: Option<chat::Cursor>,
+    },
+    Work {
+        address: String,
+        before: Option<i64>,
+    },
+    Thread {
+        address: String,
+        thread: i64,
+        before: Option<i64>,
+    },
+    Attachment {
+        attachment: String,
+        sha256: String,
+    },
 }
 
-fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
-    data[key].as_str().ok_or(Error::Invalid)
+fn id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 // Private transfers include explicitly requested readable ZIPs. Clean up
@@ -45,7 +79,21 @@ pub(super) fn clean_transfers(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copies(root: &Path) -> Result<Value> {
+#[derive(serde::Serialize)]
+pub(crate) struct ArchiveCopy {
+    id: String,
+    at: i64,
+    ready: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct ArchiveCatalog {
+    copies: Vec<ArchiveCopy>,
+    limit: i64,
+    minimum: usize,
+}
+
+fn copies(root: &Path) -> Result<ArchiveCatalog> {
     let mut list = Vec::new();
     for file in fs::read_dir(root)? {
         let file = file?;
@@ -62,107 +110,208 @@ fn copies(root: &Path) -> Result<Value> {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| Error::Storage)?
                 .as_millis();
-            list.push(json!({"id":copy,"at":modified,"ready":file.path().join("home").is_dir()}));
+            list.push(ArchiveCopy {
+                id: copy.to_owned(),
+                at: i64::try_from(modified).map_err(|_| Error::Storage)?,
+                ready: file.path().join("home").is_dir(),
+            });
         }
     }
-    list.sort_by_key(|value| std::cmp::Reverse(value["at"].as_u64()));
-    Ok(
-        json!({"copies":list, "limit":portable::MAX_ARCHIVE_BYTES,"minimum":portable::MIN_PASSPHRASE_BYTES}),
-    )
+    list.sort_by_key(|copy| std::cmp::Reverse(copy.at));
+    Ok(ArchiveCatalog {
+        copies: list,
+        limit: portable::MAX_ARCHIVE_BYTES as i64,
+        minimum: portable::MIN_PASSPHRASE_BYTES,
+    })
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct ArchiveRow {
+    name: String,
+    destination: ArchiveCommand,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct ArchiveLine {
+    from: Option<String>,
+    title: Option<String>,
+    body: String,
+    members: Option<Vec<String>>,
+    files: Vec<chat::Attachment>,
+}
+
+#[derive(serde::Serialize, Default)]
+pub(crate) struct ArchivePage {
+    rows: Vec<ArchiveRow>,
+    lines: Vec<ArchiveLine>,
+    work: Option<ArchiveCommand>,
+    next: Option<ArchiveCommand>,
 }
 
 fn messages(
     turns: Vec<Transcript>,
-    next: Value,
     author: &str,
     delegated: Option<(i64, String)>,
-) -> Value {
+) -> Vec<ArchiveLine> {
     let mut lines = Vec::new();
     for turn in turns.into_iter().rev() {
         for (index, line) in turn.lines.into_iter().enumerate() {
-            let (from, text) = match line.message {
+            let (from, body) = match line.message {
                 Message::User(body) => (
                     delegated
                         .as_ref()
                         .filter(|(id, _)| turn.version == Some(*id) && index == 0)
-                        .map(|(_, issuer)| issuer.as_str()),
+                        .map(|(_, name)| name.clone()),
                     body,
                 ),
-                Message::Assistant { text, .. } => (Some(author), text),
+                Message::Assistant { text, .. } => (Some(author.to_owned()), text),
                 _ => continue,
             };
-            if !text.is_empty() || !line.attachments.is_empty() {
-                lines.push(json!({"from":from,"body":text,"files":line.attachments}));
+            if !body.is_empty() || !line.attachments.is_empty() {
+                lines.push(ArchiveLine {
+                    from,
+                    title: None,
+                    body,
+                    members: None,
+                    files: line.attachments,
+                });
             }
         }
         if !turn.exports.is_empty() {
-            lines.push(json!({"from":author,"body":"","files":turn.exports}));
+            lines.push(ArchiveLine {
+                from: Some(author.to_owned()),
+                title: None,
+                body: String::new(),
+                members: None,
+                files: turn.exports,
+            });
         }
     }
-    json!({"lines":lines,"next":next})
+    lines
 }
 
-fn read(home: &Home, key: &Credential, req: &Value) -> Result<Value> {
-    let op = field(req, "op")?;
-    let before = req["before"].as_i64();
-    if op == "inbox" {
-        return Ok(json!({"rows":home.inbox(key)?}));
+fn read(home: &Home, key: &Credential, op: ArchiveCommand) -> Result<ArchivePage> {
+    use ArchiveCommand::*;
+    let mut result = ArchivePage::default();
+    match op {
+        Inbox => {
+            result.rows = home
+                .inbox(key)?
+                .into_iter()
+                .map(|row| ArchiveRow {
+                    name: row.name,
+                    destination: match row.room {
+                        Some(room) => Group { room, before: None },
+                        None => Private {
+                            address: row.address,
+                            before: None,
+                        },
+                    },
+                })
+                .collect();
+        }
+        Group { room, before } => {
+            let group = home.group(key, room)?;
+            let rows = home.group_page(key, &group, before, "", PAGE + 1)?;
+            let start = usize::from(rows.len() > PAGE);
+            result.next = rows.get(start).filter(|_| start > 0).map(|row| Group {
+                room,
+                before: Some(row.id),
+            });
+            result.lines = rows
+                .into_iter()
+                .skip(start)
+                .map(|row| {
+                    if let Some(profile) = row.profile_snapshot {
+                        ArchiveLine {
+                            from: None,
+                            title: Some(profile.title),
+                            body: profile.announcement,
+                            members: Some(
+                                profile
+                                    .members
+                                    .into_iter()
+                                    .map(|member| member.name)
+                                    .collect(),
+                            ),
+                            files: vec![],
+                        }
+                    } else {
+                        ArchiveLine {
+                            from: row.author_name,
+                            title: None,
+                            body: row.body,
+                            members: None,
+                            files: row.files,
+                        }
+                    }
+                })
+                .collect();
+        }
+        Work { address, before } => {
+            let target = archive_target(home, key, &address)?;
+            let tasks = home.work_list(key, &target, before, PAGE)?;
+            result.next = tasks.more.map(|cursor| Work {
+                address: address.clone(),
+                before: Some(cursor),
+            });
+            result.rows = tasks.items
+                .into_iter()
+                .map(|work| ArchiveRow {
+                    name: work.title,
+                    destination: Thread {
+                        address: address.clone(),
+                        thread: work.id,
+                        before: None,
+                    },
+                })
+                .collect();
+        }
+        Thread {
+            address,
+            thread,
+            before,
+        } => {
+            let target = archive_target(home, key, &address)?;
+            let page = home.work_page(key, &target, thread, before, PAGE)?;
+            let author = home.archive_author(key, &page.work.assistant)?;
+            let delegated = page
+                .work
+                .issuer
+                .as_deref()
+                .map(|issuer| home.archive_author(key, issuer).map(|name| (thread, name)))
+                .transpose()?;
+            result.lines = messages(page.turns, &author, delegated);
+            result.next = page.next.map(|before| Thread {
+                address,
+                thread,
+                before: Some(before),
+            });
+        }
+        Private { address, before } => {
+            let target = archive_target(home, key, &address)?;
+            let page = home.timeline(key, &target, "", before.as_ref(), PAGE)?;
+            let author = home.archive_author(key, &target.assistant)?;
+            result.lines = messages(page.turns, &author, None);
+            result.work = Some(Work {
+                address: address.clone(),
+                before: None,
+            });
+            result.next = page.next.map(|before| Private {
+                address,
+                before: Some(before),
+            });
+        }
+        _ => return Err(Error::Invalid),
     }
-    if let Some(room) = req["room"].as_i64() {
-        let group = home.group(key, room)?;
-        let rows = home.group_page(key, &group, before, "", PAGE + 1)?;
-        let start = usize::from(rows.len() > PAGE);
-        let next = rows.get(start).filter(|_| start > 0).map(|r| r.id);
-        let lines: Vec<_> = rows
-            .into_iter()
-            .skip(start)
-            .map(|r| -> Result<Value> {
-                if r.profile {
-                    let profile: Value =
-                        serde_json::from_str(&r.body).map_err(|_| Error::Content)?;
-                    let names = profile["members"]
-                        .as_array()
-                        .ok_or(Error::Content)?
-                        .iter()
-                        .map(|member| field(member, "name"))
-                        .collect::<Result<Vec<_>>>()?;
-                    return Ok(json!({"title":field(&profile,"title")?, "members":names,
-                        "body":field(&profile,"announcement")?, "files":[]}));
-                }
-                Ok(json!({"from":r.author_name,"body":r.body,"files":r.files}))
-            })
-            .collect::<Result<_>>()?;
-        return Ok(json!({"lines":lines,"next":next}));
-    }
-    let target = Target {
+    Ok(result)
+}
+
+fn archive_target(home: &Home, key: &Credential, address: &str) -> Result<Target> {
+    Ok(Target {
         home: home.identity(key)?.to_owned(),
-        assistant: field(req, "address")?.to_owned(),
-    };
-    if op == "work" {
-        let mut tasks = home.work_list(key, &target, before, PAGE + 1)?;
-        let next = tasks
-            .get(PAGE - 1)
-            .filter(|_| tasks.len() > PAGE)
-            .map(|w| w.run);
-        tasks.truncate(PAGE);
-        return Ok(json!({"rows":tasks,"next":next}));
-    }
-    if let Some(thread) = req["thread"].as_i64() {
-        let page = home.work_page(key, &target, thread, before, PAGE)?;
-        let author = home.archive_author(key, &page.work.assistant)?;
-        let delegated = page
-            .work
-            .issuer
-            .as_deref()
-            .map(|issuer| home.archive_author(key, issuer).map(|name| (thread, name)))
-            .transpose()?;
-        return Ok(messages(page.turns, json!(page.next), &author, delegated));
-    }
-    let cursor: Option<Cursor> =
-        serde_json::from_value(req["before"].clone()).map_err(|_| Error::Invalid)?;
-    let page = home.timeline(key, &target, "", cursor.as_ref(), PAGE)?;
-    let author = home.archive_author(key, &target.assistant)?;
-    Ok(messages(page.turns, json!(page.next), &author, None))
+        assistant: address.to_owned(),
+    })
 }
 
 fn encode(value: impl serde::Serialize) -> Bridge<Vec<u8>> {
@@ -174,7 +323,8 @@ pub(super) fn request(
     handle: i64,
     home: &str,
     vault: &JObject,
-    req: &Value,
+    op: ArchiveCommand,
+    copy: Option<&str>,
 ) -> Bridge<Vec<u8>> {
     let _guard = ACCESS.lock().map_err(|_| Code::Storage)?;
     let slot = super::slot()?;
@@ -186,11 +336,11 @@ pub(super) fn request(
     let export = resident.backup_exporter();
     let readable = resident.readable_exporter();
     drop(slot);
-    let op = field(req, "op")?;
-    if op == "list" {
+    use ArchiveCommand::*;
+    if matches!(op, List) {
         return encode(copies(&root)?);
     }
-    let copy = field(req, "id")?;
+    let copy = copy.ok_or(Code::Invalid)?;
     if !id(copy) {
         return Err(Code::Invalid);
     }
@@ -198,27 +348,24 @@ pub(super) fn request(
     let dir = root.join(format!("{COPY}{copy}"));
     let folder = dir.join("home");
     let slot_name = format!("restore:{home}:{copy}");
-    match op {
-        "export" | "readable" => {
-            let selection: portable::BackupSelection =
-                serde_json::from_value(req["selection"].clone()).map_err(|_| Code::Invalid)?;
+    match &op {
+        Export { selection, .. } | Readable { selection } => {
             // Phone exports always name the visible selection, even for "all".
             // The kernel verifies membership against the same snapshot it exports.
             if selection.assistants.is_none() {
                 return Err(Code::Invalid);
             }
-            if op == "readable" {
-                readable(&selection, &transfer)?;
-                return encode(Value::Null);
+            if let Export { password, .. } = &op {
+                return encode(export(selection, password, &transfer)?);
             }
-            let receipt = export(&selection, field(req, "password")?, &transfer)?;
-            return encode(receipt);
+            readable(selection, &transfer)?;
+            return encode(());
         }
-        "restore" => {
-            let prepared = portable::prepare_backup(&transfer, field(req, "password")?)?;
+        Restore { password } => {
+            let prepared = portable::prepare_backup(&transfer, password)?;
             let key = Credential::issue()?;
             fs::create_dir(&dir).map_err(Error::from)?;
-            let result = (|| -> Result<Value> {
+            let result = (|| -> Result<portable::ImportSummary> {
                 let staging = dir.join("partial");
                 let (loaded, summary) = prepared.restore(&staging, &key)?;
                 drop(loaded);
@@ -230,15 +377,21 @@ pub(super) fn request(
                     Some(&summary.imported_home),
                 )?);
                 fs::rename(staging, &folder)?;
-                Ok(json!(summary))
+                Ok(summary)
             })();
             if result.is_err() {
                 fs::remove_dir_all(&dir).map_err(Error::from)?;
             }
             return encode(result?);
         }
-        "delete" | "inbox" | "page" | "work" | "attachment" => {}
-        _ => return Err(Code::Invalid),
+        Delete
+        | Inbox
+        | Group { .. }
+        | Private { .. }
+        | Work { .. }
+        | Thread { .. }
+        | Attachment { .. } => {}
+        List => return Err(Code::Invalid),
     }
     if !dir
         .symlink_metadata()
@@ -248,21 +401,17 @@ pub(super) fn request(
     {
         return Err(Code::Missing);
     }
-    if op == "delete" {
+    if matches!(op, Delete) {
         // Only the selected copy, including its sealed local key.
         fs::remove_dir_all(dir).map_err(Error::from)?;
-        return encode(Value::Null);
+        return encode(());
     }
     let key = recover_key(env, vault, &slot_name)?;
     let archive = Home::open(&folder, &key)?;
-    if op == "attachment" {
-        return Ok(archive.archive_attachment(
-            &key,
-            field(req, "attachment")?,
-            field(req, "sha256")?,
-        )?);
+    if let Attachment { attachment, sha256 } = op {
+        return Ok(archive.archive_attachment(&key, &attachment, &sha256)?);
     }
-    encode(read(&archive, &key, req)?)
+    encode(read(&archive, &key, op)?)
 }
 
 fn recover_key(env: &mut JNIEnv, vault: &JObject, slot: &str) -> Result<Credential> {

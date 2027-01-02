@@ -1,4 +1,4 @@
-"""Paired startup and resume on the two shipped APK payloads, disposable GitHub VM only."""
+"""Exercise fresh installs and in-place updates of the same APK on separate disposable guests."""
 import hashlib
 from functools import cache
 import json
@@ -8,10 +8,13 @@ from pathlib import Path
 import re
 from statistics import median
 import subprocess
-import sys
 import time
 import xml.etree.ElementTree as xml
 import zipfile
+
+
+PACKAGE = "com.henry.dalapp"
+PICKER = "com.android.documentsui"
 
 
 def run(*args, timeout=45):
@@ -61,9 +64,14 @@ def guest_uplinks():
     return set(re.findall(r"^default\s+.*?\bdev\s+([\w.-]+)", routes, re.MULTILINE)) - {"lo", "dummy0"}
 
 
-def isolate_upgrade_guest():
-    # Radio settings at boot can be superseded during provisioning. They also
-    # do not control the emulator's wired adapter. Only touch the disposable VM.
+def isolate_guest():
+    # Radio settings at boot can be superseded during provisioning. They do
+    # not control the emulator's wired adapter. Never touch a physical device.
+    try:
+        adb("root")
+    except subprocess.CalledProcessError as error:
+        print(f"adbd restart returned {error.returncode}; checking the reconnected guest", flush=True)
+    adb("wait-for-device")
     require(shell("id", "-u") == "0" and shell("getprop", "ro.kernel.qemu") == "1", "test emulator only")
     uplinks = guest_uplinks()
     print(f"Default interfaces before offline check: {sorted(uplinks)}", flush=True)
@@ -86,22 +94,21 @@ def process(package):
 @cache
 def labels():
     # Use the UI's own accessible names for navigation, not a copy contract.
-    base = Path("app/src/main/res/values")
-    resources = (base / "home.xml", base / "assistant_drawer.xml",
-                 Path("native/mobile/product/src/main/res/values/phone_updates.xml"),
-                 Path("native/mobile/product/src/main/res/values/archive.xml"),
-                 Path("native/mobile/product/src/main/res/values/external_tools.xml"),
-                 Path("native/mobile/product/src/main/res/values/upgrade37.xml"))
+    app = Path("native/mobile/product/src")
+    base = app / "main/res/values"
+    resources = (base / "home.xml", base / "assistant_drawer.xml", base / "phone_updates.xml",
+                 base / "archive.xml", app / "chat/res/values/resident.xml",
+                 app / "chat/res/values/library.xml")
     return {node.attrib["name"]: node.text for path in resources
             for node in xml.parse(path).findall("string")}
 
 
-def control(package, label, scroll=False):
+def control(package, label, scroll=False, *, bottom=False):
     deadline = time.monotonic() + 40
     visible = set()
-    diagnostic = {text: name for name, text in labels().items() if name.startswith(("upgrade37_", "apk_"))}
+    diagnostic = {text: name for name, text in labels().items() if name.startswith(("archive_", "apk_"))}
     while time.monotonic() < deadline:
-        target = f"/data/local/tmp/dalapp-{time.monotonic_ns()}.xml"
+        target = "/data/local/tmp/dalapp-guest-ui.xml"
         reply = shell("uiautomator", "dump", target)
         if target not in reply:
             time.sleep(0.5)
@@ -113,6 +120,7 @@ def control(package, label, scroll=False):
             continue
         tree = xml.fromstring(view[start:end + len("</hierarchy>")])
         area = None
+        matches = []
         visible.clear()
         for node in tree.iter("node"):
             visible.add(node.get("package", "") + "/" + node.get("class", "").rsplit(".", 1)[-1])
@@ -127,10 +135,14 @@ def control(package, label, scroll=False):
             if scroll and node.get("scrollable") == "true" and y2 > y1:
                 area = ((x1 + x2) // 2, y1 + (y2 - y1) * 3 // 4, y1 + (y2 - y1) // 4)
             if (label in (node.get("text"), node.get("content-desc"))
+                    or label == ":editor" and node.get("class") == "android.widget.EditText"
                     or label == ":password" and node.get("password") == "true"
                     or label.startswith(":id/") and node.get("resource-id", "").endswith(label)):
                 if x2 > x1 and y2 > y1:
-                    return str((x1 + x2) // 2), str((y1 + y2) // 2)
+                    matches.append(((x1 + x2) // 2, (y1 + y2) // 2))
+        if matches:
+            x, y = max(matches, key=lambda p: p[1]) if bottom else matches[0]
+            return str(x), str(y)
         if area:
             x, start, end = area
             shell("input", "swipe", str(x), str(start), str(x), str(end), "350")
@@ -202,60 +214,62 @@ def install_diagnostics(package):
     return sorted(flags)
 
 
-def install(apk, package, *, observer=False):
-    # The private CI copy has a v4 sidecar; a single downloaded release APK doesn't.
-    # Force full installs for both measured apps. The observer uses the auto path.
+def install(apk, package, *, observer=False, update=False):
+    # Use a normal full install for both versions, never the local v4 sidecar.
     options = ("-t",) if observer else ("--no-incremental", "-g")
+    if update:
+        options += ("-r",)
     started = time.monotonic_ns()
     output = adb("install", *options, str(apk), timeout=150)
+    require("Success" in output.splitlines(), "Android installation failed")
+    installed_ms = (time.monotonic_ns() - started) // 1_000_000
+    paths = shell("pm", "path", package).splitlines()
+    require(len(paths) == 1 and paths[0].startswith("package:/data/app/"), "expected a single installed APK")
+    require(shell("sha256sum", paths[0].removeprefix("package:")).split()[0] == digest(apk),
+            "installed APK does not match the signed guest input")
+    code = re.search(r"\bversionCode=(\d+)", shell("dumpsys", "package", package))
+    require(code is not None, "missing Android version code")
     return {
-        "install_ms": (time.monotonic_ns() - started) // 1_000_000,
+        "install_ms": installed_ms, "version_code": int(code.group(1)),
         "v4_sidecar": Path(str(apk) + ".idsig").is_file(),
         "installer": [line for line in output.splitlines() if line.startswith("Performing ")],
         "art_at_install": compile_status(package),
     }
 
 
-def measure_home(packages, samples, navigation):
-    for turn in range(6):
-        order = packages if turn % 2 == 0 else reversed(packages)
-        for package in order:
-            shell("am", "force-stop", package)
-            output = shell("am", "instrument", "-w", "-e", "app", package,
-                           "-e", "action", navigation["drawer_new"], "-e", "item", navigation["home_new_friend"],
-                           "dev.dalapp.measure/.HomeProbe")
-            point = {name: int(ms) for name, ms in re.findall(
-                r"INSTRUMENTATION_RESULT: (launch_ms|ready_ms|menu_ms)=(\d+)", output)}
-            require("INSTRUMENTATION_CODE: -1" in output and len(point) == 3
-                    and 0 < point["launch_ms"] <= point["ready_ms"] <= point["menu_ms"],
-                    f"home interaction failed: {package} / {output[-1500:]}")
-            samples[package].append(point)
-            shell("am", "force-stop", package)
+def measure_home(navigation, samples):
+    for _ in range(6):
+        shell("am", "force-stop", PACKAGE)
+        output = shell("am", "instrument", "-w", "-e", "action", navigation["drawer_new"],
+                       "-e", "item", navigation["home_new_friend"], "dev.dalapp.measure/.HomeProbe")
+        point = {name: int(ms) for name, ms in re.findall(
+            r"INSTRUMENTATION_RESULT: (launch_ms|ready_ms|menu_ms)=(\d+)", output)}
+        require("INSTRUMENTATION_CODE: -1" in output and len(point) == 3
+                and 0 < point["launch_ms"] <= point["ready_ms"] <= point["menu_ms"],
+                f"home interaction failed: {output[-1500:]}")
+        samples.append(point)
+        shell("am", "force-stop", PACKAGE)
 
 
-def diagnose(packages, result):
+def diagnose(result):
     navigation = labels()
     for mode, compiler in (("installed", None), ("verified", "verify"), ("precompiled", "speed")):
-        samples = result[mode] = {}
-        for package in packages:
-            if compiler:
-                reply = adb("shell", "cmd", "package", "compile", "-m", compiler, "-f", package, timeout=180)
-                require(reply == "Success", "diagnostic ART compilation failed")
-            art = compile_status(package)
-            require(art and (not compiler or any(state == compiler for state, _ in art)),
-                    f"unexpected ART status {mode}: {art}")
-            samples[package] = {"art": art, "cold": []}
-        for turn in range(4):
-            order = packages if turn % 2 == 0 else reversed(packages)
-            for package in order:
-                cold = launch(package)
-                control(package, navigation["home_me"])
-                cold["offset_ms"] = startup_events(package, process(package))
-                samples[package]["cold"].append(cold)
-                shell("am", "force-stop", package)
+        if compiler:
+            reply = adb("shell", "cmd", "package", "compile", "-m", compiler, "-f", PACKAGE, timeout=180)
+            require(reply == "Success", "diagnostic ART compilation failed")
+        art = compile_status(PACKAGE)
+        require(art and (not compiler or any(state == compiler for state, _ in art)),
+                f"unexpected ART status {mode}: {art}")
+        samples = result[mode] = {"art": art, "cold": []}
+        for _ in range(4):
+            cold = launch(PACKAGE)
+            control(PACKAGE, navigation["home_me"])
+            cold["offset_ms"] = startup_events(PACKAGE, process(PACKAGE))
+            samples["cold"].append(cold)
+            shell("am", "force-stop", PACKAGE)
         if mode != "precompiled":
-            home = result[mode + "_home"] = {package: [] for package in packages}
-            measure_home(packages, home, navigation)
+            samples["home"] = []
+            measure_home(navigation, samples["home"])
 
 
 def exercise(package, report):
@@ -293,34 +307,7 @@ def open_backups(package):
         tap(package, navigation[name], scroll=True)
 
 
-def legacy_export(package, root):
-    # Frozen selectors for the signed v0.0.37 app and API 35 DocumentsUI.
-    # Only after both performance profiles, never on a real phone.
-    open_backups(package)
-    tap(package, "选择保存位置并导出", scroll=True)
-    tap("com.android.documentsui", ":id/button1")
-    path = root / "legacy-synthetic.zip"
-    deadline = time.monotonic() + 40
-    while time.monotonic() < deadline:
-        files = [name for name in shell("ls", "-1", "/sdcard/Download").splitlines()
-                 if re.fullmatch(r"dalapp-backup-\d{8}-\d{4}\.zip", name)]
-        if files:
-            name, = files
-            adb("pull", "/sdcard/Download/" + name, str(path))
-            if zipfile.is_zipfile(path):
-                break
-        time.sleep(1)
-    else:
-        raise RuntimeError("original export not saved")
-    inventory = Path(__file__).with_name("legacy_inventory.py")
-    result = json.loads(run(sys.executable, "-I", "-B", inventory, path))
-    require(result["format"] == "dalapp-backup-v6" and not result["declared_secrets"]
-            and result["archive_sha256"] == digest(path), "unexpected previous format")
-    shell("am", "force-stop", package)
-    return result
-
-
-def verify_readable(path, sample):
+def verify_readable(path, sample, owner=None):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         manifest = json.loads(archive.read("manifest.json"))
@@ -333,15 +320,16 @@ def verify_readable(path, sample):
                     "readable file changed")
         tables = manifest["records"]["tables"]
         require(manifest["source_home"] != sample["receipt"]["source_home"]
-                and not tables["assistants"] and not tables["res_files"]
+                and [item["name"] for item in tables["assistants"]] == ([] if owner is None else [owner])
+                and not tables["res_files"]
                 and not any(row["id"] == sample["memory"] for row in tables["res_items"])
                 and sample["name"] not in archive.read("history.txt").decode("utf-8"),
                 "restored records leaked into the live account")
     return {"bytes": path.stat().st_size, "sha256": digest(path), "isolated": True}
 
 
-def guest_recovery(package, root, revision):
-    """Only the published synthetic fixture, after the two measured accounts."""
+def import_fixture(package, root, revision):
+    """Import the public Linux fixture into a separate copy through the installed app."""
     document = root / "exchange/sample.dalappbk"
     sample = json.loads(document.with_name("sample.json").read_bytes())
     expected = json.loads(os.environ["DALAPP_MOBILE_REPORT"])["archive_sha256"]
@@ -351,7 +339,6 @@ def guest_recovery(package, root, revision):
     adb("push", str(document), download)
     shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + download)
     navigation = labels()
-    picker = "com.android.documentsui"
     open_backups(package)
     tap(package, navigation["archive_select"], scroll=True)
     tap(package, ":password")
@@ -360,10 +347,17 @@ def guest_recovery(package, root, revision):
     require(re.fullmatch("[a-z-]+", phrase), "unexpected fixture input")
     shell("input", "text", phrase)
     tap(package, navigation["archive_select"])
-    tap(picker, document.name)
+    tap(PICKER, document.name)
     control(package, navigation["archive_view"], scroll=True)
 
+    require(shell("sha256sum", download).split()[0] == expected, "source archive changed")
+    return sample
+
+
+def reopen_fixture(package, root, sample, owner=None):
     # A fresh process must find this same assistant in the read-only inbox.
+    navigation = labels()
+    expected = sample["receipt"]["archive_sha256"]
     open_backups(package)
     tap(package, navigation["archive_view"], scroll=True)
     control(package, navigation["archive_read_only"])
@@ -374,84 +368,45 @@ def guest_recovery(package, root, revision):
     open_backups(package)
     tap(package, navigation["archive_readable"], scroll=True)
     tap(package, navigation["archive_destination"])
-    tap(picker, ":id/button1")
+    tap(PICKER, ":id/button1")
     control(package, navigation["archive_readable_saved"])
     path = root / "current-readable.zip"
     adb("pull", "/sdcard/Download/Dalapp.zip", str(path))
-    result = verify_readable(path, sample)
-    require(shell("sha256sum", download).split()[0] == expected, "source archive changed")
+    result = verify_readable(path, sample, owner)
+    require(shell("sha256sum", "/sdcard/Download/sample.dalappbk").split()[0] == expected,
+            "source archive changed after reopen")
     shell("am", "force-stop", package)
     return {"archive_sha256": expected, "reopened": True, "readable": result}
 
 
-def handover(package, root, old, *, via=None):
-    """Start each route from a clean installation in the dedicated API-35 guest."""
-    import shlex
-    import uuid
-    apk, = (root / "upgrade").rglob("*.guest.apk")
-    if via is not None:
-        require(adb("uninstall", package) == "Success", "discard previous upgrade fixture")
-    install(old.with_name(old.name + ".guest.apk"), package)
-    launch(package)
+def create_conversation(package, friend, draft):
+    # Use the last published app itself: no writes to its private files.
     navigation = labels()
-    control(package, navigation["home_me"])
+    launch(package)
+    tap(package, navigation["drawer_new"])
+    tap(package, navigation["home_new_friend"])
+    tap(package, ":editor")
+    shell("input", "text", friend)
+    control(package, friend)
+    # The page title and its submit button may have the same accessible label.
+    shell("input", "tap", *control(package, navigation["resident_add"], bottom=True))
+    control(package, navigation["composer_add_to_chat"])
+    tap(package, ":editor")
+    shell("input", "text", draft)
+    control(package, draft)
+    reopen_conversation(package, friend, draft)
+
+
+def reopen_conversation(package, friend, draft):
+    launch(package)
+    tap(package, friend)
+    control(package, labels()["composer_add_to_chat"])
+    control(package, draft)
     shell("am", "force-stop", package)
-    # adbd can disconnect before replying. Check the reconnected guest itself.
-    try:
-        adb("root")
-    except subprocess.CalledProcessError as error:
-        print(f"adbd restart returned {error.returncode}; verifying guest after reconnect", file=sys.stderr)
-    adb("wait-for-device")
-    require(shell("id", "-u") == "0" and shell("getprop", "ro.kernel.qemu") == "1", "test emulator only")
-    data = f"/data/user/0/{package}"
-    prior = data + "/databases/dalapp.db"
-    base = data + "/no_backup/dalapp-mobile"
-    key = str(uuid.uuid4())
-    answer = "Reopened-38"
-    seed = f"""BEGIN;
-        INSERT INTO conversations(id,title,reasoningLevel,approvalMode,pinned,createdAt,updatedAt)
-        VALUES('{key}','Migration-37','AUTO','ASK',0,1735689600000,1735689600001);
-        INSERT INTO local_assistants(conversationId,identity,soul,memoryKey)
-        VALUES('{key}','identity','style','{uuid.uuid4()}');
-        INSERT INTO messages(id,conversationId,position,role,content,createdAt,isError,
-            attachmentsJson,thoughtsJson,toolCallsJson) VALUES
-        ('{uuid.uuid4()}','{key}',0,'USER','Question-37',1735689600000,0,'[]','[]','[]'),
-        ('{uuid.uuid4()}','{key}',1,'ASSISTANT','{answer}',1735689600001,0,'[]','[]','[]');
-        INSERT INTO messages(id,conversationId,position,role,content,createdAt,isError,
-            attachmentsJson,thoughtsJson,toolCallsJson,compactionJson) VALUES
-        ('{uuid.uuid4()}','{key}',2,'CHECKPOINT','Notes-37',1735689600002,0,
-            '[]','[]','[]','{{"before":5000,"after":200,"archivedThrough":2}}');
-        UPDATE messages SET translation='Translated-37' WHERE conversationId='{key}' AND position=1;
-        COMMIT;
-        PRAGMA wal_checkpoint(TRUNCATE);"""
-    shell("sqlite3", prior, shlex.quote(seed))
-    services = data + "/databases/dalapp-services.db"
-    server = "Guest-37-" + key[:8]
-    shell("sqlite3", services, shlex.quote(f"""INSERT INTO ssh_environments
-          (id,name,host,port,username,authType,encryptedPassword,encryptedPrivateKeyPem,
-           encryptedPassphrase,remoteRootDir,updatedAt) VALUES
-          ('{uuid.uuid4()}','{server}','guest.invalid',2222,'ubuntu','PASSWORD','','','','',1735689600001);
-          PRAGMA wal_checkpoint(TRUNCATE);"""))
-    originals = {path: shell("sha256sum", path).split()[0] for path in (prior, services)}
-    def update(path):
-        require("Success" in adb("install", "--no-incremental", "-r", str(path), timeout=150),
-                "in-place update failed")
-    update(root / f"bridge-{via}.apk.guest.apk" if via else apk)
-    launch(package)
-    control(package, navigation["upgrade37_done"])
-    tap(package, navigation["upgrade37_continue"])
-    control(package, navigation["home_me"])
-    if via:
-        shell("am", "force-stop", package)
-        update(apk)
-        launch(package)
-        control(package, navigation["home_me"])
-    launch(package)
-    for name in ("home_me", "assistant_drawer_devices", "ext_ssh_accounts"):
-        tap(package, navigation[name], scroll=True)
-    control(package, server, scroll=True)
-    control(package, "ubuntu@guest.invalid:2222", scroll=True)
-    isolate_upgrade_guest()
+
+
+def check_offline_update(package):
+    navigation = labels()
     # Only a manual check with no Android default network produces this result.
     # An automatic check, generic failure or HTTP error cannot satisfy it.
     launch(package)
@@ -465,23 +420,48 @@ def handover(package, root, old, *, via=None):
     require("android.permission.REQUEST_INSTALL_PACKAGES" in shell("dumpsys", "package", package),
             "installed app cannot request an update")
     shell("am", "force-stop", package)
-    for path, fingerprint in originals.items():
-        for source in (path, base + "/backup-v37-*/" + Path(path).name):
-            require(shell("sha256sum", source).split()[0] == fingerprint, "source or backup changed")
-    sql = f"""SELECT m.content,a.text FROM messages m JOIN chat_answers a USING(run)
-              WHERE m.assistant='{key.replace('-', '')}'"""
-    require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(sql)) == "Question-37|" + answer,
-            "lost, duplicated or misdirected conversation")
-    notes = f"""SELECT summary,pending IS NULL FROM chat_checkpoints c JOIN chat_memory_progress p
-                USING(assistant,through_seq) WHERE c.assistant='{key.replace('-', '')}' AND p.lane=0"""
-    require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(notes)) == "Notes-37|1",
-            "lost checkpoint or queued duplicate memory")
-    translated = f"""SELECT t.translated FROM chat_translations t JOIN messages m ON t.question=m.seq
-                     WHERE m.assistant='{key.replace('-', '')}' AND t.line='answer' AND t.outcome='confirmed'"""
-    require(shell("sqlite3", base + "/home/home.sqlite", shlex.quote(translated)) == "Translated-37",
-            "translation missing or attached to the wrong reply")
-    return {"upgrade": True, "original": True, "backup": True, "reopened": True,
-            "ssh": True, "notes": True, "translation": True, "updater_offline": True}
+    require(not guest_uplinks(), "guest reconnected during offline verification")
+
+
+def profile(apk, report):
+    report.update(install(apk, PACKAGE))
+    report["install_flags"] = install_diagnostics(PACKAGE)
+    report["free_data_kib"] = int(shell("df", "-k", "/data").splitlines()[-1].split()[3])
+    report["samples"] = []
+    exercise(PACKAGE, report)
+
+
+def run_suite(suite, root, result):
+    package = PACKAGE
+    current = root / "isolated.apk"
+    fixture_sha = os.environ["DALAPP_FIXTURE_SHA"]
+    wait_ready()
+    isolate_guest()
+    result.update(sdk=shell("getprop", "ro.build.version.sdk"), abi=shell("getprop", "ro.product.cpu.abi"))
+    require(result["sdk"] == "35" and not shell("pm", "list", "packages", package), "fresh API 35 guest required")
+    if suite == "fresh":
+        profile(current, result["apk"])
+        result["observer"] = install(root / "observer.apk", "dev.dalapp.measure", observer=True)
+        diagnose(result)
+        sample = import_fixture(package, root, fixture_sha)
+        result["guest_recovery"] = reopen_fixture(package, root, sample)
+    else:
+        old = root / "previous.apk"
+        require(digest(old) == os.environ["PREVIOUS_SHA"], "previous APK payload mismatch")
+        previous = result["previous"] = {"sha256": digest(old), "bytes": old.stat().st_size}
+        profile(root / "previous.apk.guest.apk", previous)
+        friend, draft = "GuestFriend", "savedofflinedraft"
+        create_conversation(package, friend, draft)
+        sample = import_fixture(package, root, fixture_sha)
+        shell("am", "force-stop", package)
+        result["apk"].update(install(current, package, update=True))
+        require(result["apk"]["version_code"] > previous["version_code"], "version code did not advance")
+        reopen_conversation(package, friend, draft)
+        result["guest_recovery"] = reopen_fixture(package, root, sample, owner=friend)
+        result["upgrade"] = True
+        check_offline_update(package)
+        result["updater_offline"] = True
+    result["reopened"] = True
 
 
 def accept():
@@ -491,56 +471,18 @@ def accept():
              os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main") and
             os.environ.get("DALAPP_VERIFY_TARGET") in ("joint-candidate", "joint-recheck"), "disposable VM only")
     root = Path(os.environ["RUNNER_TEMP"])
-    old = root / "previous.apk"
-    receipt = json.loads(os.environ["DALAPP_MOBILE_REPORT"])
-    require(digest(old) == os.environ["PREVIOUS_SHA"], "previous APK payload mismatch")
-    wait_ready()
-    result = {"revision": os.environ["DALAPP_PRODUCT_SHA"], "inspection": os.environ["GITHUB_SHA"],
-              "sdk": shell("getprop", "ro.build.version.sdk"),
-              "abi": shell("getprop", "ro.product.cpu.abi"), "packages": {}}
-    previous_package = "com.henry.dalapp"
-    candidate_package = previous_package + ".localcandidate"
-    # Check both IDs before installing either; the candidate ID extends the previous one.
-    require(not shell("pm", "list", "packages", previous_package), "fresh guest required")
-    if os.environ["DALAPP_SUITE"] == "handover":
-        upgrade, = (root / "upgrade").rglob("*-unsigned-aligned.apk")
-        result["upgrade_apk"] = digest(upgrade)
-        require(result["upgrade_apk"] == receipt["upgrade_apk"], "upgrade APK payload mismatch")
-        for via in (None, 38, 39):
-            route = "handover" if via is None else f"repair{via}"
-            print(f"Starting {route}", flush=True)
-            try:
-                result[route] = handover(previous_package, root, old, via=via)
-            finally:
-                (root / "android-handover.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-        print(json.dumps(result, indent=2))
-        return
-    require(os.environ["DALAPP_SUITE"] == "pair", "unknown guest suite")
+    suite = os.environ["DALAPP_SUITE"]
+    require(suite in ("fresh", "update"), "unknown guest suite")
     unsigned = Path(os.environ["CANDIDATE_APK"])
-    current = root / "isolated.apk"
-    require(digest(unsigned) == receipt["apk"]["sha256"], "candidate APK payload mismatch")
-    installs = ((candidate_package, current, unsigned), (previous_package, old, old))
-    result["install_order"] = [package for package, _, _ in installs]
-    for package, apk, source in installs:
-        report = {"sha256": digest(source), "bytes": source.stat().st_size, "samples": []}
-        result["packages"][package] = report
-        try:
-            report.update(install(apk, package))
-            report["install_flags"] = install_diagnostics(package)
-            report["free_data_kib"] = int(shell("df", "-k", "/data").splitlines()[-1].split()[3])
-            exercise(package, report)
-            report["reopened"] = True
-        finally:
-            (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    meta = json.loads(os.environ["DALAPP_MOBILE_REPORT"])["apk"]
+    require(digest(unsigned) == meta["sha256"] and unsigned.stat().st_size == meta["bytes"],
+            "Android package does not match the build receipt")
+    result = {"revision": os.environ["DALAPP_PRODUCT_SHA"], "inspection": os.environ["GITHUB_SHA"],
+              "apk": {"sha256": meta["sha256"], "bytes": meta["bytes"]}, "suite": suite}
     try:
-        result["observer"] = install(root / "observer.apk", "dev.dalapp.measure", observer=True)
-        diagnose((previous_package, candidate_package), result)
+        run_suite(suite, root, result)
     finally:
-        (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    result["legacy_export"] = legacy_export(previous_package, root)
-    (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    result["guest_recovery"] = guest_recovery(candidate_package, root, os.environ["DALAPP_FIXTURE_SHA"])
-    (root / "android-pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        (root / f"android-{suite}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 
 

@@ -1,6 +1,6 @@
 use super::super::Session;
 use super::*;
-use crate::webui;
+use crate::webui::{self, contract::Request};
 
 const COOKIE: &str = "__Host-dalapp";
 const HEAD: usize = 16384;
@@ -142,7 +142,7 @@ impl Portal {
         let received = body.len();
         body.resize(size, 0);
         peer.read_exact(&mut body[received..])?;
-        let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+        let Some(data) = webui::request(&path, &body) else {
             return fail(peer, "400 Bad Request");
         };
         let home = resident.identity();
@@ -160,32 +160,35 @@ impl Portal {
             return fail(peer, "401 Unauthorized");
         }
         let result = (|| -> Result<Value> {
-            match path.as_str() {
-                "/api/session" => {
+            let operation = data.operation();
+            let value = match data {
+                Request::Session(_) => {
                     if let Some(g) = grant {
-                        return Ok(json!({"grant":g,"home":home}));
+                        json!({"grant":g,"home":home})
+                    } else if self.waiting(&secret)? {
+                        json!({"waiting":true})
+                    } else {
+                        Value::Null
                     }
-                    if self.waiting(&secret)? {
-                        return Ok(json!({"waiting":true}));
-                    }
-                    Ok(Value::Null)
                 }
-                "/api/start" if grant.is_none() && !state.origin.is_empty() => {
+                Request::Start(_) if grant.is_none() && !state.origin.is_empty() => {
                     let (token, qr) = self.start(home, &state, &label, &secret)?;
                     cookie = Some(token);
-                    Ok(qr)
+                    qr
                 }
-                "/api/logout" => {
+                Request::Logout(_) => {
                     self.logout(home, &secret)?;
                     cookie = Some(String::new());
-                    Ok(Value::Null)
+                    Value::Null
                 }
-                "/api/use" => {
+                request if path == "/api/use" => {
                     let permission = grant.ok_or(Error::Denied)?;
-                    actions::use_case(resident, permission, &data)
+                    return actions::use_case(resident, permission, request);
                 }
-                _ => Err(Error::Denied),
-            }
+                _ => return Err(Error::Denied),
+            };
+            operation.check_output(&value).map_err(|_| Error::Format)?;
+            Ok(value)
         })();
         if path == "/api/use" {
             let Ok(latest) = self.load(home) else {

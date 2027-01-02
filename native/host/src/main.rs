@@ -3,11 +3,14 @@
 #![forbid(unsafe_code)]
 mod maintenance;
 use dalapp_host::{
-    configure, configure_resource, create, discover_models, identify, local, open, remove,
-    remove_resource, serve, shutdown,
+    HostReceipt, configure, configure_resource, create, discover_models, identify, local, open,
+    remove, remove_resource, serve, shutdown,
 };
 use dalapp_kernel::{Error, Result};
-use dalapp_resident::{PROTOCOL, Response};
+use dalapp_resident::{
+    PROTOCOL, Response,
+    management::settings::{ResourceRemoval, ServiceRevision},
+};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -23,22 +26,6 @@ struct Provision {
     service: String,
     revision: i64,
     models: Vec<dalapp_kernel::chat::Preset>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Removal {
-    home: String,
-    service: String,
-    revision: i64,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResourceRemoval {
-    home: String,
-    id: String,
-    revision: i64,
 }
 
 fn input() -> Result<Vec<u8>> {
@@ -72,12 +59,36 @@ fn forward_input() -> io::Result<std::fs::File> {
     }
 }
 
-fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingPhase {
+    Direct,
+    Edit,
+    Cleanup,
+}
+
+fn execute(action: &str, root: &Path, phase: SettingPhase) -> Result<Vec<u8>> {
     if !root.is_absolute() || root.file_name().is_none() {
         return Err(Error::Invalid);
     }
     #[cfg(target_os = "linux")]
     dalapp_host::linux::prepare(matches!(action, "serve" | "serve-local-model"))?;
+    if phase != SettingPhase::Direct
+        && !matches!(
+            action,
+            "configure-service" | "remove-service" | "configure-resource" | "remove-resource"
+        )
+    {
+        return Err(Error::Invalid);
+    }
+    if phase == SettingPhase::Cleanup {
+        let (home, key) = open(root)?;
+        if matches!(action, "configure-service" | "remove-service") {
+            dalapp_host::connections::cleanup_stopped(root, &home, &key)?;
+        } else {
+            dalapp_host::resources::cleanup_stopped(root, &home, &key)?;
+        }
+        return Ok(Response::Ok(Value::Null).encode());
+    }
     let result = match action {
         #[cfg(target_os = "linux")]
         "check-runtime" => {
@@ -89,14 +100,16 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
         #[cfg(target_os = "linux")]
         "wait-ready" => {
             let (id, pid) = dalapp_host::linux::wait_ready(root)?;
-            json!({"home":id,"protocol":PROTOCOL,"pid":pid})
+            serde_json::to_value(HostReceipt::new(id, Some(pid))).map_err(|_| Error::Invalid)?
         }
-        "init" => json!({"home": create(root)?, "protocol":PROTOCOL}),
+        "init" => serde_json::to_value(HostReceipt::new(create(root)?, None))
+            .map_err(|_| Error::Invalid)?,
         "serve" => {
             serve(root)?;
             Value::Null
         }
-        "identify" => json!({"home": identify(root)?, "protocol":PROTOCOL}),
+        "identify" => serde_json::to_value(HostReceipt::new(identify(root)?, None))
+            .map_err(|_| Error::Invalid)?,
         "shutdown" => {
             shutdown(root)?;
             Value::Null
@@ -114,34 +127,71 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
                 models: installed.models,
             };
             dalapp_host::connections::register(root, &home, &key, &service)?;
-            json!({"home":installed.home,"service":service.id,"revision":service.revision})
+            json!(ServiceRevision {
+                home: installed.home,
+                service: service.id,
+                revision: service.revision
+            })
         }
         // Owner's settings: models plus the connection (address, protocol,
         // credential, proxy) for a new service revision. Stopped home only.
         "configure-service" => {
             let setting: dalapp_resident::Setting =
                 serde_json::from_slice(&input()?).map_err(|_| Error::Invalid)?;
-            let reply = json!({"home":setting.home,"service":setting.service,
-                "revision":setting.revision});
-            configure(root, setting)?;
+            let reply = json!(ServiceRevision {
+                home: setting.home.clone(),
+                service: setting.service.clone(),
+                revision: setting.revision
+            });
+            if phase == SettingPhase::Edit {
+                let (home, key) = open(root)?;
+                dalapp_host::connections::configure_committed(root, &home, &key, setting)?;
+            } else {
+                configure(root, setting)?;
+            }
             reply
         }
         "remove-service" => {
-            let removal: Removal = serde_json::from_slice(&input()?).map_err(|_| Error::Invalid)?;
-            remove(root, &removal.home, &removal.service, removal.revision)?;
+            let removal: ServiceRevision =
+                serde_json::from_slice(&input()?).map_err(|_| Error::Invalid)?;
+            if phase == SettingPhase::Edit {
+                let (home, key) = open(root)?;
+                if home.identity(&key)? != removal.home {
+                    return Err(Error::Denied);
+                }
+                home.retire_service(&key, &removal.service, removal.revision)?;
+            } else {
+                remove(root, &removal.home, &removal.service, removal.revision)?;
+            }
             Value::Null
         }
         "configure-resource" => {
             let setting: dalapp_host::resources::ResourceSetting =
                 serde_json::from_slice(&bounded_input(dalapp_host::resources::SETTING_LIMIT)?)
                     .map_err(|_| Error::Invalid)?;
-            let item = configure_resource(root, setting)?;
-            serde_json::to_value(item).map_err(|_| Error::Invalid)?
+            let item = if phase == SettingPhase::Edit {
+                let (home, key) = open(root)?;
+                dalapp_host::resources::configure_committed(root, &home, &key, setting)?
+            } else {
+                configure_resource(root, setting)?
+            };
+            serde_json::to_value(item).map_err(|_| Error::Unconfirmed)?
         }
         "remove-resource" => {
             let removal: ResourceRemoval =
                 serde_json::from_slice(&input()?).map_err(|_| Error::Invalid)?;
-            remove_resource(root, &removal.home, &removal.id, removal.revision)?;
+            if phase == SettingPhase::Edit {
+                let (home, key) = open(root)?;
+                dalapp_host::resources::remove_committed(
+                    &home,
+                    &key,
+                    &removal.home,
+                    &removal.id,
+                    removal.revision,
+                )?;
+            } else {
+                remove_resource(root, &removal.home, &removal.id, removal.revision)?;
+            }
             Value::Null
         }
         "discover-models" => {
@@ -157,7 +207,8 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
         }
         "check-home" => {
             let (home, key) = open(root)?;
-            json!({"home":home.identity(&key)?, "protocol":PROTOCOL})
+            serde_json::to_value(HostReceipt::new(home.identity(&key)?.to_owned(), None))
+                .map_err(|_| Error::Invalid)?
         }
         #[cfg(target_os = "linux")]
         "web-admin" => return Ok(local::admin_request(root, &input()?)?),
@@ -206,6 +257,14 @@ fn execute(action: &str, root: &Path) -> Result<Vec<u8>> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let Some(status) = dalapp_host::ssh::dispatch(&args) {
+        return status;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(status) = dalapp_host::management::dispatch(&args) {
+        return status;
+    }
     let response = match &args[..] {
         [action] if action == "build-info" => Ok(Response::Ok(json!({
             "protocol": PROTOCOL,
@@ -214,14 +273,30 @@ fn main() -> ExitCode {
             "platform": env::consts::OS,
         }))
         .encode()),
-        [action, root, source] if action == "upgrade37" => {
-            dalapp_host::upgrade37::take_over(Path::new(root), Path::new(source))
-                .map(|home| Response::Ok(json!({"home":home,"protocol":PROTOCOL})).encode())
-        }
         [action, root] => action
             .to_str()
             .ok_or(Error::Invalid)
-            .and_then(|action| execute(action, Path::new(root))),
+            .and_then(|action| execute(action, Path::new(root), SettingPhase::Direct)),
+        #[cfg(target_os = "linux")]
+        [action, root, phase] => (|| {
+            use dalapp_host::management::BindingHostPhase;
+            let phase = match phase.to_str() {
+                Some(BindingHostPhase::EDIT) => SettingPhase::Edit,
+                Some(BindingHostPhase::CLEANUP) => SettingPhase::Cleanup,
+                _ => return Err(Error::Invalid),
+            };
+            execute(
+                action.to_str().ok_or(Error::Invalid)?,
+                Path::new(root),
+                phase,
+            )
+            .map_err(|error| match error {
+                // This phase ends at SQLite commit. Database errors cannot
+                // prove rollback; pre-commit vault failures can.
+                Error::Database(_) if phase == SettingPhase::Edit => Error::Unconfirmed,
+                other => other,
+            })
+        })(),
         _ => Err(Error::Invalid),
     };
     let (mut bytes, status) = match response {

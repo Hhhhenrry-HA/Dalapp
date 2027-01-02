@@ -28,9 +28,20 @@
     <string name="share_lan_busy">正在处理上一项操作，请稍后刷新。</string>
     <string name="share_lan_denied">邀请已失效或访问被撤销，请联系主人重新邀请。</string>
     <string name="share_lan_invalid">邀请格式或内容不完整，请重新复制。</string>
+    <string name="share_lan_identity">无法确认对方设备的身份，已停止连接。请核对原设备和邀请。</string>
+    <string name="share_lan_clear_receipt">消息未被接收，但手机没能清除待核对记录。请检查手机存储，核对编号后停止查询。</string>
+    <string name="share_lan_save_access">无法确认访问权限是否已保存，已停止共享。请检查手机存储，刷新并核对访客权限后再开启。</string>
+    <string name="share_lan_forget_pending">发送编号 %1$s 仍在核对中。移除后将删除连接和编号，不能再查询这条消息。仍要移除吗？</string>
+    <string name="share_lan_invalid_message">消息为空或过长，尚未发出。请调整内容再发送。</string>
+    <string name="share_lan_permission">请允许访问本地网络，再继续连接这台设备。</string>
+    <string name="share_lan_reopen">没有收到操作结果。请刷新并打开原对话核对，未自动重发。</string>
     <string name="share_lan_stale">对话或权限已变化，请刷新后重新核对。</string>
     <string name="share_lan_unknown">发送结果待确认，未自动重发。请核对发送状态和聊天记录。</string>
     <string name="share_lan_failed">操作未完成，请核对局域网权限和应用存储后刷新。</string>
     <string name="share_lan_receipt">查询发送结果</string>
+    <string name="share_lan_request">发送编号：%1$s</string>
+    <string name="share_lan_received">对方已收到消息，暂时无法更新对话。请重新打开查看。</string>
+    <string name="share_lan_save_receipt">对方已确认收到，手机没能保存结果。请检查手机存储，然后查询原消息的发送结果。</string>
+    <string name="share_lan_not_sent">消息没有发出。请检查设备连接和手机存储后再发送。</string>
     <string name="share_lan_checked">已核对记录，停止查询</string>
 </resources>

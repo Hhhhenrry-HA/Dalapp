@@ -1,85 +1,43 @@
 package com.henry.dalapp.storage
 
-import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.ApprovalMode
-import com.henry.dalapp.agent.MessageRole
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
+import com.henry.dalapp.contract.resident.*
+import kotlinx.serialization.json.JsonArray
 
-/** Only the outgoing draft and the choice shown at send time. */
-@Serializable
-data class Letter(
-    val message: AgentMessage,
-    val model: String,
-    val revision: Long,
-    val mode: ApprovalMode,
-    val during: String? = null,
-    val later: Boolean = false,
-) {
-    init {
-        require(message.role == MessageRole.USER && (message.content.isNotBlank() || message.attachments.isNotEmpty()))
-    }
-}
-
-enum class Delivery { CHECKING, FAILED }
-
-data class SentLetter(
+internal data class SentLetter(
     val address: String,
     val position: Long,
     val revision: Long,
-    val state: Delivery,
-    val letter: Letter,
+    val state: WirePendingState,
+    val letter: WireLetter,
 ) {
     val id get() = letter.message.id
 }
 
 /** A retry carries only the receipt the owner tapped, never a new payload. */
-sealed interface MailIntent {
+internal sealed interface MailIntent {
     val address: String
-    data class Send(override val address: String, val letter: Letter) : MailIntent
+    data class Send(override val address: String, val letter: WireLetter) : MailIntent
     data class Retry(val item: SentLetter) : MailIntent {
         override val address get() = item.address
     }
 }
 
 /** The Android view of the device's Rust outbox. Each operation returns its committed revision. */
-class DeviceMail(private val call: suspend (String, JsonObjectBuilder.() -> Unit) -> JsonArray) {
-    private fun JsonElement.parse(address: String): SentLetter {
-        val row = jsonObject
-        val letter = Json.decodeFromString<Letter>(row.getValue("packet").jsonPrimitive.content)
-        check(letter.message.id == row.getValue("id").jsonPrimitive.content)
-        return SentLetter(
-            address,
-            row.getValue("position").jsonPrimitive.long,
-            row.getValue("revision").jsonPrimitive.long,
-            Delivery.valueOf(row.getValue("state").jsonPrimitive.content.uppercase()),
-            letter
-        )
-    }
-
+internal class DeviceMail(private val call: suspend (Command) -> JsonArray) {
     suspend fun pending(address: String): List<SentLetter> = buildList {
         while (true) {
             val cursor = lastOrNull()?.position
-            val batch = call("pending_local") {
-                put("address", address)
-                cursor?.let { put("after", it) }
-            }
+            val batch = call(Command.PendingLocal(address, cursor))
             if (batch.isEmpty()) break
-            for (row in batch) add(row.parse(address))
+            for (row in batch) {
+                val item = WirePendingLetter.read(row)
+                add(SentLetter(address, item.position, item.revision, item.state, item.letter))
+            }
         }
     }
 
-    private suspend fun change(address: String, fields: JsonObjectBuilder.() -> Unit) = call("outbox") {
-        put("address", address)
-        putJsonObject("change", fields)
-    }
-
     suspend fun discard(item: SentLetter) {
-        check(change(item.address) {
-            put("op", "move")
-            put("id", item.id)
-            put("revision", item.revision)
-            put("event", "discard")
-        }.isEmpty())
+        val change = WireOutboxChange.Move(item.id, item.revision, WireEvent.Discard)
+        check(call(Command.Outbox(item.address, change)).isEmpty())
     }
 }

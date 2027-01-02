@@ -44,11 +44,10 @@ pub(crate) fn publish(
     root: &Path,
     host: &dalapp_resident::Resident,
     setting: Setting,
-) -> Result<()> {
-    host.save_service(setting, crate::http::platform(), |c| {
+) -> Result<Result<()>> {
+    host.save_service_committed(setting, crate::http::platform(), |c| {
         STORE.stage(root, &c.service, c.revision, c)
-    })?;
-    cleanup(root, host)
+    })
 }
 
 #[cfg(windows)]
@@ -71,15 +70,28 @@ pub(crate) fn cleanup(root: &Path, host: &dalapp_resident::Resident) -> Result<(
 }
 
 pub fn configure(root: &Path, home: &Home, owner: &Credential, setting: Setting) -> Result<()> {
-    retain(root, &home.services(owner)?)?;
+    configure_committed(root, home, owner, setting)?;
+    cleanup_stopped(root, home, owner)
+}
+
+pub fn cleanup_stopped(root: &Path, home: &Home, owner: &Credential) -> Result<()> {
+    retain(root, &home.services(owner)?)
+}
+
+pub fn configure_committed(
+    root: &Path,
+    home: &Home,
+    owner: &Credential,
+    setting: Setting,
+) -> Result<()> {
+    cleanup_stopped(root, home, owner)?;
     dalapp_resident::configure(
         home,
         owner,
         setting,
         |id, rev| Ok(load(root, id, rev)),
         |c: &Connection| STORE.stage(root, &c.service, c.revision, c),
-    )?;
-    retain(root, &home.services(owner)?)
+    )
 }
 
 /// A metadata-only registration must not activate a credential left over
@@ -100,7 +112,7 @@ pub fn remove(
     revision: i64,
 ) -> Result<()> {
     home.retire_service(owner, service, revision)?;
-    retain(root, &home.services(owner)?)
+    cleanup_stopped(root, home, owner)
 }
 
 /// Every start: install only the active slot of each registered service.

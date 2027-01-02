@@ -1,7 +1,28 @@
 //! A DSH WebView observation has no executor or approval capability. Only
 //! completion counters and live attention kinds survive between packets.
-use super::{Error, Result, Value, field, fingerprint, json};
+use super::{Error, Result, Value, field, fingerprint};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DshNoticeKind {
+    Dismiss,
+    Attention,
+    Error,
+    Ended,
+}
+
+#[derive(Serialize)]
+struct DshNoticeAction {
+    tag: String,
+    kind: DshNoticeKind,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct DshNoticeActions {
+    actions: Vec<DshNoticeAction>,
+}
 
 pub(in crate::devices) struct Watch {
     device: String,
@@ -21,32 +42,44 @@ impl Watch {
             shown: BTreeSet::new(),
         }
     }
+    pub(super) fn device(&self) -> &str {
+        &self.device
+    }
     fn tag(&self, session: &str, attention: bool) -> String {
         fingerprint(&format!("{}:{attention}:{session}", self.device))
     }
-    fn sync(&mut self, foreground: bool, mut actions: Vec<Value>) -> Value {
+    fn sync(&mut self, foreground: bool, mut actions: Vec<DshNoticeAction>) -> DshNoticeActions {
         for tag in self.shown.difference(&self.pending) {
-            actions.push(json!({"tag":tag,"kind":"dismiss"}));
+            actions.push(DshNoticeAction {
+                tag: tag.clone(),
+                kind: DshNoticeKind::Dismiss,
+            });
         }
         self.shown.retain(|tag| self.pending.contains(tag));
         if !foreground {
             for tag in self.pending.difference(&self.shown) {
-                actions.push(json!({"tag":tag,"kind":"attention"}));
+                actions.push(DshNoticeAction {
+                    tag: tag.clone(),
+                    kind: DshNoticeKind::Attention,
+                });
             }
             self.shown.clone_from(&self.pending);
         }
-        json!({"actions":actions})
+        DshNoticeActions { actions }
     }
-    pub(super) fn close(&mut self) -> Value {
+    pub(super) fn close(&mut self) -> DshNoticeActions {
         self.turns.clear();
         self.pending.clear();
         self.baseline = false;
         self.sync(true, vec![])
     }
-    pub(super) fn receive(&mut self, request: &Value) -> Result<Value> {
-        let foreground = request["foreground"].as_bool().ok_or(Error::Invalid)?;
+    pub(super) fn receive(
+        &mut self,
+        foreground: bool,
+        packet: Option<&str>,
+    ) -> Result<DshNoticeActions> {
         let mut actions = vec![];
-        let Some(raw) = request["packet"].as_str() else {
+        let Some(raw) = packet else {
             return Ok(self.sync(foreground, actions));
         };
         if raw.len() > 4096 {
@@ -77,8 +110,14 @@ impl Watch {
                 if turn > *last {
                     *last = turn;
                     if kind == "changed" && !foreground {
-                        let name = if failed { "error" } else { "ended" };
-                        actions.push(json!({"tag":self.tag(session,false),"kind":name}));
+                        actions.push(DshNoticeAction {
+                            tag: self.tag(session, false),
+                            kind: if failed {
+                                DshNoticeKind::Error
+                            } else {
+                                DshNoticeKind::Ended
+                            },
+                        });
                     }
                 }
             }
@@ -108,13 +147,16 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn reconnect_and_foreground_do_not_replay_notices() {
         let mut watch = Watch::new("https://a.example/");
         let mut send = |packet: Value, foreground: bool| {
-            let req = json!({"foreground":foreground,"packet":packet.to_string()});
-            watch.receive(&req).unwrap()["actions"].clone()
+            let actions = watch
+                .receive(foreground, Some(&packet.to_string()))
+                .unwrap();
+            serde_json::to_value(actions).unwrap()["actions"].clone()
         };
         let turn = |ty: &str, n: u64| json!({"type":ty,"sessionId":"work","turn":n,"failed":false});
         let pending = json!({"type":"pending","sessionId":"work","pending":["approval"]});

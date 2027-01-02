@@ -2,7 +2,14 @@
 //! after a restart the dispatcher has no instructions to resend, only IDs.
 use super::*;
 use crate::process::{self, Outcome};
-use dalapp_kernel::{Target, channels::RemoteJobs};
+use dalapp_kernel::{
+    Target,
+    channels::{AssignmentStatus, RecordedJobResult, RemoteJobResult, RemoteJobs},
+};
+use dalapp_resident::{
+    desktop_link::{JobCall, JobKey},
+    management::{AssignmentRequest, ManagementReply},
+};
 use std::{collections::BTreeMap, fs, sync::atomic::Ordering, thread};
 
 const STORE: Vault = Vault {
@@ -24,6 +31,19 @@ struct Book {
     links: BTreeMap<String, Peer>,
     pending: BTreeMap<String, String>,
 }
+/// A job link as the owner's phone lists it: which local assistant may send
+/// work to which server.
+#[derive(Serialize)]
+pub struct JobLink {
+    pub id: String,
+    pub server: String,
+    pub sender: String,
+    pub title: String,
+}
+fn job_value(value: impl Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(|_| Error::Content)
+}
+
 pub(in crate::local::desktop) struct Jobs {
     root: PathBuf,
     gate: Mutex<()>,
@@ -62,72 +82,85 @@ impl Jobs {
         }
         let value = fs::read_to_string(self.root.join(format!("{name}.pub")))?;
         let key = value.split_whitespace().nth(1).ok_or(Error::Content)?;
-        Ok(json!({"id":id,"key":key}))
+        job_value(JobKey {
+            id: id.into(),
+            key: key.into(),
+        })
     }
 }
 
 impl Jobs {
-    pub(super) fn manage(&self, home: &str, method: &str, data: &Value) -> Result<Value> {
+    pub(super) fn manage(&self, home: &str, call: JobCall) -> Result<Value> {
         let (_guard, mut book) = self.book(home)?;
-        if method == "job_links" {
-            return Ok(Value::Array(
-                book.links
-                    .iter()
-                    .map(|(id, peer)| {
-                        json!({"id":id,
-                "server":peer.route.server,"sender":peer.sender,"title":peer.title})
+        let id = match &call {
+            JobCall::JobKey { id } | JobCall::JobRemove { id } | JobCall::JobAdd { id, .. } => id,
+            JobCall::JobLinks(()) => {
+                let links: Vec<_> = book
+                    .links
+                    .into_iter()
+                    .map(|(id, peer)| JobLink {
+                        id,
+                        server: peer.route.server,
+                        sender: peer.sender,
+                        title: peer.title,
                     })
-                    .collect(),
-            ));
-        }
-        let id = field(data, "id")?;
+                    .collect();
+                return job_value(links);
+            }
+        };
         if !hex(id, 32) {
             return Err(Error::Invalid);
         }
-        match method {
-            "job_key" if !book.links.contains_key(id) => self.generate(id),
-            "job_add" if !book.links.contains_key(id) => {
-                let sender = field(data, "sender")?;
-                let title = field(data, "title")?;
-                if !hex(sender, 32)
+        match call {
+            JobCall::JobKey { id } if !book.links.contains_key(&id) => self.generate(&id),
+            JobCall::JobAdd {
+                id,
+                sender,
+                title,
+                endpoint: route,
+            } if !book.links.contains_key(&id) => {
+                if !hex(&sender, 32)
                     || title.is_empty()
                     || title.len() > 320
-                    || !self.root.join(file(id)).is_file()
+                    || !self.root.join(file(&id)).is_file()
                 {
                     return Err(Error::Invalid);
                 }
-                let route = relay::Endpoint::parse(&data["endpoint"])?;
+                relay::validate_endpoint(&route)?;
                 fs::write(
-                    self.root.join(format!("{}.host", file(id))),
+                    self.root.join(format!("{}.host", file(&id))),
                     format!("dalapp {}\n", route.key),
                 )?;
                 book.links.insert(
-                    id.into(),
+                    id,
                     Peer {
-                        sender: sender.into(),
-                        title: title.into(),
+                        sender,
+                        title,
                         route,
                     },
                 );
                 self.save(home, &book)?;
                 Ok(Value::Null)
             }
-            "job_remove" => {
-                let removed = book.links.remove(id);
+            JobCall::JobRemove { id } => {
+                let removed = book.links.remove(&id);
                 for (receipt, link) in &book.pending {
-                    if link == id {
+                    if link == &id {
                         RESULTS.stage(
                             &self.root,
                             receipt,
                             1,
-                            &json!({"phase":"revoked","active":false,"receipt":receipt,"sender":removed.as_ref().map(|p| &p.sender)}),
+                            &RecordedJobResult::revoked(
+                                receipt,
+                                removed.as_ref().map(|p| p.sender.clone()),
+                            ),
                         )?
                     }
                 }
-                book.pending.retain(|_, link| link != id);
+                book.pending.retain(|_, link| *link != id);
                 self.save(home, &book)?;
                 for suffix in ["", ".pub", ".host"] {
-                    let path = self.root.join(format!("{}{suffix}", file(id)));
+                    let path = self.root.join(format!("{}{suffix}", file(&id)));
                     if path.try_exists()? {
                         fs::remove_file(path)?
                     }
@@ -145,7 +178,7 @@ impl Jobs {
         receipt: &str,
         instruction: Option<&str>,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<Value> {
+    ) -> Result<RemoteJobResult> {
         let peer = {
             let (_guard, mut book) = self.book(home)?;
             if book.pending.get(receipt).map(String::as_str) != Some(id) {
@@ -177,7 +210,19 @@ impl Jobs {
             &route.host,
             "commission",
         ]);
-        let payload = json!({"home":route.server,"request":receipt,"action":if instruction.is_some(){"submit"}else{"status"},"text":instruction});
+        let remote_home = route.server.clone();
+        let request = receipt.to_owned();
+        let payload = match instruction {
+            Some(text) => AssignmentRequest::Submit {
+                home: remote_home,
+                request,
+                text: text.to_owned(),
+            },
+            None => AssignmentRequest::Status {
+                home: remote_home,
+                request,
+            },
+        };
         let mut line = serde_json::to_vec(&payload).map_err(|_| Error::Invalid)?;
         line.push(b'\n');
         let (exit, output) = process::run_captured(
@@ -192,25 +237,35 @@ impl Jobs {
         if !matches!(exit,Outcome::Exited(status) if status.success()) {
             return Err(Error::Unconfirmed);
         }
-        let reply: Value = serde_json::from_slice(&output.ok_or(Error::Unconfirmed)?.stdout)
-            .map_err(|_| Error::Unconfirmed)?;
-        let mut result = match reply["status"].as_str() {
-            Some("ok") => reply["value"].clone(),
-            _ if reply["code"] == "MEMBER_REVOKED" => json!({"active":false,"phase":"revoked"}),
+        let reply: ManagementReply<AssignmentStatus> =
+            serde_json::from_slice(&output.ok_or(Error::Unconfirmed)?.stdout)
+                .map_err(|_| Error::Unconfirmed)?;
+        let (result, active) = match reply {
+            ManagementReply::Ok { value: status } => {
+                let active = status.active();
+                let result = RecordedJobResult::Confirmed {
+                    status,
+                    receipt: receipt.into(),
+                    sender: peer.sender,
+                };
+                (result, active)
+            }
+            ManagementReply::Error { code, .. } if code == "MEMBER_REVOKED" => (
+                RecordedJobResult::revoked(receipt, Some(peer.sender)),
+                false,
+            ),
             _ => return Err(Error::Unconfirmed),
         };
         let (_guard, mut book) = self.book(home)?;
         if book.pending.get(receipt).map(String::as_str) != Some(id) {
             return Err(Error::Stale);
         }
-        result["receipt"] = json!(receipt);
-        result["sender"] = json!(peer.sender);
-        if !result["active"].as_bool().ok_or(Error::Content)? {
+        if !active {
             RESULTS.stage(&self.root, receipt, 1, &result)?;
             book.pending.remove(receipt);
             self.save(home, &book)?;
         }
-        Ok(result)
+        Ok(RemoteJobResult::Recorded(result))
     }
 }
 
@@ -260,7 +315,7 @@ impl RemoteJobs for Jobs {
         link: &str,
         text: &str,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<Value> {
+    ) -> Result<RemoteJobResult> {
         let receipt = digest(format!("{}:{}:{op}", target.home, target.assistant).as_bytes())[..32]
             .to_string();
         let _single = self.transport.lock().map_err(|_| Error::Poisoned)?;
@@ -273,11 +328,17 @@ impl RemoteJobs for Jobs {
             {
                 return Err(Error::Denied);
             }
-            if let Some(result) = RESULTS.load::<Value>(&self.root, &receipt, 1)? {
-                return Ok(result);
+            if let Some(result) = RESULTS.load::<RecordedJobResult>(&self.root, &receipt, 1)? {
+                if !result.matches(&receipt, &target.assistant) {
+                    return Err(Error::Conflict);
+                }
+                return Ok(RemoteJobResult::Recorded(result));
             }
-            if book.pending.contains_key(&receipt) {
-                return Ok(json!({"receipt":receipt,"active":true}));
+            if let Some(original) = book.pending.get(&receipt) {
+                if original != link {
+                    return Err(Error::Conflict);
+                }
+                return Ok(RemoteJobResult::waiting(receipt));
             }
             if cancel() {
                 return Err(Error::Stale);
@@ -287,10 +348,10 @@ impl RemoteJobs for Jobs {
         }
         match self.exchange(&target.home, link, &receipt, Some(text), cancel) {
             Ok(value) => Ok(value),
-            Err(_) => Ok(json!({"receipt":receipt,"phase":"unconfirmed","active":true})),
+            Err(_) => Ok(RemoteJobResult::unconfirmed(receipt)),
         }
     }
-    fn status(&self, target: &Target, receipt: &str) -> Result<Value> {
+    fn status(&self, target: &Target, receipt: &str) -> Result<RemoteJobResult> {
         if !hex(receipt, 32) {
             return Err(Error::Invalid);
         }
@@ -301,11 +362,12 @@ impl RemoteJobs for Jobs {
                 .get(link)
                 .is_some_and(|v| v.sender == target.assistant)
         {
-            return Ok(json!({"receipt":receipt,"active":true}));
+            return Ok(RemoteJobResult::waiting(receipt.to_owned()));
         }
-        RESULTS
-            .load::<Value>(&self.root, receipt, 1)?
-            .filter(|v| v["sender"] == target.assistant)
-            .ok_or(Error::Missing)
+        let result = RESULTS
+            .load::<RecordedJobResult>(&self.root, receipt, 1)?
+            .filter(|v| v.matches(receipt, &target.assistant))
+            .ok_or(Error::Missing)?;
+        Ok(RemoteJobResult::Recorded(result))
     }
 }

@@ -182,7 +182,7 @@ fn ending_a_private_wait_preserves_unknown_billing_without_replaying_the_request
     assert_eq!(h.status(&k, run)?.phase, Phase::Stopped);
     assert!(h.status(&k, run)?.model_receipt.is_none());
     assert_eq!(h.operations(&k, run)?, operations);
-    assert_eq!(h.diagnostics(&k)?["logs"][0]["outcome"], "unknown");
+    assert_eq!(h.diagnostics(&k)?.logs[0].outcome, LogOutcome::Unknown);
     assert!(h.pending_receipt(&k, run, None)?.is_none());
     let page = h.timeline(&k, &t, "", None, 1)?;
     assert!(page.replaceable.is_none());

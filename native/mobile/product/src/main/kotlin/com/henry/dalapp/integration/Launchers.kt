@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import android.app.*
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -26,7 +28,7 @@ import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.screens.InboxRow
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.JsonNull
 
 @androidx.annotation.RequiresApi(33)
 internal fun requestDalappTile(context: Context) {
@@ -68,17 +70,17 @@ internal fun PickDestination(rows: List<InboxRow>, close: () -> Unit, pick: (Inb
 private val Context.app get() = applicationContext as DalappApplication
 private val Context.manager get() = AppWidgetManager.getInstance(this)
 private const val ID = AppWidgetManager.EXTRA_APPWIDGET_ID
-private val actions = mapOf("open" to R.string.system_shortcut_widget_compose,
-    "camera" to R.string.system_shortcut_widget_camera, "voice" to R.string.system_shortcut_widget_voice)
+private val actions = mapOf(WireWidgetAction.Open to R.string.system_shortcut_widget_compose,
+    WireWidgetAction.Camera to R.string.system_shortcut_widget_camera, WireWidgetAction.Voice to R.string.system_shortcut_widget_voice)
 
-internal suspend fun AndroidResident.recipients() = read { Json.decodeFromJsonElement<List<InboxRow>>(command("inbox")) }
+internal suspend fun AndroidResident.recipients() = read { InboxRow.local(command(Command.Inbox)) }
 private suspend fun Context.widget(id: Int) = app.resident.read {
-    command("phone_widget") { put("id", id) } as? JsonObject
+    command(Command.PhoneWidget(id)).takeUnless { it == JsonNull }?.let(WirePhoneWidget::read)
 }
 
 private suspend fun Context.render(id: Int, rows: List<InboxRow>) {
     val setting = widget(id)
-    val row = rows.find { it.key == setting?.string("address") }
+    val row = rows.find { it.key == setting?.address }
     val configure = Intent(this, DalappWidgetConfiguration::class.java)
         .setAction(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).putExtra(ID, id)
     val launch = Intent(this, WidgetOpen::class.java).putExtra(ID, id)
@@ -86,7 +88,7 @@ private suspend fun Context.render(id: Int, rows: List<InboxRow>) {
     val views = RemoteViews(packageName, R.layout.system_shortcut_widget)
     views.setTextViewText(R.id.system_widget_title, row?.name ?: getString(R.string.system_shortcut_widget))
     views.setTextViewText(R.id.system_widget_subtitle,
-        getString(if (row == null) R.string.system_shortcut_target_removed else actions.getValue(checkNotNull(setting).string("action"))))
+        getString(if (row == null) R.string.system_shortcut_target_removed else actions.getValue(checkNotNull(setting).action)))
     views.setOnClickPendingIntent(R.id.system_widget_open, PendingIntent.getActivity(this, id, launch, flags))
     views.setOnClickPendingIntent(R.id.system_widget_configure, PendingIntent.getActivity(this, id, configure, flags))
     manager.updateAppWidget(id, views)
@@ -106,7 +108,7 @@ class DalappShortcutWidget : AppWidgetProvider() {
         for (id in ids) context.render(id, rows)
     }
     override fun onDeleted(context: Context, ids: IntArray) = respond(context) {
-        context.app.resident.change { command("delete_widgets") { putJsonArray("ids") { ids.forEach { add(it) } } } }
+        context.app.resident.change { command(Command.DeleteWidgets(ids.toList())) }
     }
 }
 
@@ -122,7 +124,7 @@ class WidgetOpen : ComponentActivity() {
                 val saved = if (id > 0 && manager.getAppWidgetInfo(id)?.provider == provider) widget(id) else null
                 if (saved == null || !assistantDeviceUnlocked(this@WidgetOpen)) {
                     Toast.makeText(this@WidgetOpen, R.string.system_shortcut_target_removed, Toast.LENGTH_SHORT).show()
-                } else showInApp(PhoneEntry(target = saved.string("address"), capture = saved.string("action").takeUnless { it == "open" }))
+                } else showInApp(PhoneEntry(target = saved.address, capture = saved.action.takeUnless { it == WireWidgetAction.Open }?.key))
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { Toast.makeText(this@WidgetOpen, R.string.quick_assistant_open_failed, Toast.LENGTH_LONG).show() }
             finally { finish() }
@@ -156,17 +158,14 @@ class DalappWidgetConfiguration : ComponentActivity() {
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(stringResource(R.string.system_shortcut_widget_action))
-                        actions.filterKeys { !selected.group || it == "open" }.forEach { (action, label) ->
+                        actions.filterKeys { !selected.group || it == WireWidgetAction.Open }.forEach { (action, label) ->
                             TextButton(enabled = !saving, onClick = {
                                 saving = true
                                 lifecycleScope.launch {
                                     try {
                                         check(manager.getAppWidgetInfo(id)?.provider == provider)
                                         app.resident.change {
-                                            command("phone_widget") {
-                                                put("id", id)
-                                                putJsonArray("edit") { add(selected.key); add(action) }
-                                            }
+                                            command(Command.PhoneWidget(id, selected.key to action))
                                         }
                                         render(id, list)
                                         setResult(RESULT_OK, Intent().putExtra(ID, id))

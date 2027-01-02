@@ -19,8 +19,6 @@ NATIVE = BASE.parent
 TARGETS = {arch: target.triple for arch, target in r.TARGETS.items()}
 MAX_INPUT = 64 * 1024 * 1024
 READY = "ready"
-INSTALLER = ("hostctl.py", "layout.py", "release.py", "linux_runtime.py", "user_service.py",
-             "dalapp-host.service.in", "family.py", "owner_archive.py", "README.md")
 RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
@@ -87,13 +85,13 @@ def snapshot_source(destination):
         for directory in ("examples", "tests", "benches"):
             if (child / directory).is_dir():
                 inputs.extend(file for file in tree_files(child / directory) if file.suffix == ".rs")
-    # Compile-time inputs outside member src/: the SSH manager embedded in
-    # the phone and Probe's synthetic example.
-    inputs.extend(NATIVE / "distribution" / name for name in (*INSTALLER, "phone.py", "phone_switch.py", "root_bridge.py")
-                  if name != "README.md")
+    inputs.append(BASE / "dalapp-host.service.in")
     inputs.append(NATIVE / "probe/fixtures/week.json")
     fingerprint = copy_inputs(NATIVE, destination, inputs)
-    return {"source_tree_sha256": fingerprint, "cargo_lock_sha256": r.digest((destination / "Cargo.lock").read_bytes())}
+    desktop = NATIVE.parent / "web" / "dist"
+    frontend = copy_inputs(desktop, destination.parent / "web" / "dist", tree_files(desktop))
+    return {"source_tree_sha256": fingerprint, "web_dist_sha256": frontend,
+            "cargo_lock_sha256": r.digest((destination / "Cargo.lock").read_bytes())}
 
 
 def snapshot_vendor(origin, destination):
@@ -224,7 +222,7 @@ def rebuild(run, vendor, tool_bin, native_only):
 def combine(source):
     """Join only this checkout's byte-identical, native GNU builds."""
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="dalapp-linux-inputs-") as folder:
-        expected = snapshot_source(Path(folder))
+        expected = snapshot_source(Path(folder) / "source")
     return verified_pair(source, expected)
 
 
@@ -272,10 +270,7 @@ def build(name, vendor, tool_bin, *, native_only=False, assemble=None):
         else:
             pin = staged_apk(pending, products)
             audit["manifest_sha256"] = pin
-            manager = pending / "manager"
-            manager.mkdir(mode=0o700)
-            for entry in INSTALLER:
-                exclusive(manager / entry, r.read_file(BASE / entry, MAX_INPUT))
+            exclusive(pending / "README.md", r.read_file(BASE / "README.md", MAX_INPUT))
         exclusive(pending / "build.json", r.canonical(audit))
         # The run was exclusively reserved above. No consumer path exists before this
         # same-filesystem rename, and no cleanup runs after this publication point.

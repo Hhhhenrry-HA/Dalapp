@@ -1090,7 +1090,7 @@ fn private_media_reply_supports_chunked_inspection_and_hash_pinned_approval()
     let media = inspected["private_media"].clone();
     assert_eq!(media["parts"].as_array().unwrap().len(), 2);
     assert_eq!(media["parts"][1]["kind"], "image");
-    assert_eq!(media["parts"][1]["path"], "plot.png");
+    assert_eq!(media["parts"][1]["file"]["path"], "plot.png");
     let parts_sha = media["parts_sha256"].as_str().unwrap().to_owned();
 
     // Verify original PNG bytes directly via chunk reader before approving.
@@ -1545,13 +1545,20 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
         .unwrap()
         .clone();
     assert_eq!(perms.len(), 3);
-    assert_eq!(perms[0]["item"]["name"], "AppRW");
-    assert_eq!(perms[0]["access"], "write");
-    assert_eq!(perms[1]["item"]["name"], "DocsRO");
-    assert_eq!(perms[1]["access"], "read");
-    let alice_space = &perms[2]["item"];
-    assert_eq!(alice_space["owner"], av["assistant"]);
-    assert_eq!(perms[2]["access"], "write");
+    assert_eq!(perms[0]["name"], "AppRW");
+    assert_eq!(perms[0]["writable"], true);
+    assert_eq!(perms[1]["name"], "DocsRO");
+    assert_eq!(perms[1]["writable"], false);
+    assert_eq!(perms[1]["shared"], true);
+    let alice_space = &perms[2]["space"];
+    assert_eq!(alice_space["target"], av);
+    assert_eq!(perms[2]["shared"], false);
+    assert_eq!(perms[2]["writable"], true);
+    let destinations = || call(
+        &resident,
+        json!({"action":"project_permissions","target":av,"destination":true}),
+    )["ok"].clone();
+    assert_eq!(destinations(), json!([perms[0], perms[2]]));
 
     // Grant DocsRO write to Bob (shared project!) and downgrade AppRW to read for Alice.
     let p_ro_id = p_ro["id"].as_str().unwrap().to_owned();
@@ -1571,17 +1578,19 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
         .unwrap()
         .clone();
     assert_eq!(bob_perms.len(), 2);
-    assert_eq!(bob_perms[0]["item"]["id"], p_ro_id);
-    assert_eq!(bob_perms[0]["access"], "write");
-    assert_eq!(bob_perms[1]["item"]["owner"], bv["assistant"]);
-    assert_ne!(bob_perms[1]["item"]["id"], alice_space["id"]);
-    assert_eq!(bob_perms[1]["access"], "write");
+    assert_eq!(bob_perms[0]["space"]["project"], p_ro_id);
+    assert_eq!(bob_perms[0]["space"]["target"], bv);
+    assert_eq!(bob_perms[0]["writable"], true);
+    assert_eq!(bob_perms[1]["space"]["target"], bv);
+    assert_eq!(bob_perms[1]["shared"], false);
+    assert_ne!(bob_perms[1]["space"]["project"], alice_space["project"]);
+    assert_eq!(bob_perms[1]["writable"], true);
     // With every project read-only there must be no write tool, including
     // for the private workspace assigned at creation.
     assert!(
         call(
             &resident,
-            json!({"action":"set_project_access","target":av,"project":alice_space["id"],"access":"read"})
+            json!({"action":"set_project_access","target":av,"project":alice_space["project"],"access":"read"})
         )["ok"]
             .is_number()
     );
@@ -1600,7 +1609,9 @@ fn skill_activation_history_search_and_per_project_permissions_work_end_to_end()
         .unwrap()
         .clone();
     assert_eq!(alice_after.len(), perms.len());
-    assert!(alice_after.iter().all(|row| row["access"] == "read"));
+    assert!(alice_after.iter().all(|row| row["writable"] == false));
+    assert_eq!(destinations(), json!([]));
+    assert_ne!(alice_after[2]["space"]["epoch"], alice_space["epoch"]);
 
     // Run 1: Bob seeds secret; Run 2: Alice seeds decision; Run 3: Alice activates skill + searches history.
     let mb = call(&resident, json!({"action":"models","target":bv}))["ok"].clone();

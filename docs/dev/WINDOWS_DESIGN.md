@@ -1,10 +1,10 @@
-# Dalapp Windows 设计与实施计划
+# Dalapp Windows 桌面端
 
-2026-12-26 · 本页保留 Windows 用户旅程、界面和验收基线。下列 JVM 模块、系统层清单和[五步施工顺序](#施工顺序)记录首版实现，不是下一版的技术选型或施工授权。新设计见[终态架构](ARCHITECTURE.md#终态架构)，改造次序见[全产品施工计划](IMPLEMENTATION_PLAN.md)，产品阶段见[蓝图](BLUEPRINT.md#产品路线)，实际进度见[交接](STATUS.md#当前交接)。
+本页定义 Windows 用户旅程、界面基线与验收。技术边界见[终态架构](ARCHITECTURE.md#终态架构)，实际进度见[交接](STATUS.md#当前交接)。[原版 Windows 设计](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/docs/dev/WINDOWS_DESIGN.md)仅供历史对照。
 
-**Windows 就是又一台 VPS，只是系统换成了 Windows。** 电脑上运行的是同一套宿主程序：[ServerEngine](../../server/src/main/kotlin/com/henry/dalapp/server/ServerEngine.kt)、[AssistantLane](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt)、[ServerTurn](../../server/src/main/kotlin/com/henry/dalapp/server/ServerTurn.kt)、[ServerStore](../../server/src/main/kotlin/com/henry/dalapp/server/ServerStore.kt)。只把和操作系统打交道的那一层换成 Windows 实现。桌面窗口是客户端，和手机连 VPS 走同一套[宿主接口](../../core/host/src/main/kotlin/com/henry/dalapp/host/HostWire.kt)。
+**Windows 和 Linux VPS 用同一套 [Rust 宿主](../../native/host/src/service.rs)，Windows 窗口和 VPS 网页用同一套 [TypeScript 界面](../../web/src)。** [Tauri 2 外壳](../../native/windows/shell/src/main.rs)负责桌面操作。关掉窗口，助手仍在本机执行；手机只在已获授权的范围内访问。
 
-[整体关系](#整体关系) · [首次使用](#首次使用) · [需要替换的系统层](#需要替换的系统层) · [桌面窗口](#桌面窗口) · [界面基线](#界面基线) · [施工顺序](#施工顺序) · [验收](#验收) · [待定事项](#待定事项)
+[整体关系](#整体关系) · [首次使用](#首次使用) · [系统层](#系统层) · [桌面窗口](#桌面窗口) · [界面基线](#界面基线) · [施工顺序](#施工顺序) · [验收](#验收) · [待定事项](#待定事项)
 
 ## 整体关系
 
@@ -16,14 +16,13 @@
       └─ 桌面窗口：客户端
 ```
 
-- **配置只有一份，是主人的。** 手机编辑，向[自有设备自动同步](DECISIONS.md#230-自有设备与受邀访问分开2026-12-27)，规则与 VPS 相同。电脑保存最后收到的版本，手机熄屏或离线时照常运行；手机下次在线时推送新版本，带版本号，旧版本不能覆盖新版本。电脑上不另存一套配置。
-- **共享记忆**沿用[按设备双向同步](DECISIONS.md#112-按设备双向同步共享记忆2026-12-20)：手机是主库，电脑和 VPS 一样在确认自有配对范围后自动同步，离线修改等手机上线再合并。
-- **助手的东西归助手的家。** 小林的性格、私聊、私有记忆、工作区、任务和审批都在电脑上，见[创建时定家](DECISIONS.md#86-助手创建时定家2026-12-19)。数据归属、准入、提交和重启规则与[服务器上的助手](ARCHITECTURE.md#dalapp-服务器上的助手2026-12-19)完全一致，本页不重复描述。
-- **能力与 VPS 助手相同。** 私有记忆、工作区、命令、审批、定时任务、委托、群聊、压缩和恢复从第一版起都有，因为它们本来就是同一份代码。按[同一份预期](DECISIONS.md#189-用同一份预期验收不同入口2026-12-24)验收，不另列 Windows 能力清单。
+- **配置和共享记忆。** 沿用[管理手机与自有设备的同步规则](BLUEPRINT.md#数据和权限归属)。手机离线时，电脑继续使用最后确认的配置；重连时按修订核对，不能静默覆盖另一端的修改。
+- **助手的东西归助手的家。** 小林的性格、私聊、私有记忆、工作区、任务和审批都在电脑上，见[创建时定家](DECISIONS.md#86-助手创建时定家2026-12-19)。数据归属、准入、提交和重启规则与[服务器上的助手](ARCHITECTURE.md#linuxvps-宿主)完全一致，本页不重复描述。
+- **助手能力按相同条件验收。** 记忆、工作区、命令、审批、定时任务、委托、群聊、压缩和恢复按[同一份预期](DECISIONS.md#189-用同一份预期验收不同入口2026-12-24)核对。系统能力、项目登记和当前权限仍由所在设备决定。
 
 ## 首次使用
 
-用户已有装好 Dalapp 的手机和可用的模型服务，在一台 Windows 电脑上新建小林。
+以下是验收旅程。用户已有装好 Dalapp 的手机和可用的模型服务，在一台 Windows 电脑上新建小林。
 
 | 时刻 | 用户看到什么、做什么 | 成功反馈和失败去向 |
 |---|---|---|
@@ -34,26 +33,24 @@
 | 第一次干活 | 在电脑窗口把一份记录拖进小林的私聊，请他整理周报。 | 小林在自己的工作区处理副本，交回可打开的成品；从原消息打开成品，接着说「把第一段改短」能继续改。手机上看到同一条私聊。 |
 | 离开 | 关掉窗口，手机熄屏。 | 小林照常工作，定时任务照常执行。之后从手机或电脑打开，看到同一结果，不重发、不重做。 |
 
-## 需要替换的系统层
+## 系统层
 
-[宿主系统层](ARCHITECTURE.md#windows-目标结构)只替换操作系统相关部分。Windows 实现入口：[进程与本地接口](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsEndpoint.kt)、[私有目录](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsStorage.kt)、[密钥](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsProviderKey.kt)、[工作区](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsWorkspaceAccess.kt)、[命令](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsShell.kt)和[环境检查](../../server/src/main/kotlin/com/henry/dalapp/server/WindowsRuntimeTool.kt)。下表列要求，不是通过记录。
+[Windows 入口](ARCHITECTURE.md#windows-桌面端)只负责系统差异。同一套[运行循环](../../native/kernel/src/chat/runner.rs)、[常驻执行器](../../native/resident/src/pump.rs)和[存储](../../native/kernel/src/home.rs)为两端服务。
 
-| 能力 | 现在的 Linux 实现 | Windows 要做到 |
+| 能力 | 代码入口 | 实机验收要求 |
 |---|---|---|
-| 执行命令 | [命令与环境检查装配](../../server/src/main/kotlin/com/henry/dalapp/server/ServerCommands.kt)；[`/bin/sh` 和进程组](../../server/src/main/kotlin/com/henry/dalapp/server/ServerShell.kt#L58-L69)；[运行环境检查](../../server/src/main/kotlin/com/henry/dalapp/server/LinuxRuntimeTool.kt#L15-L39) | PowerShell 执行，连同子进程一起停止并核实结果；运行环境检查报告 Windows 上的解释器和库 |
-| 私有目录与操作回执 | [POSIX 权限、排他创建、原子替换与目录同步](../../server/src/main/kotlin/com/henry/dalapp/server/LinuxStorage.kt) | 只允许当前 Windows 用户访问；中断后可核对已发布的文件，不重复导入 |
-| 凭据保护 | [密钥文件靠 POSIX 权限](../../server/src/main/kotlin/com/henry/dalapp/server/LinuxProviderKey.kt)，[数据库密文格式共用](../../server/src/main/kotlin/com/henry/dalapp/server/ProviderVault.kt) | 用当前用户范围的系统保护机制，读不出时停止运行，不退回明文 |
-| 工作区安全 | [SecureDirectoryStream 与链接计数](../../server/src/main/kotlin/com/henry/dalapp/server/WorkspaceAccess.kt)；[交付前链接检查](../../core/environment/src/main/kotlin/com/henry/dalapp/env/FileSpace.kt#L154-L157) | 识别目录联接、重解析点和硬链接，被替换的对象不能越出工作区 |
-| 进程与本地接口 | [数据目录、单实例锁与 Unix 套接字](../../server/src/main/kotlin/com/henry/dalapp/server/LinuxEndpoint.kt) | 单实例运行；本地接口只允许当前用户连接 |
-| 助手知道自己住在哪 | [平台选择住处](../../server/src/main/kotlin/com/henry/dalapp/server/ServerPlatform.kt#L26-L42)；[宿主区分 Linux 与 Windows](../../core/runtime/src/main/kotlin/com/henry/dalapp/agent/DalappPrompts.kt#L44-L50) | 小林知道自己住在主人的 Windows 电脑上 |
-| 安装与手机接入 | [手机经 SSH 检查和部署，只支持 Linux](../../core/environment/src/main/kotlin/com/henry/dalapp/env/DalappSshHost.kt#L353)；[打包 Linux 版 RPC 桥](../../server/build.gradle.kts#L24-L46) | 电脑上由用户自行安装，手机按[决策 #205](DECISIONS.md#205-手机扫码连接-windows2026-12-26)扫码直连，沿用[同一套宿主接口](ARCHITECTURE.md#windows-目标结构) |
-
-不复制宿主代码，不在 Windows 上重写 Agent 循环、存储或审批。以后修一个记忆或审批问题只改一处，VPS 和电脑一起生效。
+| 命令与停止 | [已登记命令](../../native/host/src/commands.rs)、[进程树](../../native/host/src/process/windows.rs) | 授权仅适用于本次登记的项目、程序和目录；停止后核对所有子进程。 |
+| 私有目录与本机接口 | [本地端点](../../native/host/src/local/windows.rs)、[访问控制](../../native/host/src/local/windows/security.rs)、[桌面管道](../../native/host/src/local/desktop/mod.rs) | 每家一个写者；仅当前用户能接入。身份不符时拒绝交接，禁止新建空家掩盖失败。 |
+| 凭据保护 | [Windows 服务连接](../../native/host/src/connections/windows.rs)、[凭据库](../../native/host/src/vault.rs) | 由当前用户的系统能力保护。密钥不可读时阻止该调用，不退回明文。 |
+| 工作区 | [项目文件](../../native/host/src/workspace/windows.rs)、[交换副本](../../native/host/src/workspace/owner.rs) | 识别目录联接、重解析点和硬链接，审批后文件被替换也不能越界。 |
+| 页面和窗口 | [共享前端](../../web/src/app.ts)、[桌面适配](../../web/src/desktop.ts)、[协议入口](../../native/windows/shell/src/protocol.rs) | 展示受信版本的页面，外部导航不能获得桌面桥。 |
+| 安装与更新 | [打包脚本](../../native/windows/package.ps1)、[MSI](../../native/windows/Desktop.wxs)、[更新器](../../native/windows/shell/src/update/mod.rs) | 按当前用户安装，升级、重开、卸载后都能核对原资料；不让安装失败破坏已保存的数据。 |
+| 手机接入 | [电脑配对](../../native/host/src/local/desktop/pairing/mod.rs)、[手机直连](../../native/mobile/src/devices/pc/transport.rs) | 电脑安装后手机扫码；不要求启用电脑 SSH，配对与中继不能扩大助手权限。 |
 
 ## 桌面窗口
 
-- **窗口只是客户端。** 同一位助手的读历史、发送、停止、审批、上传和取件，不因来自桌面而另写业务规则。窗口关闭不影响宿主里的工作。首版示例：[同编号提交时核对原请求](../../server/src/main/kotlin/com/henry/dalapp/server/AssistantLane.kt#L635-L662)。
-- **手机和桌面看到同一结论。** 分页、操作回执与审批对象以宿主为准；当前 JVM 共用代码见[桌面窗口实现](ARCHITECTURE.md#windows-目标结构)。
+- **窗口只是客户端。** 由[外壳](../../native/windows/shell/src/host.rs)完成本机交接；历史、发送、停止、审批、上传、取件和运行回执归原宿主。切换窗口或退出后仍能核对原请求。
+- **手机和桌面看到同一结论。** 分页、操作回执与审批对象以[宿主](../../native/resident/src/api.rs)为准。
 - **窗口和手机同时在线**时，并发由宿主现有的分助手准入、运行编号和审批编号处理，与手机连 VPS 时断线重连的核对相同，不另建状态。本机窗口的访问身份见[决策 #210](DECISIONS.md#210-本机窗口使用当前-windows-用户身份2026-12-26)；第二部手机等邀请制客户端归入[跨设备使用](BLUEPRINT.md#产品路线)，按[多客户端提案](MULTI_CLIENT.md)与 VPS 共用。
 - **窗口不改全局配置。** 模型服务、技能、MCP 等统一由管理手机维护。桌面设置按权限提供本机偏好、项目文件夹、访问与更新；查看已同步服务不等于取得凭据。新建助手走宿主的创建请求。
 
@@ -74,15 +71,7 @@
 
 ## 施工顺序
 
-下面五步记录[Windows 首版落地](BLUEPRINT.md#产品路线)时的依赖顺序。下文的模块、运行环境和构建方式按当时实现理解，不作为新一轮施工步骤。下一版仍用周报验收文件、预览与续改，用[真实工程任务](BLUEPRINT.md#用-dalapp-开发-dalapp)核对项目授权、变更对比、命令输出与多端接续。
-
-| 顺序 | 要解决的问题 | 完成证据 |
-|---|---|---|
-| 1 · 抽出系统层 | 在现有宿主里为[需要替换的系统层](#需要替换的系统层)逐项建立可替换实现，Linux 行为不变。 | VPS 升级后原有助手、历史、配置、任务照常；现有服务器测试和[两端对照样本](ASSISTANT_PARITY.md#回归入口与验收缺口)通过。 |
-| 2 · Windows 实现 | 逐项写 Windows 实现。 | 同一组服务器测试在 Windows 上通过；另补 Windows 才有的风险：目录联接、硬链接、PowerShell 子进程停止。 |
-| 3 · 安装与运行 | 带运行环境的安装包、登录后自动运行、单实例、用户数据与安装目录分开。 | 在干净的 Windows 用户环境安装、重启、登录，宿主在没有窗口时运行；第二次启动不产生第二个写入者。 |
-| 4 · 手机接入 | 先接通电脑的配对页和手机[扫码入口](MOBILE_UX.md#局域网设备连接)，再走既有配置下发、共享记忆同步、建助手和聊天流程。 | 不启用 Windows SSH 也能完成[首次配对](#首次使用)。重启后自动重连，手机继续使用原有设备管理和聊天页面。 |
-| 5 · 桌面窗口 | 抽出共用客户端规则，按界面基线做窗口、托盘、私聊、拖入文件、预览。 | 窗口和手机看到同一条私聊，两端同时操作时只生效一次。 |
+按[现行交付顺序](IMPLEMENTATION_PLAN.md#现行交付顺序)先核对已有资料、身份和升级边界，再检查本机宿主、同版页面、窗口与安装包，最后实走[周报与续改](BLUEPRINT.md#windows-专项)和[真实工程任务](BLUEPRINT.md#用-dalapp-开发-dalapp)。历史分步验收见[原计划](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/docs/dev/WINDOWS_DESIGN.md#施工顺序)。
 
 ## 验收
 
@@ -90,7 +79,7 @@
 
 | 编号 | 实际操作 | 判定 |
 |---|---|---|
-| W01 Linux 不回归 | 把现有 VPS 升级到抽出系统层后的版本。 | 设备编号、配对、助手、历史、任务和配置不变，行为与升级前一致。 |
+| W01 Linux 不回归 | 把现有 VPS 升级到与电脑配套的版本。 | 设备编号、配对、助手、历史、任务和配置不变，行为与升级前一致。 |
 | W02 安装 | 在没有开发环境的 Windows 用户环境安装，重启后登录，再手动启动一次。 | 宿主自动运行，不要求另装 Java、解释器或开发工具；只有一个写入者。 |
 | W03a 扫码与重连 | 在未开启 SSH 的电脑上显示二维码，用手机扫码。分别在登记回执丢失、两端重启后重连。 | 无需手填地址、安装证书或重复配对；只有一条已确认的设备记录。 |
 | W03b 身份核对 | 分别尝试未扫码先登记、用失效或已用过的码登记另一台手机、让另一台电脑占用原地址。 | 拒绝未获准的登记。电脑身份不符时，手机不发送配对码、令牌或配置，不覆盖原设备。 |
@@ -100,7 +89,7 @@
 | W06 窗口与手机 | 两端同时发送、相反审批；关掉窗口后从手机继续。 | 只接单一次，审批只生效一次；窗口关闭不影响运行。 |
 | W07 中断 | 运行中结束宿主进程、断电后重启。 | 活动运行标为中断，不重放模型请求、工具或审批。 |
 | W08 文件边界 | 在工作区里放目录联接、符号链接、硬链接，并在审批后替换目标。 | 不能越出工作区；无法核实时中断并说明。 |
-| W09 更新 | 装 v0.0.35 后等下一个正式版发布，点窗口左下角「更新到 …」（或「设置 → 版本 → 检查更新」）。 | 下载、安装后窗口自动重开，版本号变为新版；好友、私聊、配对和设置不变，只有一个宿主在运行。断网时提示稍后再试，宿主照常。 |
+| W09 更新 | 用上一正式版从「版本与更新」检查、下载并确认安装新版。 | 下载、安装后窗口自动重开，版本号变为新版；好友、私聊、配对和设置不变，只有一个宿主在运行。断网时提示稍后再试，宿主照常。 |
 
 **跨设备使用与开发验收**（第二、三阶段，集中实测时用）。前置：电脑、手机、一台已配对的 VPS 都装同一批版本；电脑上已有常驻好友小林，审批方式为「先确认」。
 
@@ -115,7 +104,7 @@
 | D01 登记项目 | 电脑「设置 → 项目文件夹」添加 D:\dalapp，核对预填的 Git、Java 位置，授权给小林。 | 列出工具位置；手机「项目文件夹」看到同一登记。 |
 | D02 接单 | 在电脑窗口给小林一个真实小问题和复现步骤。 | 小林先读 AGENTS.md、看 `git status`/`git diff`，说明拟改范围和验证办法；查找不扫进 `build/`。 |
 | D03 改动与审批 | 小林提议改文件时，在窗口审批框和手机审批卡各看一次；拒绝一次并写一句说明。 | 两端都显示红绿对照；拒绝后原文件不变，小林按说明调整。 |
-| D04 构建 | 批准 `.\gradlew.bat` 的一项测试任务，在右栏看输出，中途停止一次再重跑。 | 能看到命令、目录和实时输出；停止后进程树结束，重跑可完成。 |
+| D04 构建 | 按仓库授权，批准一项已登记的安卓 Release 验证任务，在右栏看输出，中途停止一次再重跑。 | 能看到命令、目录和实时输出；停止后进程树结束，重跑可完成。 |
 | D05 换端 | 关掉电脑窗口，在手机打开小林的原私聊批准下一步，切网后回到电脑。 | 手机看到同一运行与待批操作；回电脑先看到原操作结果，未确认的不再执行。 |
 | D06 验收 | 在 Git 里核对最终差异，再提一次修改。 | 修改前可复现、修改后消失；验证证据和未执行的检查分开列出；第二次修改从实际状态继续。 |
 

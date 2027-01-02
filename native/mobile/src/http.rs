@@ -10,8 +10,10 @@ use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JByteArray, JObject, JValue},
 };
+use serde::Deserialize;
 use std::{
     io::{self, BufReader, Read},
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -56,6 +58,38 @@ pub(super) fn web_error(kind: io::ErrorKind) -> Code {
     }
 }
 
+/// Observations from Android, not a decision to permit this address.
+#[derive(Deserialize)]
+pub(crate) struct WebSystem {
+    pub r#type: String,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub port: Option<i32>,
+    #[serde(default)]
+    pub network: Option<i64>,
+    pub vpn: bool,
+    pub registrable: bool,
+    pub addresses: Vec<IpAddr>,
+}
+
+/// Only public HTTP metadata may be returned for an anonymous response.
+#[derive(Deserialize)]
+pub(crate) struct WebMetadata {
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub disposition: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub policies: Vec<String>,
+}
+
 pub(super) struct JavaHttp {
     vm: Arc<JavaVM>,
     channel: GlobalRef,
@@ -78,6 +112,10 @@ impl JavaHttp {
             channel,
             network,
         })
+    }
+
+    pub(crate) fn linux_assets(&self) -> (&JavaVM, &JObject<'static>) {
+        (&self.vm, self.channel.as_obj())
     }
 
     pub(crate) fn ssh(&self) -> dalapp_kernel::Result<(Arc<JavaVM>, GlobalRef)> {
@@ -243,7 +281,7 @@ impl JavaHttp {
         head: bool,
         req: &HttpRequest<'_>,
         selection: (&crate::network::Network, u64),
-    ) -> Bridge<(u16, serde_json::Value, HttpBody)> {
+    ) -> Bridge<(u16, WebMetadata, HttpBody)> {
         let mut issue = Code::Unavailable;
         let (status, stream) = self
             .exchange(
@@ -257,7 +295,7 @@ impl JavaHttp {
         Ok((status, fields, Box::new(BufReader::new(stream))))
     }
 
-    pub(crate) fn web_system(&self, url: &str) -> Bridge<serde_json::Value> {
+    pub(crate) fn web_system(&self, url: &str) -> Bridge<WebSystem> {
         let mut env = self.vm.attach_current_thread().map_err(|_| Code::Storage)?;
         let metadata = env.with_local_frame(5, |env| -> jni::errors::Result<Vec<u8>> {
             let input = env.byte_array_from_slice(url.as_bytes())?;
@@ -278,11 +316,15 @@ impl JavaHttp {
         serde_json::from_slice(&metadata.map_err(|_| Code::Unavailable)?).map_err(|_| Code::Content)
     }
 
-    pub(crate) fn device_addresses(&self) -> Bridge<serde_json::Value> {
+    pub(crate) fn device_addresses(&self) -> Bridge<Vec<IpAddr>> {
         self.metadata(self.channel.as_obj(), "deviceAddresses")
     }
 
-    fn metadata(&self, source: &JObject, method: &str) -> Bridge<serde_json::Value> {
+    fn metadata<T: serde::de::DeserializeOwned>(
+        &self,
+        source: &JObject,
+        method: &str,
+    ) -> Bridge<T> {
         let mut env = self.vm.attach_current_thread().map_err(|_| Code::Storage)?;
         let metadata = env.with_local_frame(4, |env| -> jni::errors::Result<Vec<u8>> {
             let raw = env.call_method(source, method, "()[B", &[])?.l()?;

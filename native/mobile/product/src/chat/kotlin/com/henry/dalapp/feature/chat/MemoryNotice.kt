@@ -14,8 +14,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.mobile.*
-import com.henry.dalapp.storage.WorkHead
 import com.henry.dalapp.ui.components.SourceLinks
 import java.text.DateFormat
 import java.util.Date
@@ -23,15 +23,15 @@ import kotlinx.coroutines.*
 
 @Composable
 private fun MemoryChangeView(
-    book: AutomaticMemories, row: MemoryChange, chat: LocalChat, back: () -> Unit,
-    jump: (WorkHead?, ChatLocation) -> Unit, busy: (Boolean) -> Unit, removed: () -> Unit,
+    book: AutomaticMemories, row: WireMemoryChange, chat: LocalChat, back: () -> Unit,
+    jump: (WireWorkHead?, ChatLocation) -> Unit, busy: (Boolean) -> Unit, removed: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var ask by remember { mutableStateOf(false) }
     var waiting by remember { mutableStateOf(false) }
     var sourceMissing by remember { mutableStateOf(false) }
     var failure by remember { mutableIntStateOf(0) }
-    var detail by remember { mutableStateOf<MemoryDiff?>(null) }
+    var detail by remember { mutableStateOf<WireMemoryChangeDetail?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     fun fail(e: Exception) {
         failure = when (e.bindingCode()) {
@@ -86,7 +86,7 @@ private fun MemoryChangeView(
                     Text(data.source)
                 }
             }
-            SourceLinks(data.after, data.location.seq, enabled = !waiting) { seq ->
+            SourceLinks(data.after, data.from, enabled = !waiting) { seq ->
                 perform(source = true) {
                     val origin = chat.resident.journalLocation(seq)
                     if (origin.owner == chat.owner) jump(origin.work, origin.position)
@@ -125,13 +125,13 @@ private fun MemoryChangeView(
 }
 
 @Composable
-private fun MemoryChange.label(): String {
+private fun WireMemoryChange.label(): String {
     val title = stringResource(if (created) R.string.memory_created_path else R.string.memory_updated_path, path)
     return if (shared) stringResource(R.string.memory_shared_change, title) else title
 }
 
 @Composable
-private fun MemoryChanges.summary(): String {
+private fun WireMemoryChanges.summary(): String {
     val names = entries.take(2).map { it.label() }
     val total = counts.created + counts.updated
     return buildList {
@@ -144,10 +144,10 @@ private fun MemoryChanges.summary(): String {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MemoryNotice(chat: LocalChat, revision: Long, source: (WorkHead?, ChatLocation) -> Unit) {
+internal fun MemoryNotice(chat: LocalChat, revision: Long, source: (WireWorkHead?, ChatLocation) -> Unit) {
     val book = remember(chat) { AutomaticMemories(chat.resident, chat.owner) }
     val scope = rememberCoroutineScope()
-    var recent by remember(book) { mutableStateOf<MemoryChanges?>(null) }
+    var recent by remember(book) { mutableStateOf<WireMemoryChanges?>(null) }
     var visible by remember(book) { mutableStateOf(false) }
     var failed by remember(book) { mutableStateOf(false) }
     var retry by remember(book) { mutableIntStateOf(0) }
@@ -174,7 +174,7 @@ internal fun MemoryNotice(chat: LocalChat, revision: Long, source: (WorkHead?, C
     if (visible) {
         var entries by remember { mutableStateOf(page.entries) }
         var next by remember { mutableStateOf(page.next) }
-        var selected by remember { mutableStateOf<MemoryChange?>(null) }
+        var selected by remember { mutableStateOf<WireMemoryChange?>(null) }
         var loading by remember { mutableStateOf(false) }
         var loadFailed by remember { mutableStateOf(false) }
         var undoing by remember { mutableStateOf(false) }

@@ -4,6 +4,7 @@ mod input;
 mod novel;
 mod output;
 mod routes;
+pub use choices::{AddressHint, DrawingControls, FixedSampling, WorkflowNode};
 use dalapp_kernel::{Error, Result};
 pub use input::Upload;
 pub use routes::image_route;

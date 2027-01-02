@@ -1,6 +1,11 @@
 package com.henry.dalapp.mobile
 
 import com.henry.dalapp.DalappApplication
+import com.henry.dalapp.contract.resident.WireNetworkAction
+import com.henry.dalapp.contract.resident.WireNetworkRequest
+import com.henry.dalapp.contract.resident.WireReleaseOffer
+import com.henry.dalapp.contract.resident.WireReleaseRoute
+import com.henry.dalapp.contract.resident.WireReleaseSelection
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
@@ -13,14 +18,16 @@ import androidx.core.content.pm.PackageInfoCompat
 import com.henry.dalapp.R
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.*
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 internal data class UpdateStatus(
-    val offer: JsonObject? = null, val checking: Boolean = false, val loading: Boolean = false,
+    val offer: WireReleaseOffer? = null, val checking: Boolean = false, val loading: Boolean = false,
     val percent: Int? = null, val ready: Boolean = false, val notice: Boolean = false,
     val issue: Int? = null, val http: Int? = null, val current: Boolean = false,
 )
@@ -36,8 +43,8 @@ internal class AndroidUpdates(private val app: DalappApplication) {
             .readTimeout(45, TimeUnit.SECONDS).build(), app)
     }
     private suspend fun <T> routed(action: suspend (OkHttpClient) -> T): T {
-        val selection = app.resident.network(buildJsonObject { put("action", "release_route") })
-        return transport.releaseClient(selection.getValue("route").jsonPrimitive.contentOrNull, action)
+        val route = WireReleaseRoute.read(app.resident.network(WireNetworkRequest(0uL, false, WireNetworkAction.ReleaseRoute)))
+        return transport.releaseClient(route.route, action)
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs by lazy { app.getSharedPreferences("release-notice", 0) }
@@ -45,16 +52,24 @@ internal class AndroidUpdates(private val app: DalappApplication) {
     private val staged get() = File(folder, "available.apk")
     private val partial get() = File(folder, "downloading.apk")
     private var active: Job? = null
+    // A cancelled download still owns its call and temporary file until cleanup completes.
+    private val busy get() = active?.isCompleted == false
     @Volatile private var downloadCall: Call? = null
     val state = MutableStateFlow(UpdateStatus())
     private var last = 0L
 
     private fun resolve(location: String, baseline: String? = null) = try {
-        Json.parseToJsonElement(NativeBinding.releaseInfo(
+        WireReleaseSelection.read(Json.parseToJsonElement(NativeBinding.releaseInfo(
             (baseline ?: checkNotNull(installed.versionName)).encodeToByteArray(), location.encodeToByteArray()
-        ).decodeToString()).jsonObject
+        ).decodeToString()))
     } catch (invalid: IllegalStateException) {
         throw IOException(invalid)
+    }
+
+    private fun offer(location: String, baseline: String? = null): WireReleaseOffer? = when (val result = resolve(location, baseline)) {
+        is WireReleaseSelection.Available -> result.offer
+        WireReleaseSelection.Current -> null
+        is WireReleaseSelection.Sources -> throw IOException()
     }
 
     private class Status(val status: Int) : IOException()
@@ -62,21 +77,21 @@ internal class AndroidUpdates(private val app: DalappApplication) {
     private fun request(url: String) = Request.Builder().url(url).header("Cache-Control", "no-cache")
         .header("User-Agent", "Dalapp-Android/" + installed.versionName).build()
 
-    private fun latest(client: OkHttpClient, baseline: String?): JsonObject {
-        val sources = resolve("")
+    private fun latest(client: OkHttpClient, baseline: String?): WireReleaseOffer? {
+        val sources = resolve("") as? WireReleaseSelection.Sources ?: throw IOException()
         try {
             client.newBuilder().followRedirects(false).callTimeout(15, TimeUnit.SECONDS).build()
-                .newCall(request(sources.getValue("latest").jsonPrimitive.content)).execute().use {
+                .newCall(request(sources.latest)).execute().use {
                     if (!it.isRedirect) throw Status(it.code)
                     val location = it.request.url.resolve(it.header("Location") ?: throw IOException())
                         ?: throw IOException()
-                    return resolve(location.toString(), baseline)
+                    return offer(location.toString(), baseline)
                 }
         } catch (_: IOException) {
             client.newBuilder().callTimeout(15, TimeUnit.SECONDS).build()
-                .newCall(request(sources.getValue("api").jsonPrimitive.content)).execute().use {
+                .newCall(request(sources.api)).execute().use {
                 if (!it.isSuccessful) throw Status(it.code)
-                return resolve(Json.parseToJsonElement(it.body.string()).jsonObject.getValue("tag_name").jsonPrimitive.content, baseline)
+                return offer(Json.parseToJsonElement(it.body.string()).jsonObject.getValue("tag_name").jsonPrimitive.content, baseline)
             }
         }
     }
@@ -94,15 +109,15 @@ internal class AndroidUpdates(private val app: DalappApplication) {
 
     fun check(automatic: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!enabled || active?.isActive == true || automatic && now - last in 0L until 6 * 3600_000L) return
+        if (!enabled || busy || automatic && now - last in 0L until 6 * 3600_000L) return
         state.value = state.value.copy(checking = true, issue = null, http = null, current = false)
         active = scope.launch {
-            var saved: JsonObject? = null
+            var saved: WireReleaseOffer? = null
             try {
                 saved = withContext(Dispatchers.IO) {
                     val tmp = partial
                     if (tmp.exists() && !tmp.delete()) throw IOException()
-                    val local = verified(staged)?.versionName?.let { resolve("v$it") }?.takeIf { "version" in it }
+                    val local = verified(staged)?.versionName?.let { offer("v$it") }
                     if (staged.exists() && local == null && !staged.delete()) throw IOException()
                     local
                 }
@@ -116,13 +131,13 @@ internal class AndroidUpdates(private val app: DalappApplication) {
                     return@launch
                 }
                 last = now
-                val baseline = saved?.getValue("version")?.jsonPrimitive?.content
+                val baseline = saved?.version
                 val newer = withContext(Dispatchers.IO) { routed { latest(it, baseline) } }
-                val ready = "version" !in newer && saved != null
-                val release = if (ready) checkNotNull(saved) else newer
-                val version = release["version"]?.jsonPrimitive?.content
+                val ready = newer == null && saved != null
+                val release = newer ?: saved
+                val version = release?.version
                 val show = automatic && version != null && version != prefs.getString("shown", null)
-                state.value = UpdateStatus(offer = release.takeIf { version != null }, ready = ready,
+                state.value = UpdateStatus(offer = release, ready = ready,
                     current = version == null, notice = show)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -133,7 +148,7 @@ internal class AndroidUpdates(private val app: DalappApplication) {
     }
 
     fun dismiss() {
-        state.value.offer?.let { prefs.edit().putString("shown", it.getValue("version").jsonPrimitive.content).apply() }
+        state.value.offer?.let { prefs.edit().putString("shown", it.version).apply() }
         state.value = state.value.copy(notice = false)
     }
 
@@ -144,7 +159,7 @@ internal class AndroidUpdates(private val app: DalappApplication) {
     }
 
     fun remove() {
-        if (!state.value.ready || active?.isActive == true) return
+        if (!state.value.ready || busy) return
         active = scope.launch {
             val removed = withContext(Dispatchers.IO) { !staged.exists() || staged.delete() }
             state.value = if (removed) state.value.copy(ready = false, issue = null, http = null)
@@ -154,7 +169,7 @@ internal class AndroidUpdates(private val app: DalappApplication) {
 
     fun download() {
         val release = state.value.offer ?: return
-        if (active?.isActive == true || state.value.ready) return
+        if (busy || state.value.ready) return
         state.value = state.value.copy(loading = true, percent = null, issue = null, http = null)
         active = scope.launch {
             val tmp = partial
@@ -162,7 +177,7 @@ internal class AndroidUpdates(private val app: DalappApplication) {
                 withContext(Dispatchers.IO) {
                     if (!folder.isDirectory && !folder.mkdirs()) throw IOException()
                     routed { client ->
-                        val call = client.newCall(request(release.getValue("asset").jsonPrimitive.content))
+                        val call = client.newCall(request(release.asset))
                         downloadCall = call
                         ensureActive()
                         call.execute().use { response ->
@@ -193,7 +208,7 @@ internal class AndroidUpdates(private val app: DalappApplication) {
                             if (total >= 0 && total != bytes) throw IOException()
                         }
                     }
-                    if (verified(tmp, release.getValue("version").jsonPrimitive.content) == null) throw InvalidPackage()
+                    if (verified(tmp, release.version) == null) throw InvalidPackage()
                     ensureActive()
                     if (!tmp.renameTo(staged)) throw IOException()
                 }
@@ -212,8 +227,8 @@ internal class AndroidUpdates(private val app: DalappApplication) {
     }
 
     fun install() {
-        if (!state.value.ready || active?.isActive == true) return
-        val version = state.value.offer?.getValue("version")?.jsonPrimitive?.content ?: return
+        if (!state.value.ready || busy) return
+        val version = state.value.offer?.version ?: return
         active = scope.launch {
             try {
                 if (withContext(Dispatchers.IO) { verified(staged, version) } == null) throw InvalidPackage()

@@ -10,14 +10,7 @@ pub(super) struct Route {
     #[serde(flatten)]
     endpoint: Endpoint,
 }
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct Endpoint {
-    pub(super) host: String,
-    pub(super) user: String,
-    pub(super) port: u16,
-    pub(super) server: String,
-    pub(super) key: String,
-}
+pub(super) use dalapp_resident::desktop_link::SshEndpoint as Endpoint;
 
 pub(super) fn command(root: &Path, exe: &str) -> Result<Command> {
     let win = PathBuf::from(env::var_os("SystemRoot").ok_or(Error::Missing)?);
@@ -57,56 +50,56 @@ pub(super) fn public_key(root: &Path) -> Result<String> {
     Ok(parts.next().ok_or(Error::Content)?.into())
 }
 
-impl Endpoint {
-    pub(super) fn parse(data: &Value) -> Result<Self> {
-        let v: Self = serde_json::from_value(data.clone()).map_err(|_| Error::Invalid)?;
-        let simple = |s: &str, extra: &str| {
-            !s.is_empty()
-                && s.len() <= 255
-                && !s.starts_with('-')
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
-        };
-        let Some((algorithm, body)) = v.key.split_once(' ') else {
-            return Err(Error::Invalid);
-        };
-        if !hex(&v.server, 32)
-            || v.port == 0
-            || !simple(&v.host, ".:-")
-            || !simple(&v.user, "._-")
-            || !matches!(
-                algorithm,
-                "ssh-ed25519"
-                    | "ssh-rsa"
-                    | "ecdsa-sha2-nistp256"
-                    | "ecdsa-sha2-nistp384"
-                    | "ecdsa-sha2-nistp521"
-            )
-            || body.is_empty()
-            || body.len() > 4096
-            || !body
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c))
-        {
-            return Err(Error::Denied);
-        }
-        Ok(v)
+pub(super) fn validate_endpoint(v: &Endpoint) -> Result<()> {
+    let simple = |s: &str, extra: &str| {
+        !s.is_empty()
+            && s.len() <= 255
+            && !s.starts_with('-')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    let Some((algorithm, body)) = v.key.split_once(' ') else {
+        return Err(Error::Invalid);
+    };
+    if !hex(&v.server, 32)
+        || v.port == 0
+        || !simple(&v.host, ".:-")
+        || !simple(&v.user, "._-")
+        || !matches!(
+            algorithm,
+            "ssh-ed25519"
+                | "ssh-rsa"
+                | "ecdsa-sha2-nistp256"
+                | "ecdsa-sha2-nistp384"
+                | "ecdsa-sha2-nistp521"
+        )
+        || body.is_empty()
+        || body.len() > 4096
+        || !body
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c))
+    {
+        return Err(Error::Denied);
     }
+    Ok(())
 }
 
 impl Route {
     pub(super) fn parse(data: &Value) -> Result<Self> {
-        let listen = data["listen"]
+        data["listen"]
             .as_u64()
             .filter(|n| (49152..=65535).contains(n))
             .ok_or(Error::Denied)?;
-        Ok(Self {
-            listen: listen as u16,
-            endpoint: Endpoint::parse(data)?,
-        })
+        let dalapp_resident::desktop_link::RelaySetup { listen, endpoint } =
+            serde_json::from_value(data.clone()).map_err(|_| Error::Invalid)?;
+        validate_endpoint(&endpoint)?;
+        Ok(Self { listen, endpoint })
     }
-    pub(super) fn view(&self) -> Value {
-        json!({"server":self.endpoint.server,"port":self.listen})
+    pub(super) fn view(&self) -> dalapp_resident::desktop_link::PcRelayView {
+        dalapp_resident::desktop_link::PcRelayView {
+            server: self.endpoint.server.clone(),
+            port: self.listen,
+        }
     }
     fn publish(&self, root: &Path, local: u16, cancel: &dyn Fn() -> bool) -> Result<()> {
         fs::write(root.join(HOSTS), format!("dalapp {}\n", self.endpoint.key))?;

@@ -9,6 +9,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.contract.resident.WireFormerMember
+import com.henry.dalapp.contract.resident.WireGroupInput
+import com.henry.dalapp.contract.resident.WireContactRow
+import com.henry.dalapp.contract.resident.WireRoomBinding
+import com.henry.dalapp.contract.resident.WireRoomReceipt
+import com.henry.dalapp.contract.resident.WireHostRecovery
+import com.henry.dalapp.contract.resident.WireRoomPlan
+import com.henry.dalapp.contract.resident.WireRoomParticipant
+import com.henry.dalapp.contract.resident.WireRoomView
+import com.henry.dalapp.contract.resident.WireServerRow
+import com.henry.dalapp.contract.resident.WirePeerOperation
+import com.henry.dalapp.contract.resident.WireTarget
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.screens.*
@@ -17,52 +29,46 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
-internal data class RoomInvitation(val host: JsonObject, val members: List<JsonObject>)
+internal data class RoomInvitation(val host: WireServerRow, val members: List<WireContactRow>)
 
 /** Window state only. Rust owns membership, delivery receipts and the two journals. */
 internal class GroupPeers(private val devices: DeviceList, private val scope: CoroutineScope) {
     private val local = Vps(devices, null, scope)
     private val gate = Mutex()
-    private var link by mutableStateOf<JsonObject?>(null)
-    private var selected by mutableStateOf<RoomInvitation?>(null)
+    private var link by mutableStateOf<WireRoomBinding?>(null)
+    private var roster by mutableStateOf<List<WireRoomParticipant>?>(null)
     private var server: Vps? = null
     private var lastPost: Long? = null
-    private var failure by mutableStateOf<String?>(null)
-    val needsConfirmation get() = failure == "ROSTER"
+    private var failure by mutableStateOf<HomeFailure?>(null)
+    val needsConfirmation get() = failure?.host?.recovery == WireHostRecovery.ConfirmRoster
     val problem get() = when {
         needsConfirmation -> R.string.remote_members_changed
-        failure != null -> vpsIssue(failure)
+        failure != null -> vpsIssue(failure?.code)
         else -> 0
     }
     var wake by mutableIntStateOf(0)
         private set
-    val linked get() = link?.on("direct") == true
-    val memberCount get() = (link?.get("members") as? JsonArray)?.size ?: 0
-    val waiting get() = link?.on("pending") == true
-    val ongoing get() = linked && when (failure) {
-        null, "busy", "BUSY", "connection", "UNCONFIRMED", "unconfirmed", "io" -> true
-        else -> false
-    }
-    val host get() = link?.obj("host")
-    val chosen get() = selected
-
-    private fun unique(contact: JsonObject) =
-        "vps:${link?.string("id")}:${contact.obj("target").string("assistant")}"
-
-    val participants get() = selected?.let { selection ->
-        selection.members.map { contact ->
-            GroupMember(unique(contact), contact.string("name"), selection.host.string("id"))
-        }
+    val linked get() = link?.direct == true
+    val memberCount get() = link?.members?.size ?: 0
+    val waiting get() = link?.pending == true
+    val ongoing get() = linked && (failure == null || failure?.host?.recovery == WireHostRecovery.Reconnect)
+    val host get() = link?.host
+    val chosen get() = host?.let { device -> roster?.let { rows -> RoomInvitation(device, rows.map { it.person }) } }
+    val participants get() = host?.let { device ->
+        roster?.map { GroupMember(it.key, it.person.name, device.id) }
     }.orEmpty()
+    val ready get() = roster != null && failure == null && !waiting
+    val bindingSnapshot get() = link
+    suspend fun plan(query: WirePeerOperation.RoomPlan) = WireRoomPlan.read(local.peer(query))
 
-    suspend fun devices() = local.guest("list").jsonObject.rows("hosts")
-    suspend fun choices(host: JsonObject) = Vps(devices, host, scope).pairedPeople(host).map { it.jsonObject }
+    suspend fun devices() = local.directory().hosts
+    suspend fun choices(host: WireServerRow) = Vps(devices, host.route(), scope).pairedPeople()
     fun retry() { wake++ }
 
     private suspend fun binding(room: Long) {
-        val result = local.peer("room_link") { put("room", room) } as? JsonObject
-        if (link?.get("id") != result?.get("id") || host != result?.obj("host")) {
-            selected = null
+        val result = local.peer(WirePeerOperation.RoomLink(room)).takeUnless { it is JsonNull }?.let { WireRoomBinding.read(it) }
+        if (link?.id != result?.id || host != result?.host || link?.revision != result?.revision || link?.server_revision != result?.server_revision || link?.members != result?.members) {
+            roster = null
             server = null
             lastPost = null
         }
@@ -71,23 +77,17 @@ internal class GroupPeers(private val devices: DeviceList, private val scope: Co
 
     /** Only the user's confirmation sends the roster; ordinary refresh is read/sync only. */
     suspend fun invite(shown: GroupHeader, invite: RoomInvitation) = gate.withLock {
-        val connection = Vps(devices, invite.host, scope)
-        val choices = connection.pairedPeople(invite.host)
-        val targets = invite.members.map { it.obj("target") }
-        if (!choices.map { it.jsonObject.obj("target") }.containsAll(targets)) throw HomeFailure("ROSTER")
-        connection.peer("invite_room") {
-            link?.let { put("id", it.string("id")) }
-            put("room", shown.room)
-            put("revision", shown.revision)
-            put("members", JsonArray(targets))
-        }
+        val connection = Vps(devices, invite.host.route(), scope)
+        connection.inspectHost()
+        val targets = invite.members.map { it.target }
+        connection.peer(WirePeerOperation.InviteRoom(link?.id, shown.room, shown.revision, targets))
         retry()
     }
 
     suspend fun disconnect(room: Long, deleted: Boolean = false) = gate.withLock {
         if (deleted) binding(room)
         val bound = link ?: return@withLock
-        local.peer("room_link") { put("room", room); put("forget", bound.string("id")) }
+        local.peer(WirePeerOperation.RoomLink(room, bound.id))
         if (!deleted) {
             binding(room)
             failure = null
@@ -103,18 +103,15 @@ internal class GroupPeers(private val devices: DeviceList, private val scope: Co
                 failure = null
                 return@withLock false
             }
-            val device = pair.obj("host")
-            val connection = server ?: Vps(devices, device, scope).also { vps ->
-                val ids = pair.getValue("members").jsonArray
-                val people = vps.pairedPeople(device).map { it.jsonObject }
-                    .filter { it.obj("target").getValue("assistant") in ids }
-                if (people.size != ids.size) throw HomeFailure("ROSTER")
-                selected = RoomInvitation(device, people)
+            val device = pair.host
+            val connection = server ?: Vps(devices, device.route(), scope).also { vps ->
+                vps.inspectHost()
+                roster = vps.peer(WirePeerOperation.RoomRoster(pair.id, shown.room, shown.revision))
+                    .jsonArray.map(WireRoomParticipant::read)
                 server = vps
             }
-            if (pair.number("revision") != shown.revision) throw HomeFailure("ROSTER")
-            val response = connection.peer("room") { put("id", pair.string("id")) }.jsonObject
-            val newest = response.rows("posts").lastOrNull()?.number("id")
+            val response = WireRoomView.read(connection.peer(WirePeerOperation.Room(pair.id)))
+            val newest = response.posts.lastOrNull()?.id
             val changed = newest != lastPost
             lastPost = newest
             if (waiting) binding(shown.room)
@@ -123,26 +120,19 @@ internal class GroupPeers(private val devices: DeviceList, private val scope: Co
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            failure = e.bindingCode() ?: "UNCONFIRMED"
+            failure = e as? HomeFailure ?: HomeFailure(e.bindingCode() ?: "UNCONFIRMED")
             server = null
             false
         }
     }
 
-    suspend fun post(shown: GroupHeader, input: JsonObject, recipients: List<String>) = gate.withLock {
-        val pair = link ?: throw HomeFailure("ROSTER")
+    suspend fun post(shown: GroupHeader, input: WireGroupInput, plan: WireRoomPlan) = gate.withLock {
         val connection = server ?: throw HomeFailure("ROSTER")
-        val targets = recipients.map { id ->
-            selected?.members?.singleOrNull { unique(it) == id }?.obj("target") ?: throw HomeFailure("ROSTER")
-        }
-        connection.peer("room_post") {
-            put("id", pair.string("id"))
-            put("room", shown.room)
-            put("revision", shown.revision)
-            put("input", input)
-            put("mentions", JsonArray(targets))
-        }
-        link = JsonObject(pair + ("pending" to JsonPrimitive(true)))
+        val receipt = WireRoomReceipt.read(connection.peer(
+            WirePeerOperation.RoomPost(checkNotNull(plan.binding), shown.room, shown.revision,
+                checkNotNull(plan.server_revision), input, plan.remote)
+        ))
+        link = link?.copy(pending = receipt.pending)
     }
 }
 
@@ -153,12 +143,19 @@ internal fun rememberGroupPeers(resident: AndroidResident, room: Long?): GroupPe
     return remember(devices, room) { GroupPeers(devices, scope) }
 }
 
+/** First the owner picks a paired server, then assistants on it. */
+private sealed interface HostChoices {
+    val empty: Boolean
+    class Servers(val rows: List<WireServerRow>) : HostChoices { override val empty get() = rows.isEmpty() }
+    class People(val rows: List<WireContactRow>) : HostChoices { override val empty get() = rows.isEmpty() }
+}
+
 @Composable
 internal fun InviteVpsFriends(
     peers: GroupPeers,
     enabled: Boolean,
     initial: RoomInvitation?,
-    former: List<FormerMember> = emptyList(),
+    former: List<WireFormerMember> = emptyList(),
     confirm: (RoomInvitation) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
@@ -167,22 +164,23 @@ internal fun InviteVpsFriends(
     }
     if (!open) return
     var host by remember { mutableStateOf(initial?.host ?: peers.host) }
-    val selected = remember { mutableStateListOf<JsonObject>().apply { addAll(initial?.members.orEmpty().map { it.obj("target") }) } }
-    var choices by remember(host) { mutableStateOf<List<JsonObject>?>(null) }
+    val selected = remember { mutableStateListOf<WireTarget>().apply { addAll(initial?.members.orEmpty().map { it.target }) } }
+    var choices by remember(host) { mutableStateOf<HostChoices?>(null) }
     var issue by remember(host) { mutableIntStateOf(0) }
     var refresh by remember { mutableIntStateOf(0) }
     val chosenHost = host
     LaunchedEffect(chosenHost, refresh) {
         issue = 0
         try {
-            choices = if (chosenHost == null) peers.devices() else peers.choices(chosenHost)
+            choices = if (chosenHost == null) HostChoices.Servers(peers.devices())
+                else HostChoices.People(peers.choices(chosenHost))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             issue = vpsIssue(e.bindingCode())
         }
     }
-    val people = if (chosenHost == null) emptyList() else choices.orEmpty().filter { it.obj("target") in selected }
+    val people = (choices as? HostChoices.People)?.rows.orEmpty().filter { it.target in selected }
     AlertDialog(
         onDismissRequest = { open = false },
         title = { Text(stringResource(R.string.remote_members_invite)) },
@@ -190,7 +188,7 @@ internal fun InviteVpsFriends(
             Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (chosenHost != null) {
-                    Text(chosenHost.string("id"), style = MaterialTheme.typography.titleSmall)
+                    Text(chosenHost.id, style = MaterialTheme.typography.titleSmall)
                     Text(stringResource(R.string.remote_members_share))
                     if (peers.host == null) TextButton({ host = null; selected.clear() }) {
                         Text(stringResource(R.string.remote_members_choose))
@@ -202,14 +200,15 @@ internal fun InviteVpsFriends(
                         TextButton({ refresh++ }) { Text(stringResource(R.string.vps_recheck)) }
                     }
                     choices == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                    choices.isNullOrEmpty() -> Text(stringResource(if (chosenHost == null) R.string.remote_no_hosts else R.string.remote_no_people))
-                    chosenHost == null -> choices.orEmpty().forEach { item ->
-                        OutlinedButton({ host = item }, modifier = Modifier.fillMaxWidth()) { Text(item.string("id")) }
+                    choices?.empty == true -> Text(stringResource(if (chosenHost == null) R.string.remote_no_hosts else R.string.remote_no_people))
+                    else -> when (val list = choices) {
+                    is HostChoices.Servers -> list.rows.forEach { item ->
+                        OutlinedButton({ host = item }, modifier = Modifier.fillMaxWidth()) { Text(item.id) }
                     }
-                    else -> choices.orEmpty().forEach { person ->
-                        val target = person.obj("target")
+                    is HostChoices.People -> list.rows.forEach { person ->
+                        val target = person.target
                         val previous = former.singleOrNull { entry ->
-                            entry.server == target.string("home") && entry.assistant == target.string("assistant")
+                            entry.server == target.home && entry.assistant == target.assistant
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(target in selected, onCheckedChange = {
@@ -218,11 +217,13 @@ internal fun InviteVpsFriends(
                             Column {
                                 Text(person.summary())
                                 if (previous != null) Text(
-                                    stringResource(R.string.remote_members_original, previous.member.name, previous.member.device),
+                                    stringResource(R.string.remote_members_original, previous.name, previous.device),
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
                         }
+                    }
+                    null -> Unit
                     }
                 }
             }

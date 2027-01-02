@@ -33,6 +33,7 @@ import com.henry.dalapp.R
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.DocumentPage
 import com.henry.dalapp.ui.components.DocumentSave
+import com.henry.dalapp.contract.resident.WireRoomPlan
 import com.henry.dalapp.ui.components.SectionCard
 import com.henry.dalapp.ui.components.SubPageScaffold
 import com.henry.dalapp.ui.components.dalappPageWidth
@@ -44,6 +45,7 @@ internal fun GroupDetailsScreen(
     profile: GroupProfile,
     memberCount: Int,
     candidates: List<GroupCandidate>,
+    plan: WireRoomPlan?,
     editable: Boolean,
     managing: Boolean,
     syncError: String?,
@@ -58,7 +60,7 @@ internal fun GroupDetailsScreen(
     var notice by rememberSaveable { mutableStateOf(false) }
     var removeId by rememberSaveable { mutableStateOf<String?>(null) }
     val available = remember(candidates) { candidates.filter { it.available }.mapTo(hashSetOf()) { it.member.id } }
-    val currentIds = profile.members.mapTo(hashSetOf()) { it.id }
+    val removable = editable && plan?.removable == true
     if (notice) {
         DocumentPage(
             title = stringResource(R.string.group_announcement),
@@ -110,17 +112,17 @@ internal fun GroupDetailsScreen(
                                 )
                             }
                             if (candidates.any { it.member.id == member.id && it.fullPermission }) FullPermissionTag()
-                            TextButton(enabled = editable && profile.members.size > 1, onClick = { removeId = member.id }) {
+                            TextButton(enabled = removable, onClick = { removeId = member.id }) {
                                 Text(stringResource(R.string.group_remove_member))
                             }
                         }
                     }
-                    if (profile.members.size == 1) Text(
+                    if (plan?.removable == false && profile.members.isNotEmpty()) Text(
                         stringResource(R.string.group_needs_member),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    TextButton(enabled = editable, onClick = { action = EditGroup.ADD.name }) {
+                    TextButton(enabled = editable && plan != null, onClick = { action = EditGroup.ADD.name }) {
                         Text(stringResource(R.string.group_add_members))
                     }
                 }
@@ -141,7 +143,7 @@ internal fun GroupDetailsScreen(
             if (it != profile.title) onUpdate(profile.copy(title = it))
         }
 
-        EditGroup.ADD.name -> GroupAddMembersDialog(candidates.filterNot { it.member.id in currentIds }, editable, { action = null }) { added ->
+        EditGroup.ADD.name -> GroupAddMembersDialog(candidates.filter { it.member.id in plan?.additions.orEmpty() }, editable && plan != null, { action = null }) { added ->
             action = null
             onUpdate(profile.copy(members = profile.members + added))
         }
@@ -173,7 +175,7 @@ internal fun GroupDetailsScreen(
         GroupConfirm(
             stringResource(R.string.group_remove_member),
             stringResource(message, member.approvalLabel(profile.members)),
-            editable && profile.members.size > 1,
+            removable,
             onClose = { removeId = null }
         ) {
             removeId = null

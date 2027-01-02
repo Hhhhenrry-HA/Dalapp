@@ -12,6 +12,10 @@ import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireDraft
+import com.henry.dalapp.contract.resident.WirePhoneControls
+import com.henry.dalapp.contract.resident.WirePhoneSignals
 import com.henry.dalapp.integration.ChatNotifications
 import com.henry.dalapp.integration.chatLocation
 import com.henry.dalapp.session.UiMessages
@@ -47,26 +51,18 @@ internal class NotificationJourneyTest : OriginalScreenJourney() {
                 models.choose(resident.chat.page(contact).stamp, models.directory(contact).first.single().toPresets().single())
                 contact
             }
-            val controls = h.command("phone_controls").jsonObject
-            h.command("phone_controls") {
-                putJsonArray("edit") {
-                    add(controls)
-                    add(JsonObject(controls + mapOf("alerts" to JsonPrimitive(true), "inline_reply" to JsonPrimitive(true))))
-                }
-            }
-            h.command("draft") {
-                put("address", who)
-                putJsonObject("edit") { put("text", "原稿"); putJsonArray("files") {} }
-            }
+            val controls = WirePhoneControls.read(h.command(Command.PhoneControls()))
+            h.command(Command.PhoneControls(controls to controls.copy(alerts = true, inline_reply = true)))
+            h.command(Command.Draft(who, WireDraft("原稿", emptyList())))
             val tag = chatLocation(who).toString()
             fun posted() = manager.activeNotifications.single { it.tag == tag }
-            fun pending() = h.command("reply_draft") { put("address", who) }
-            fun draft() = h.command("draft") { put("address", who) }.jsonObject.string("text")
-            suspend fun nextCard(): JsonObject {
-                fun read() = h.command("phone_signals") { put("foreground", false) }.jsonObject
+            fun pending() = h.command(Command.ReplyDraft(who))
+            fun draft() = h.command(Command.Draft(who)).jsonObject.string("text")
+            suspend fun nextCard(): WirePhoneSignals {
+                fun read() = WirePhoneSignals.read(h.command(Command.PhoneSignals(foreground = false)))
                 var state = read()
                 withTimeout(15_000) {
-                    while (state.getValue("cards").jsonArray.isEmpty()) {
+                    while (state.cards.isEmpty()) {
                         delay(10)
                         state = read()
                     }
@@ -132,8 +128,8 @@ internal class NotificationJourneyTest : OriginalScreenJourney() {
             who
         }
         home(false).use { h ->
-            assertEquals("原稿\n未发文字", h.command("draft") { put("address", id) }.jsonObject.string("text"))
-            assertTrue(h.command("reply_draft") { put("address", id) } is JsonNull)
+            assertEquals("原稿\n未发文字", h.command(Command.Draft(id)).jsonObject.string("text"))
+            assertTrue(h.command(Command.ReplyDraft(id)) is JsonNull)
             val page = runBlocking { AndroidResident { h }.chat.page(id) }
             assertEquals(1, page.turns.count { turn -> turn.lines.any { it.content == "发送本次" } })
             assertEquals(4, calls.size)

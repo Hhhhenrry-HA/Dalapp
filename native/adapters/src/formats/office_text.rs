@@ -3,7 +3,7 @@
 use super::MAX_DOCUMENT_TEXT;
 use dalapp_kernel::{Error, Result};
 use roxmltree::{Document, Node, ParsingOptions};
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::{
     collections::HashMap,
     io::{Cursor, Read},
@@ -192,11 +192,58 @@ fn rich_text(node: Node<'_, '_>) -> String {
         .collect()
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DocumentPreviewPage {
+    Text {
+        text: String,
+    },
+    Sheet {
+        name: String,
+        rows: Vec<Vec<DocumentPreviewCell>>,
+    },
+    Slide {
+        text: String,
+        ratio: f64,
+        boxes: Vec<DocumentPreviewBox>,
+        outside: usize,
+        omitted: usize,
+        charts: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+pub struct DocumentPreviewCell {
+    coordinate: String,
+    text: String,
+    skipped: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentPreviewShape {
+    Image,
+    Chart,
+    Table,
+    Group,
+    Object,
+}
+
+#[derive(Serialize)]
+pub struct DocumentPreviewBox {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    kind: DocumentPreviewShape,
+    name: String,
+}
+
 fn sheet(
     out: &mut String,
     root: Node<'_, '_>,
     strings: &[String],
-    mut grid: Option<&mut Vec<Value>>,
+    mut grid: Option<&mut Vec<Vec<DocumentPreviewCell>>>,
     remaining: &mut usize,
 ) -> Result<()> {
     let data = root
@@ -257,11 +304,11 @@ fn sheet(
                 .unwrap_or(next);
             if grid.is_some() && col >= next && col < 48 && *remaining > 0 {
                 *remaining -= 1;
-                cells.push(json!([
-                    cell.attribute("r").unwrap_or_default(),
-                    &out[start..],
-                    col - next
-                ]));
+                cells.push(DocumentPreviewCell {
+                    coordinate: cell.attribute("r").unwrap_or_default().to_owned(),
+                    text: out[start..].to_owned(),
+                    skipped: col - next,
+                });
             }
             next = col + 1;
             push(out, "\t")?;
@@ -269,7 +316,7 @@ fn sheet(
         if let Some(rows) = grid.as_mut()
             && !cells.is_empty()
         {
-            rows.push(Value::Array(cells));
+            rows.push(cells);
             if rows.len() >= 2000 {
                 grid = None;
             }
@@ -281,7 +328,12 @@ fn sheet(
 
 // Layout hints in the original page coordinate system. Never resolve an
 // external image, linked workbook or remote chart during a preview.
-fn slide(root: Node<'_, '_>, page: Node<'_, '_>, text: &str) -> Value {
+fn slide(
+    root: Node<'_, '_>,
+    page: Node<'_, '_>,
+    text: &str,
+    charts: Option<String>,
+) -> DocumentPreviewPage {
     fn number(node: Node<'_, '_>, attr: &str) -> Option<f64> {
         node.attribute(attr)?.parse::<i64>().ok().map(|v| v as f64)
     }
@@ -327,11 +379,15 @@ fn slide(root: Node<'_, '_>, page: Node<'_, '_>, text: &str) -> Value {
                 outside += 1;
             }
             let kind = if shape.descendants().any(|n| n.has_tag_name("chart")) {
-                "chart"
+                DocumentPreviewShape::Chart
             } else if shape.descendants().any(|n| n.has_tag_name("tbl")) {
-                "table"
+                DocumentPreviewShape::Table
             } else {
-                shape.tag_name().name()
+                match shape.tag_name().name() {
+                    "pic" => DocumentPreviewShape::Image,
+                    "grpSp" => DocumentPreviewShape::Group,
+                    _ => DocumentPreviewShape::Object,
+                }
             };
             let name = shape
                 .descendants()
@@ -340,19 +396,36 @@ fn slide(root: Node<'_, '_>, page: Node<'_, '_>, text: &str) -> Value {
                 .flat_map(str::chars)
                 .take(180)
                 .collect::<String>();
-            boxes.push(json!({"x":x,"y":y,"w":w,"h":h,"kind":kind,"name":name}));
+            boxes.push(DocumentPreviewBox {
+                x,
+                y,
+                w,
+                h,
+                kind,
+                name,
+            });
         } else {
             omitted += 1;
         }
     }
-    json!({"text":text,"ratio":(width/height).clamp(0.3,4.),"boxes":boxes,"outside":outside,"omitted":omitted})
+    DocumentPreviewPage::Slide {
+        text: text.to_owned(),
+        ratio: (width / height).clamp(0.3, 4.),
+        boxes,
+        outside,
+        omitted,
+        charts,
+    }
 }
 
 pub(super) fn extract(bytes: &[u8]) -> Result<String> {
     read(bytes, None)
 }
 
-pub(super) fn read(bytes: &[u8], mut preview: Option<&mut Vec<Value>>) -> Result<String> {
+pub(super) fn read(
+    bytes: &[u8],
+    mut preview: Option<&mut Vec<DocumentPreviewPage>>,
+) -> Result<String> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| Error::Content)?;
     if zip.len() > 4096 {
         return Err(Error::Budget);
@@ -403,12 +476,16 @@ pub(super) fn read(bytes: &[u8], mut preview: Option<&mut Vec<Value>>) -> Result
             let mut start = 0;
             for (i, (offset, _)) in out.char_indices().enumerate() {
                 if i > 0 && i % 4096 == 0 {
-                    pages.push(json!({"text":&out[start..offset]}));
+                    pages.push(DocumentPreviewPage::Text {
+                        text: out[start..offset].to_owned(),
+                    });
                     start = offset;
                 }
             }
             if start > 0 {
-                pages.push(json!({"text":&out[start..]}));
+                pages.push(DocumentPreviewPage::Text {
+                    text: out[start..].to_owned(),
+                });
             }
         }
     } else {
@@ -461,20 +538,20 @@ pub(super) fn read(bytes: &[u8], mut preview: Option<&mut Vec<Value>>) -> Result
                     &mut cell_budget,
                 )?;
                 if let Some(pages) = preview.as_mut() {
-                    pages.push(json!({"name":attr(item, "name")?, "rows":rows}));
+                    pages.push(DocumentPreviewPage::Sheet {
+                        name: attr(item, "name")?.to_owned(),
+                        rows,
+                    });
                 }
             } else if relation == "slide" && current.has_tag_name("sld") {
                 let start = out.len();
                 paragraphs(&mut out, current)?;
                 if let Some(pages) = preview.as_mut() {
-                    let mut page = slide(root, current, &out[start..]);
-                    if current.descendants().any(|n| n.has_tag_name("chart")) {
-                        page["charts"] = match pkg.chart_values(part, current) {
-                            Ok(values) => json!(values),
-                            Err(_) => Value::Null,
-                        };
-                    }
-                    pages.push(page);
+                    let charts = current
+                        .descendants()
+                        .any(|n| n.has_tag_name("chart"))
+                        .then(|| pkg.chart_values(part, current).unwrap_or_default());
+                    pages.push(slide(root, current, &out[start..], charts));
                 }
             } else {
                 return Err(Error::Content);

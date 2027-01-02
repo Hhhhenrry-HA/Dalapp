@@ -1,7 +1,7 @@
 //! Release selection is independent of the Android installer. A redirect is
 //! metadata only: never install an arbitrary URL supplied in the response.
 use super::*;
-use serde_json::json;
+use serde::Serialize;
 
 const REPO: &str = "Hhhhenrry-HA/Dalapp";
 
@@ -18,23 +18,43 @@ fn version(value: &str) -> Bridge<[u32; 3]> {
     parts.next().is_none().then_some(out).ok_or(Code::Invalid)
 }
 
-fn release(installed: &str, location: &str) -> Bridge<serde_json::Value> {
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(super) struct ReleaseOffer {
+    version: String,
+    page: String,
+    asset: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum ReleaseSelection {
+    Sources { latest: String, api: String },
+    Available { offer: ReleaseOffer },
+    Current,
+}
+
+fn release(installed: &str, location: &str) -> Bridge<ReleaseSelection> {
     let base = format!("https://github.com/{REPO}/releases");
     if location.is_empty() {
-        return Ok(json!({"latest":format!("{base}/latest"),
-            "api":format!("https://api.github.com/repos/{REPO}/releases/latest")}));
+        return Ok(ReleaseSelection::Sources {
+            latest: format!("{base}/latest"),
+            api: format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        });
     }
     let tag = location
         .strip_prefix(&format!("{base}/tag/"))
         .unwrap_or(location);
     let available = tag.strip_prefix('v').ok_or(Code::Invalid)?;
     if version(available)? <= version(installed)? {
-        return Ok(json!({}));
+        return Ok(ReleaseSelection::Current);
     }
-    Ok(
-        json!({"version":available,"page":format!("{base}/tag/{tag}"),
-        "asset":format!("{base}/download/{tag}/dalapp-{tag}.apk")}),
-    )
+    Ok(ReleaseSelection::Available {
+        offer: ReleaseOffer {
+            version: available.to_owned(),
+            page: format!("{base}/tag/{tag}"),
+            asset: format!("{base}/download/{tag}/dalapp-{tag}.apk"),
+        },
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -50,7 +70,10 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_releaseInfo(
             String::from_utf8(raw).map_err(|_| Code::Invalid)
         };
         let result = release(&read(&installed)?, &read(&location)?)?;
-        output(env, result.to_string().as_bytes())
+        output(
+            env,
+            &serde_json::to_vec(&result).map_err(|_| Code::Invalid)?,
+        )
     })
 }
 
@@ -63,8 +86,11 @@ mod tests {
         let root = format!("https://github.com/{REPO}/releases");
         let candidate = release("0.0.99", &format!("{root}/tag/v0.0.100")).unwrap();
         assert_eq!(candidate, release("0.0.99", "v0.0.100").unwrap());
+        let ReleaseSelection::Available { offer } = candidate else {
+            panic!("expected release offer")
+        };
         assert_eq!(
-            candidate["asset"],
+            offer.asset,
             format!("{root}/download/v0.0.100/dalapp-v0.0.100.apk")
         );
         for url in [
@@ -75,11 +101,9 @@ mod tests {
             assert!(release("0.0.99", url).is_err());
         }
         for installed in ["0.0.100", "0.1.0"] {
-            assert!(
-                release(installed, "v0.0.100")
-                    .unwrap()
-                    .get("asset")
-                    .is_none()
+            assert_eq!(
+                release(installed, "v0.0.100").unwrap(),
+                ReleaseSelection::Current
             );
         }
     }

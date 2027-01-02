@@ -178,8 +178,18 @@ impl Home {
         }
     }
 
-    /// The parent is private storage supplied by the host. Never adopt an existing directory.
+    /// An empty home for an exact restore or an isolated kernel probe.
     pub fn create(root: &Path, owner: &Credential) -> Result<Self> {
+        Self::create_inner(root, owner, false)
+    }
+
+    /// The product creates ordinary editable skills once, in the home transaction.
+    pub fn create_with_starters(root: &Path, owner: &Credential) -> Result<Self> {
+        Self::create_inner(root, owner, true)
+    }
+
+    /// The parent is private storage supplied by the host. Never adopt an existing directory.
+    fn create_inner(root: &Path, owner: &Credential, starters: bool) -> Result<Self> {
         fs::create_dir(root)?;
         let root = root.canonicalize()?;
         let writer = lock(&root, true)?;
@@ -199,6 +209,9 @@ impl Home {
             "INSERT INTO grants(verifier,scope) VALUES (?,'owner')",
             [owner.verifier()],
         )?;
+        if starters {
+            crate::resources::install_starters(&tx)?;
+        }
         tx.commit()?;
         Ok(Self::assemble(root, id, writer, db))
     }

@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import android.app.role.RoleManager
 import android.content.Intent
 import android.content.pm.ShortcutInfo
@@ -27,30 +29,24 @@ import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import com.henry.dalapp.ui.screens.InboxRow
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 
 internal class PhoneControls(private val resident: AndroidResident, private val scope: CoroutineScope) {
-    var prefs by mutableStateOf<JsonObject?>(null)
+    var prefs by mutableStateOf<WirePhoneControls?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
     var failed by mutableStateOf(false)
         private set
-    fun load(field: String? = null, value: JsonElement = JsonNull) {
+    fun load(edit: ((WirePhoneControls) -> WirePhoneControls)? = null) {
         if (busy) return
         val seen = prefs
         busy = true
         scope.launch {
             try {
-                prefs = if (field == null) resident.read { command("phone_controls").jsonObject }
+                prefs = if (edit == null) resident.read { WirePhoneControls.read(command(Command.PhoneControls())) }
                 else resident.change {
-                    command("phone_controls") {
-                        putJsonArray("edit") {
-                            val before = checkNotNull(seen)
-                            add(before)
-                            add(JsonObject(before + (field to value)))
-                        }
-                    }.jsonObject
+                    val current = checkNotNull(seen)
+                    WirePhoneControls.read(command(Command.PhoneControls(current to edit(current))))
                 }
                 failed = false
             } catch (e: CancellationException) { throw e }
@@ -92,13 +88,13 @@ internal fun PhoneSettings(resident: AndroidResident, rows: List<InboxRow>, back
         else hint(R.string.quick_assistant_overlay_permission)
     }
     val shortcuts = context.getSystemService(ShortcutManager::class.java)
-    @Composable fun Toggle(field: String, title: Int, info: Int, allowed: Boolean = true) {
+    @Composable fun Toggle(checked: Boolean, title: Int, info: Int, allowed: Boolean = true, change: (Boolean) -> Unit) {
         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 12.dp)) {
                 Text(stringResource(title))
                 Text(stringResource(info), style = MaterialTheme.typography.bodySmall)
             }
-            Switch(current?.flag(field) == true, { controls.load(field, JsonPrimitive(it)) }, enabled = enabled && allowed)
+            Switch(checked, change, enabled = enabled && allowed)
         }
     }
     SubPageScaffold(stringResource(R.string.integration_screen_title), back) { padding ->
@@ -106,13 +102,15 @@ internal fun PhoneSettings(resident: AndroidResident, rows: List<InboxRow>, back
             .padding(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             controls.Status()
             SectionCard(stringResource(R.string.task_notifications_title)) {
-                Toggle("inline_reply", R.string.notification_reply_setting, R.string.notification_reply_setting_note,
-                    current?.flag("alerts") == true)
+                Toggle(current?.inline_reply == true, R.string.notification_reply_setting, R.string.notification_reply_setting_note,
+                    current?.alerts == true) { on -> controls.load { it.copy(inline_reply = on) } }
                 TextButton(alerts, enabled = !controls.busy) { Text(stringResource(R.string.local_tasks_notifications)) }
             }
             SectionCard(stringResource(R.string.quick_assistant_title)) {
-                Toggle("assistant", R.string.quick_assistant_system, R.string.quick_assistant_system_description)
-                if (current?.flag("assistant") == true) TextButton({
+                Toggle(current?.assistant == true, R.string.quick_assistant_system, R.string.quick_assistant_system_description) { on ->
+                    controls.load { it.copy(assistant = on) }
+                }
+                if (current?.assistant == true) TextButton({
                     try {
                         val role = if (Build.VERSION.SDK_INT >= 29) context.getSystemService(RoleManager::class.java) else null
                         if (Build.VERSION.SDK_INT >= 29 && role?.isRoleAvailable(RoleManager.ROLE_ASSISTANT) == true)
@@ -141,14 +139,14 @@ internal fun PhoneSettings(resident: AndroidResident, rows: List<InboxRow>, back
             if (Build.VERSION.SDK_INT >= 29 && current != null) {
                 SectionCard(stringResource(R.string.system_shortcut_direct_share),
                     stringResource(R.string.system_shortcut_direct_share_summary)) {
-                    val selected = current.shareTargets()
+                    val selected = current.share
                     Text(stringResource(R.string.share_target_order), style = MaterialTheme.typography.bodySmall)
                     if (rows.isEmpty()) Text(stringResource(R.string.system_shortcut_no_targets))
                     for (row in rows) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(row.displayName(rows), Modifier.weight(1f))
                         Checkbox(row.key in selected, enabled = enabled, onCheckedChange = { on ->
                             val next = if (on) selected + row.key else selected - row.key
-                            controls.load("share", JsonArray(next.map { JsonPrimitive(it) }))
+                            controls.load { it.copy(share = next) }
                         })
                     }
                 }

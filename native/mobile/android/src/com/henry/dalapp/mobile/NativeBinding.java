@@ -19,10 +19,6 @@ final class NativeBinding {
     }
 
     static native long start(byte[] home, byte[] owner, boolean create, ServiceConnections connections);
-    static native byte[] upgrade37(byte[] home, byte[] owner, byte[] databases, byte[] files,
-            ServiceConnections connections, ServiceConnections.Writer writer);
-    static native byte[] repair37(byte[] home, byte[] owner, byte[] databases, byte[] files,
-            ServiceConnections.Editable resources, ServiceConnections unlock);
     static native long startWith(byte[] home, byte[] owner, boolean create, ServiceConnections connections,
             ServiceConnections resources, HttpChannel httpChannel);
     static native long startBound(byte[] home, byte[] owner, ModelBinding binding);
@@ -34,7 +30,7 @@ final class NativeBinding {
     static native byte[] toolSettings(long handle, byte[] request, ServiceConnections.Editable vault);
     static native byte[] previewTool(long handle, byte[] request, ServiceConnections vault, HttpChannel channel);
     static native byte[] browser(long handle, byte[] request, byte[] data, ServiceConnections.Editable vault);
-    static native byte[] speech(long handle, byte[] request, byte[] audio, ServiceConnections.Editable vault, HttpChannel http);
+    static native byte[] speech(long handle, byte[] request, byte[] audio, ServiceConnections.Editable vault, HttpChannel http, byte[][] failure);
     interface YamlCodec { byte[] decode(byte[] source); }
     static native byte[] networkSettings(long handle, byte[] request, ServiceConnections.Editable vault,
         HttpChannel channel, YamlCodec codec);
@@ -42,12 +38,14 @@ final class NativeBinding {
     static native void removeService(byte[] home, byte[] owner, byte[] service, long revision);
     static native byte[] configureResource(byte[] home, byte[] owner, byte[] setting, ServiceConnections.Writer vault);
     static native void removeResource(byte[] home, byte[] owner, byte[] id, long revision);
+    static native byte[] providerEdit(byte[] request);
     static native byte[] discoverModels(byte[] connection, HttpChannel httpChannel);
     static native byte[] exchange(long handle, byte[] request);
     static native long issueForwarder(long handle, byte[] target, Object token);
     static native byte[] forward(long handle, long origin, Object token, byte[] message);
     static native void destroyForwarder(long handle, long origin, Object token);
     static native byte[] importDocument(long handle, byte[] choice, byte[] data);
+    static native byte[] taskEditor(byte[] draft);
     static native byte[] documentPreview(byte[] data);
     static native byte[] releaseInfo(byte[] installed, byte[] location);
     static native byte[] workspaceDocument(long handle, byte[] read);

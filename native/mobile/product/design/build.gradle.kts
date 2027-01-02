@@ -4,19 +4,6 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-// Only presentation helpers used directly by the Android widgets.
-val displayFiles = tasks.register<Sync>("displayFiles") {
-    from(rootProject.file("../../../core/designsystem/src/main/kotlin")) {
-        exclude("**/WorkspaceFileDelivery.kt", "**/FileDelivery.kt", "**/CommonComponents.kt")
-    }
-    from(rootProject.file("../../../core/model/src/main/kotlin")) {
-        include("com/henry/dalapp/model/Appearance.kt",
-                "com/henry/dalapp/agent/ImageFileFormat.kt")
-    }
-    into(layout.buildDirectory.dir("display"))
-}
-tasks.named("preBuild") { dependsOn(displayFiles) }
-
 extensions.configure<com.android.build.api.dsl.LibraryExtension> {
     namespace = "com.henry.dalapp.designsystem"
     compileSdk {
@@ -34,14 +21,14 @@ extensions.configure<com.android.build.api.dsl.LibraryExtension> {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets.getByName("main") {
-        kotlin.directories.add(layout.buildDirectory.dir("display").get().asFile.absolutePath)
-        val design = rootProject.file("../../../core/designsystem/src/main")
-        res.directories.add(design.resolve("res").absolutePath)
-    }
     buildFeatures {
         compose = true
     }
+}
+
+androidComponents.beforeVariants { variant ->
+    if (variant.buildType != "release") variant.enable = false
+    else variant.hostTests.getValue(com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE).enable = true
 }
 
 kotlin {
@@ -62,4 +49,7 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

@@ -10,26 +10,59 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use terminal::TerminalBase;
+pub use tree::{WorkspaceNamePreview, WorkspaceNaming};
 pub(super) use tree::{check_file, ensure_parents, parent_id};
 pub(crate) use tree::{install, validate_tree};
 
 pub const PREVIEW_BYTES: usize = 160 * 1024;
+
+/// A text file small enough to read on the phone.
+#[derive(Serialize)]
+pub struct FilePreview {
+    pub text: String,
+}
 
 pub(crate) fn create(db: &Connection, assistant: &str) -> Result<()> {
     access::insert(db, Kind::Project, Some(assistant), "工作区", "")?;
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
-    target: Target,
-    project: String,
-    revision: i64,
-    epoch: i64,
+    pub target: Target,
+    pub project: String,
+    pub revision: i64,
+    pub epoch: i64,
 }
 
+/// A snapshot for selection only. Every operation rechecks the grant.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceChoice {
+    pub space: Workspace,
+    pub name: String,
+    pub writable: bool,
+    pub shared: bool,
+}
+
+impl access::ProjectPermission {
+    fn choice(self, target: &Target) -> WorkspaceChoice {
+        WorkspaceChoice {
+            space: Workspace {
+                target: target.clone(),
+                project: self.item.id,
+                revision: self.item.revision,
+                epoch: self.epoch,
+            },
+            name: self.item.name,
+            writable: self.access == access::Access::Write,
+            shared: self.item.owner.is_none(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntryKey {
     path: String,
@@ -37,7 +70,7 @@ pub struct EntryKey {
 }
 
 /// A reference to the version seen in the file browser, never an OS path.
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceFile {
     space: Workspace,
@@ -79,7 +112,7 @@ pub enum WorkspaceRead {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceAction {
     List {
@@ -120,6 +153,19 @@ pub enum WorkspaceAction {
 }
 
 impl Resources<'_> {
+    pub fn workspace_choices(
+        &self,
+        target: &Target,
+        destination: bool,
+    ) -> Result<Vec<WorkspaceChoice>> {
+        Ok(self
+            .project_permissions(target)?
+            .into_iter()
+            .map(|p| p.choice(target))
+            .filter(|choice| !destination || choice.writable)
+            .collect())
+    }
+
     fn workspace_permit(&self, db: &Connection, space: &Workspace) -> Result<access::Permit> {
         self.authorize(db, &space.target)?;
         permit(db, space)
@@ -210,7 +256,9 @@ impl Resources<'_> {
                 if text.contains('\0') {
                     return Err(Error::Content);
                 }
-                json!({"text": text})
+                json!(FilePreview {
+                    text: text.to_owned()
+                })
             }
             Quote { entry } => {
                 tree::file(&tx, project, &entry)?;

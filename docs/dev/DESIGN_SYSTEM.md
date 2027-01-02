@@ -14,7 +14,7 @@
 
 ## 2. 色彩
 
-唯一来源是手机的[静态色板](../../core/designsystem/src/main/kotlin/com/henry/dalapp/ui/theme/StaticPalettes.kt)。Windows 使用同一组暖白／暖深灰，强调色可选。下表只说明语义角色。
+唯一来源是手机的[静态色板](../../native/mobile/product/design/src/main/kotlin/com/henry/dalapp/ui/theme/StaticPalettes.kt)。Windows 使用同一组暖白／暖深灰，强调色可选。下表只说明语义角色。
 
 | 角色 | 用途 | 规则 |
 |---|---|---|

@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
@@ -35,13 +37,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.designsystem.R as DesignR
+import com.henry.dalapp.mobile.approvalMode
+import com.henry.dalapp.mobile.effort
 import com.henry.dalapp.storage.*
 import com.henry.dalapp.ui.chat.*
 import com.henry.dalapp.ui.components.*
 import com.henry.dalapp.ui.markdown.CopyFeedback
 import com.henry.dalapp.ui.markdown.MarkdownText
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.JsonNull
 
 private enum class ContextPage { MAIN, CHAT_MODEL }
 
@@ -55,7 +59,7 @@ internal fun ChatScreen(
     draft: EditorDraft,
     readThrough: (Long) -> Unit,
     onBack: () -> Unit,
-    onWork: (WorkHead) -> Unit,
+    onWork: (WireWorkHead) -> Unit,
     onProfile: () -> Unit,
     onOpenPresets: () -> Unit,
     onOpenCompactionSettings: () -> Unit,
@@ -63,7 +67,7 @@ internal fun ChatScreen(
     onWorkspace: () -> Unit,
     onSkills: () -> Unit,
     onSpeech: () -> Unit,
-    onSource: (WorkHead?, com.henry.dalapp.mobile.ChatLocation) -> Unit,
+    onSource: (WireWorkHead?, com.henry.dalapp.mobile.ChatLocation) -> Unit,
     searchInitially: Boolean = false,
     hit: com.henry.dalapp.mobile.ChatLocation? = null,
 ) {
@@ -103,7 +107,7 @@ internal fun ChatScreen(
     val job = work?.work
     val frame = chat.frame
     val foldNotice = when {
-        frame?.phase != "Unchanged" || frame.failure != null -> null
+        frame?.phase != WirePhase.Unchanged || frame.failure != null -> null
         frame.summaryPending -> R.string.context_pending_receipt
         else -> R.string.context_unchanged
     }
@@ -123,24 +127,24 @@ internal fun ChatScreen(
                         id = "topic:" + turn.seq, role = MessageRole.CHECKPOINT,
                         content = "", createdAt = turn.lines.last().createdAt,
                     ))
-                } else if (turn.seq == mark?.get("through")?.jsonPrimitive?.long) {
+                } else if (turn.seq == mark?.through) {
                     add(
                         AgentMessage(
                             id = "summary:" + turn.seq,
                             role = MessageRole.CHECKPOINT,
-                            content = mark.getValue("text").jsonPrimitive.content,
-                            createdAt = mark.getValue("at").jsonPrimitive.long
+                            content = mark.text,
+                            createdAt = mark.at
                         )
                     )
                 }
             }
         }
     }
-    val contextLimit = chat.model?.inputLimit ?: 0
+    val contextLimit = chat.model?.input_limit ?: 0
     val contextTrigger = chat.model?.trigger
-    var reading by remember(chat, stamp, work?.latest, chat.active, chat.observation) { mutableStateOf<JsonObject?>(null) }
+    var reading by remember(chat, stamp, work?.latest, chat.active, chat.observation) { mutableStateOf<WireReading?>(null) }
     var contextUsage by remember(chat) { mutableStateOf<ContextUsage>(ContextUsage.Pending) }
-    val cache = reading?.get("cache")?.jsonPrimitive?.doubleOrNull?.let { CacheHits(it) }
+    val cache = reading?.cache?.let { CacheHits(it) }
     LaunchedEffect(chat, stamp, work?.latest, chat.active, chat.observation, draft.text, draft.files) {
         if (chat.active) return@LaunchedEffect
         if (reading != null) kotlinx.coroutines.delay(175)
@@ -149,18 +153,12 @@ internal fun ChatScreen(
         val base = reading
         try {
             val next = chat.resident.read {
-                command("context_reading") {
-                    put("target", target(chat.owner))
-                    job?.let { put("thread", it.id) }
-                    base?.let { put("base", it) }
-                    putJsonObject("draft") {
-                        put("text", text)
-                        put("files", ResidentJson.encodeToJsonElement(files))
-                    }
-                } as? JsonObject
+                command(Command.ContextReading(recipient(chat.owner), job?.id,
+                    WireDraft(text, files.map { it.wireAttachment() }),
+                    base)).takeUnless { it == JsonNull }?.let(WireReading::read)
             }
             reading = next
-            contextUsage = next?.let { ContextUsage.Ready(it.getValue("units").jsonPrimitive.int) }
+            contextUsage = next?.let { ContextUsage.Ready(it.units) }
                 ?: ContextUsage.Unavailable
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) {
@@ -196,7 +194,7 @@ internal fun ChatScreen(
         else -> AssistantPresence.IDLE
     }
     if (showLogs) WorkPicker(
-        chat.jobs,
+        chat.jobs.items,
         chat.owner,
         names,
         {
@@ -204,7 +202,7 @@ internal fun ChatScreen(
             onWork(it)
         },
         { showLogs = false },
-        if (chat.jobs.size >= 32) chat::moreWorks else null
+        if (chat.jobs.more != null) chat::moreWorks else null
     )
     if (search) ChatSearch(chat) { search = false }
     fun send(later: Boolean) {
@@ -240,7 +238,7 @@ internal fun ChatScreen(
                         showLogs = true
                     },
                     AssistantTopBarActions(
-                        activeWorks = chat.jobs.count { it.active },
+                        activeWorks = chat.jobs.items.count { it.active },
                         onTasks = onTasks,
                         onSearch = {
                             leaveEditing()
@@ -248,7 +246,7 @@ internal fun ChatScreen(
                         },
                         onProfile = onProfile,
                         onRefresh = chat::latest,
-                        settings = ChatQuickSettings(chat.model?.mode ?: ApprovalMode.ASK,
+                        settings = ChatQuickSettings(chat.model?.approvalMode ?: ApprovalMode.ASK,
                             { chat.permissions(stamp, it) }, leaveEditing),
                     )
                 )
@@ -293,8 +291,8 @@ internal fun ChatScreen(
                     )
                 }
                 val turnIssue = foldNotice ?: when (frame?.phase) {
-                    "Unconfirmed" -> if (failure == null && chat.unknown == null) R.string.resident_uncertain else null
-                    "Failed", "Interrupted" -> if (failure == null) R.string.work_interrupted else null
+                    WirePhase.Unconfirmed -> if (failure == null && chat.unknown == null) R.string.resident_uncertain else null
+                    WirePhase.Failed, WirePhase.Interrupted -> if (failure == null) R.string.work_interrupted else null
                     else -> null
                 }
                 val issue = chat.error ?: draft.error ?: turnIssue.takeUnless { dismissed }

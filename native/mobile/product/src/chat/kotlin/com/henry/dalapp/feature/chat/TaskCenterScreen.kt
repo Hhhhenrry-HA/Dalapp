@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
@@ -65,7 +67,6 @@ import java.time.format.FormatStyle
 import kotlinx.coroutines.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.*
 
 private enum class TasksTab(val label: Int) {
     ACTIVE(R.string.local_tasks_active),
@@ -75,7 +76,7 @@ private enum class TasksTab(val label: Int) {
 
 @Composable
 private fun TaskPlanCard(
-    task: CalendarRow,
+    task: WirePlanCard,
     running: Boolean,
     mutating: Boolean,
     assistantName: String?,
@@ -83,30 +84,26 @@ private fun TaskPlanCard(
     onEdit: () -> Unit,
     onActive: () -> Unit,
     onRun: () -> Unit,
-    onToggle: (Boolean) -> Unit,
+    onToggle: (WirePlanToggle) -> Unit,
     onDelete: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    val now = System.currentTimeMillis()
-    val canResume = task.canResume
-    val ownerMissing = task.assistant != null && assistantName == null
-    val next = task.due
+    val state = task.state
     TaskSurface {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 TaskHeading(task.title)
-                val timing = task
                 TaskCaption(
                     stringResource(
                         R.string.local_tasks_option_qualified,
                         stringResource(task.kind.label()),
-                        if (timing.repeat == TaskRepeat.INTERVAL) stringResource(R.string.local_tasks_repeat_minutes, checkNotNull(timing.minutes).toInt())
-                        else stringResource(timing.repeat.label())
+                        if (task.cadence == WireRepeatChoice.Interval) stringResource(R.string.local_tasks_repeat_minutes, checkNotNull(task.minutes))
+                        else stringResource(task.cadence.label())
                     )
                 )
                 if (task.assistant != null) {
-                    task.workspace?.let { TaskCaption(stringResource(R.string.task_space_selected, taskSpaceLabel(it))) }
-                    if (task.workspaceMissing) TaskError(R.string.task_space_changed)
+                    task.assistant?.workspace?.let { TaskCaption(stringResource(R.string.task_space_selected, taskSpaceLabel(it))) }
+                    if (task.assistant.workspace_missing) TaskError(R.string.task_space_changed)
                     TaskCaption(
                         if (assistantName == null) stringResource(R.string.local_tasks_assistant_unavailable)
                         else stringResource(R.string.local_tasks_assigned_assistant, assistantName)
@@ -120,20 +117,23 @@ private fun TaskPlanCard(
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.local_tasks_run_now)) },
-                        enabled = !mutating && modelIssue == null && !ownerMissing && !task.workspaceMissing,
+                        enabled = !mutating && task.can_run,
                         onClick = {
                             menu = false
                             onRun()
                         },
                     )
-                    if (next != null || canResume) {
-                        val enabling = next == null
+                    task.toggle?.let { toggle ->
+                        val label = when (toggle) {
+                            WirePlanToggle.Pause -> R.string.local_tasks_pause
+                            WirePlanToggle.Resume -> R.string.local_tasks_resume
+                        }
                         DropdownMenuItem(
-                            text = { Text(stringResource(if (enabling) R.string.local_tasks_resume else R.string.local_tasks_pause)) },
-                            enabled = !mutating && (!enabling || (!ownerMissing && modelIssue == null)),
+                            text = { Text(stringResource(label)) },
+                            enabled = !mutating,
                             onClick = {
                                 menu = false
-                                onToggle(enabling)
+                                onToggle(toggle)
                             },
                         )
                     }
@@ -149,12 +149,12 @@ private fun TaskPlanCard(
             }
         }
         TaskCaption(
-            when {
-                running -> stringResource(R.string.local_tasks_run_running)
-                next != null && next <= now -> stringResource(R.string.local_tasks_waiting)
-                next != null -> stringResource(R.string.local_tasks_next, taskDateTime(next, task.zone))
-                canResume -> stringResource(R.string.local_tasks_paused)
-                else -> stringResource(R.string.local_tasks_no_next)
+            if (running) stringResource(R.string.local_tasks_run_running) else when (state) {
+                WireCalendarState.Waiting -> stringResource(R.string.local_tasks_waiting)
+                is WireCalendarState.Due -> stringResource(R.string.local_tasks_next, taskDateTime(state.at, task.timing.zone))
+                WireCalendarState.Paused -> stringResource(R.string.local_tasks_paused)
+                WireCalendarState.Ended -> stringResource(R.string.local_tasks_no_next)
+                WireCalendarState.ZoneLost -> stringResource(R.string.local_tasks_timezone_lost)
             }
         )
         if (modelIssue != null) TaskError(modelIssue)
@@ -196,21 +196,19 @@ private fun taskDateTime(epoch: Long, zone: String? = null): String = DateTimeFo
     .withZone(zone?.let(ZoneId::of) ?: ZoneId.systemDefault())
     .format(Instant.ofEpochMilli(epoch))
 
-private data class EditSession(val row: CalendarRow?, val options: TaskOptions)
+private data class EditSession(val row: WirePlanCard?, val options: TaskOptions)
 private data class ConfirmChange(
-    val row: CalendarRow,
-    val change: TaskBinding.Change,
-    val request: String = java.util.UUID.randomUUID().toString(),
+    val row: WirePlanCard,
+    val change: WireClockChange,
 )
 
-private val JsonObject.taskRows get() = getValue("entries").jsonArray.map { it.jsonObject }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun TaskCenterScreen(
     resident: AndroidResident,
     assistant: String?,
-    link: JsonObject?,
+    link: WireTaskLink?,
     names: Map<String, String>,
     onBack: () -> Unit,
     onOpenNotifications: () -> Unit,
@@ -223,12 +221,12 @@ internal fun TaskCenterScreen(
     val activeScroll = rememberLazyListState()
     val plansScroll = rememberLazyListState()
     val historyScroll = rememberLazyListState()
-    var plans by remember { mutableStateOf<List<CalendarRow>?>(null) }
+    var plans by remember { mutableStateOf<List<WirePlanCard>?>(null) }
     var morePlans by remember { mutableStateOf(false) }
-    var active by remember { mutableStateOf<List<JsonObject>?>(null) }
-    var chats by remember { mutableStateOf(emptyList<com.henry.dalapp.ui.screens.InboxRow>()) }
-    var history by remember { mutableStateOf<List<JsonObject>?>(null) }
-    var moreHistory by remember { mutableStateOf<JsonObject?>(null) }
+    var active by remember { mutableStateOf<List<WireTaskRow>?>(null) }
+    var chats by remember { mutableStateOf(emptyList<WireEntry>()) }
+    var history by remember { mutableStateOf<List<WireTaskRow>?>(null) }
+    var moreHistory by remember { mutableStateOf<WireBeforeTask?>(null) }
     var editor by remember { mutableStateOf<EditSession?>(null) }
     var confirm by remember { mutableStateOf<ConfirmChange?>(null) }
     var issue by remember { mutableStateOf<Int?>(null) }
@@ -240,7 +238,7 @@ internal fun TaskCenterScreen(
     }
     LaunchedEffect(resident, updated) {
         try {
-            notificationsAvailable = resident.read { command("phone_controls").jsonObject.flag("alerts") } &&
+            notificationsAvailable = resident.read { WirePhoneControls.read(command(Command.PhoneControls())).alerts } &&
                 androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { issue = e.chatIssue() }
@@ -262,7 +260,7 @@ internal fun TaskCenterScreen(
             }
         }
     }
-    fun edit(row: CalendarRow?) = submit(false) { editor = EditSession(row, binding.options()) }
+    fun edit(row: WirePlanCard?) = submit(false) { editor = EditSession(row, binding.options()) }
     var journal by remember(link) { mutableStateOf(link) }
     val shown = journal
     if (shown != null) {
@@ -297,21 +295,38 @@ internal fun TaskCenterScreen(
             }
             if (tab == TasksTab.HISTORY) {
                 val page = binding.entries(false)
-                history = page.taskRows
-                moreHistory = page["more"] as? JsonObject
+                history = page.entries
+                moreHistory = page.more
             }
             do {
-                val open = mutableListOf<JsonObject>()
-                var cursor: JsonObject? = null
+                val open = mutableListOf<WireTaskRow>()
+                var cursor: WireBeforeTask? = null
                 do {
                     val page = binding.entries(true, cursor)
-                    open.addAll(page.taskRows)
-                    cursor = page["more"] as? JsonObject
+                    open.addAll(page.entries)
+                    cursor = page.more
                 } while (cursor != null)
                 active = open
                 if (tab == TasksTab.ACTIVE) chats = binding.chats()
-                if (tab == TasksTab.HISTORY || (tab == TasksTab.PLANS && open.isEmpty())) break
-                delay(if (open.isEmpty()) 1400 else 400)
+                if (tab == TasksTab.HISTORY) break
+                if (tab == TasksTab.PLANS) {
+                    val visible = plans.orEmpty()
+                    val delayMs = if (open.isNotEmpty() || visible.any { it.state == WireCalendarState.Waiting }) {
+                        1400L
+                    } else {
+                        visible.mapNotNull { (it.state as? WireCalendarState.Due)?.at }.minOrNull()
+                            ?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) } ?: break
+                    }
+                    delay(delayMs)
+                    val visibleCount = plans.orEmpty().size
+                    val refreshed = mutableListOf<WirePlanCard>()
+                    do {
+                        val page = binding.calendars(refreshed.lastOrNull()?.id)
+                        refreshed.addAll(page)
+                        morePlans = page.size == TaskBinding.PAGE
+                    } while (morePlans && refreshed.size < visibleCount)
+                    plans = refreshed
+                } else delay(if (open.isEmpty()) 1400 else 400)
             } while (true)
         } catch (e: CancellationException) {
             throw e
@@ -319,7 +334,7 @@ internal fun TaskCenterScreen(
             issue = e.chatIssue()
         }
     }
-    val openPlans = active.orEmpty().map { it.number("plan") }.toSet()
+    val openPlans = active.orEmpty().map { it.plan }.toSet()
     Box(Modifier.fillMaxSize()) {
         SubPageScaffold(
             title = stringResource(R.string.local_tasks_title),
@@ -369,15 +384,15 @@ internal fun TaskCenterScreen(
                 }
                 when (tab) {
                     TasksTab.ACTIVE -> {
-                        items(chats, key = { "chat:" + it.key }) { row ->
+                        items(chats, key = { "chat:" + it.address }) { row ->
                             TaskSurface {
                                 TaskHeading(row.name)
                                 TaskCaption(row.excerpt)
                                 FlowRow {
-                                    TextButton({ chat(row.key) }) {
+                                    TextButton({ chat(row.address) }) {
                                         Text(stringResource(if (row.attention) R.string.local_tasks_open_approval else R.string.local_tasks_open_chat))
                                     }
-                                    TextButton({ submit { binding.stop(TurnRef(row.key, checkNotNull(row.run))) } }, enabled = !mutating) {
+                                    TextButton({ submit { binding.stop(TurnRef(row.address, checkNotNull(row.run))) } }, enabled = !mutating) {
                                         Text(stringResource(R.string.local_tasks_stop))
                                     }
                                 }
@@ -386,7 +401,7 @@ internal fun TaskCenterScreen(
                         if (active == null) item { TaskCaption(stringResource(R.string.local_tasks_loading)) }
                         else if (active.isNullOrEmpty() && chats.isEmpty()) item { TaskCaption(stringResource(R.string.local_tasks_no_active)) }
                         items(active.orEmpty(), key = { it.entryKey }) { row ->
-                            TaskRunCard(binding, row, names, mutating, true, { journal = row.taskLink }) { submit(action = it) }
+                            TaskRunCard(binding, row, names, mutating, true, { journal = row.link }) { submit(action = it) }
                         }
                     }
 
@@ -395,14 +410,16 @@ internal fun TaskCenterScreen(
                         else if (plans.isNullOrEmpty()) item { TaskCaption(stringResource(R.string.local_tasks_no_plans)) }
                         items(plans.orEmpty(), key = { it.id }) { row ->
                             TaskPlanCard(
-                                row, row.id in openPlans, mutating, row.assistant?.let(names::get),
-                                if (row.needsReview) R.string.local_tasks_stale_editor else null,
+                                row, row.id in openPlans, mutating, row.assistant?.target?.assistant?.let(names::get),
+                                if (row.assistant?.needs_confirmation == true) R.string.vps_needs_review else null,
                                 { edit(row) }, { tab = TasksTab.ACTIVE },
-                                { confirm = ConfirmChange(row, TaskBinding.Change.Run) },
-                                { enable ->
-                                    if (enable) confirm = ConfirmChange(row, TaskBinding.Change.Resume)
-                                    else submit { binding.change(row, TaskBinding.Change.Pause) }
-                                }, { confirm = ConfirmChange(row, TaskBinding.Change.Delete) }
+                                { confirm = ConfirmChange(row, WireClockChange.Run(java.util.UUID.randomUUID().toString())) },
+                                { toggle ->
+                                    when (toggle) {
+                                        WirePlanToggle.Resume -> confirm = ConfirmChange(row, WireClockChange.Resume)
+                                        WirePlanToggle.Pause -> submit { binding.change(row, WireClockChange.Pause) }
+                                    }
+                                }, { confirm = ConfirmChange(row, WireClockChange.Delete) }
                             )
                         }
                         if (morePlans) item {
@@ -421,15 +438,15 @@ internal fun TaskCenterScreen(
                         if (history == null) item { TaskCaption(stringResource(R.string.local_tasks_loading)) }
                         else if (history.isNullOrEmpty()) item { TaskCaption(stringResource(R.string.local_tasks_no_history)) }
                         items(history.orEmpty(), key = { it.entryKey }) { row ->
-                            TaskRunCard(binding, row, names, mutating, false, { journal = row.taskLink }) { submit(action = it) }
+                            TaskRunCard(binding, row, names, mutating, false, { journal = row.link }) { submit(action = it) }
                         }
                         moreHistory?.let { cursor ->
                             item {
                                 TextButton({
                                     submit(false) {
                                         val page = binding.entries(false, cursor)
-                                        history = history.orEmpty() + page.taskRows
-                                        moreHistory = page["more"] as? JsonObject
+                                        history = history.orEmpty() + page.entries
+                                        moreHistory = page.more
                                     }
                                 }, enabled = !mutating) { Text(stringResource(R.string.resident_earlier)) }
                             }
@@ -442,12 +459,12 @@ internal fun TaskCenterScreen(
 
     confirm?.let { pending ->
         val task = pending.row
-        val removing = pending.change == TaskBinding.Change.Delete
+        val removing = pending.change == WireClockChange.Delete
         val action = when (pending.change) {
-            TaskBinding.Change.Resume -> R.string.local_tasks_resume
-            TaskBinding.Change.Run -> R.string.local_tasks_run_now
-            TaskBinding.Change.Delete -> R.string.local_tasks_delete
-            TaskBinding.Change.Pause -> R.string.local_tasks_pause
+            WireClockChange.Resume -> R.string.local_tasks_resume
+            is WireClockChange.Run -> R.string.local_tasks_run_now
+            WireClockChange.Delete -> R.string.local_tasks_delete
+            WireClockChange.Pause -> R.string.local_tasks_pause
         }
         AlertDialog(
             onDismissRequest = { confirm = null },
@@ -459,13 +476,14 @@ internal fun TaskCenterScreen(
                         TaskCaption(stringResource(R.string.local_tasks_reconfirm))
                         Text(task.title)
                         task.assistant?.let { who ->
-                            Text(stringResource(R.string.local_tasks_assigned_assistant, names.getValue(who)))
+                            Text(names[who.target.assistant]?.let { stringResource(R.string.local_tasks_assigned_assistant, it) }
+                                ?: stringResource(R.string.local_tasks_assistant_unavailable))
                             Text(
                                 stringResource(
                                     R.string.local_tasks_preview_settings,
-                                    checkNotNull(task.model),
-                                    task.workspace?.let { taskSpaceLabel(it) } ?: stringResource(R.string.task_space_none),
-                                    stringResource(checkNotNull(task.mode).label())
+                                    who.model,
+                                    who.workspace?.let { taskSpaceLabel(it) } ?: stringResource(R.string.task_space_none),
+                                    stringResource(who.mode.label())
                                 )
                             )
                         }
@@ -478,10 +496,12 @@ internal fun TaskCenterScreen(
                 InFocusedWindow { focused ->
                     TextButton(enabled = !mutating && task.id !in openPlans, onClick = {
                         submit {
-                            binding.change(task, pending.change, pending.request, focused)
+                            val link = binding.change(task, pending.change, focused)
                             confirm = null
-                            if (pending.change == TaskBinding.Change.Run) {
-                                tab = if (task.assistant == null) TasksTab.HISTORY else TasksTab.ACTIVE
+                            tab = when (link) {
+                                is WireTaskLink.Clock -> TasksTab.HISTORY
+                                is WireTaskLink.Run -> TasksTab.ACTIVE
+                                null -> tab
                             }
                         }
                     }) { Text(stringResource(action)) }
@@ -492,48 +512,43 @@ internal fun TaskCenterScreen(
     }
 }
 
-private val JsonObject.taskLink get() = buildJsonObject {
-    val run = this@taskLink.getValue("run").jsonPrimitive.longOrNull
-    if (run != null) put("Run", run) else put("Clock", this@taskLink.number("clock"))
-}
+private val WireTaskRow.entryKey: String get() = com.henry.dalapp.taskLocation(link).toString()
+private val WireTaskRow.runId: Long? get() = (link as? WireTaskLink.Run)?.value
 
-private val JsonObject.entryKey: String get() =
-    getValue("run").jsonPrimitive.longOrNull?.let { "run:$it" } ?: "clock:" + number("clock")
-
-private fun taskStatus(status: String) = when (status) {
-    "Active" -> R.string.local_tasks_run_running
-    "Approval" -> R.string.local_tasks_open_approval
-    "Suspended" -> R.string.local_tasks_run_continuing
-    "Completed", "Matched" -> R.string.local_tasks_run_succeeded
-    "Clear", "Repeated" -> R.string.local_tasks_run_quiet
-    "Baseline" -> R.string.resident_release_first
-    "Unknown" -> R.string.resident_check_receipt
-    "Interrupted" -> R.string.local_tasks_run_interrupted
-    "Stopped", "Denied" -> R.string.local_tasks_run_stopped
-    "Failed" -> R.string.local_tasks_run_failed
-    else -> error("task status")
+private fun taskStatus(status: WireTaskOutcome) = when (status) {
+    WireTaskOutcome.Active -> R.string.local_tasks_run_running
+    WireTaskOutcome.Approval -> R.string.local_tasks_open_approval
+    WireTaskOutcome.Suspended -> R.string.local_tasks_run_continuing
+    WireTaskOutcome.Completed, WireTaskOutcome.Matched -> R.string.local_tasks_run_succeeded
+    WireTaskOutcome.Clear, WireTaskOutcome.Repeated -> R.string.local_tasks_run_quiet
+    WireTaskOutcome.Baseline -> R.string.resident_release_first
+    WireTaskOutcome.Unknown -> R.string.resident_check_receipt
+    WireTaskOutcome.Interrupted -> R.string.local_tasks_run_interrupted
+    WireTaskOutcome.Stopped -> R.string.local_tasks_run_stopped
+    WireTaskOutcome.Denied -> R.string.vps_denied
+    WireTaskOutcome.Failed -> R.string.local_tasks_run_failed
 }
 
 @Composable
 private fun TaskRunCard(
     binding: TaskBinding,
-    row: JsonObject,
+    row: WireTaskRow,
     names: Map<String, String>,
     busy: Boolean,
     controls: Boolean,
     open: (() -> Unit)?,
     submit: (suspend () -> Unit) -> Unit
 ) {
-    val title = row.string("title")
-    val status = row.string("status")
-    val owner = row.getValue("assistant").jsonPrimitive.contentOrNull
-    val run = row.getValue("run").jsonPrimitive.longOrNull
+    val title = row.title
+    val status = row.status
+    val owner = row.assistant
+    val run = row.runId
     val ref = if (owner == null) null else TurnRef(owner, checkNotNull(run))
     var expanded by rememberSaveable(row.entryKey) { mutableStateOf(open == null) }
-    var detail by remember(row.entryKey, status) { mutableStateOf<JsonObject?>(null) }
+    var detail by remember(row.entryKey, status) { mutableStateOf<WireTaskLog?>(null) }
     var problem by remember(row.entryKey) { mutableStateOf<Int?>(null) }
     LaunchedEffect(expanded, run, status) {
-        if (run != null && (expanded || status == "Suspended")) {
+        if (run != null && (expanded || status == WireTaskOutcome.Suspended)) {
             problem = null
             try {
                 detail = binding.detail(run)
@@ -544,42 +559,35 @@ private fun TaskRunCard(
             }
         }
     }
-    val excerpt = row.getValue("answer").jsonPrimitive.contentOrNull
-    val result = when {
-        row.string("kind") == "Release" && status == "Failed" -> stringResource(
-            when (excerpt) {
-                "limited" -> R.string.resident_release_limit
-                "missing" -> R.string.resident_release_missing
-                "oversize", "malformed" -> R.string.resident_release_invalid
-                else -> R.string.resident_release_connect
-            }
-        )
-
-        expanded -> detail?.get("answer")?.jsonPrimitive?.contentOrNull ?: excerpt
-
-        else -> excerpt
+    val result = when (row.release_issue) {
+        WireReleaseIssue.Limited -> stringResource(R.string.resident_release_limit)
+        WireReleaseIssue.Missing -> stringResource(R.string.resident_release_missing)
+        WireReleaseIssue.Oversize, WireReleaseIssue.Malformed -> stringResource(R.string.resident_release_invalid)
+        WireReleaseIssue.Network, WireReleaseIssue.Unavailable -> stringResource(R.string.resident_release_connect)
+        null -> if (expanded) detail?.answer ?: row.answer else row.answer
     }
 
     TaskSurface {
         TaskHeading(title)
         TaskCaption(stringResource(taskStatus(status)))
-        (row["workspace"] as? JsonObject)?.let { TaskCaption(stringResource(R.string.task_space_selected, taskSpaceLabel(it))) }
-        if (owner != null) TaskCaption(stringResource(R.string.local_tasks_assigned_assistant, names.getValue(owner)))
-        TaskCaption(stringResource(R.string.local_tasks_run_started, taskDateTime(row.number("started"))))
-        if (status == "Interrupted") TaskCaption(stringResource(R.string.local_tasks_run_interrupted_hint))
-        if (expanded || ref == null) SelectionContainer { Text(row.string("instruction")) }
+        row.workspace?.let { TaskCaption(stringResource(R.string.task_space_selected, taskSpaceLabel(it))) }
+        if (owner != null) TaskCaption(names[owner]?.let { stringResource(R.string.local_tasks_assigned_assistant, it) }
+            ?: stringResource(R.string.local_tasks_assistant_unavailable))
+        TaskCaption(stringResource(R.string.local_tasks_run_started, taskDateTime(row.started)))
+        if (status == WireTaskOutcome.Interrupted) TaskCaption(stringResource(R.string.local_tasks_run_interrupted_hint))
+        if (expanded || ref == null) SelectionContainer { Text(row.instruction) }
         if (result != null) {
             if (expanded) SelectionContainer { Text(result, style = MaterialTheme.typography.bodyMedium) }
             else Text(result, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
         }
         problem?.let { TaskError(it) }
         if (controls && ref != null) {
-            val tool = row["tool"] as? JsonObject
-            val approval = row["review"] as? JsonObject
+            val tool = row.tool
+            val approval = row.review
             if (tool != null || approval != null) {
                 ScopeDecision(binding.resident, ref, title, tool, approval, names, busy, submit)
             }
-            (row["receipt"] as? JsonObject)?.unresolved(ref)?.let {
+            row.receipt?.unresolved(ref)?.let {
                 ScopeReceipt(binding.resident, it, title, busy, submit)
             }
         }
@@ -589,12 +597,12 @@ private fun TaskRunCard(
                 Text(stringResource(if (expanded) R.string.local_tasks_hide_details else R.string.local_tasks_run_details))
             }
             if (controls && ref != null) {
-                (detail?.get("cursor") as? JsonObject)?.let { cursor ->
+                detail?.cursor?.let { cursor ->
                     TextButton({ submit { binding.resume(cursor) } }, enabled = !busy) {
                         Text(stringResource(R.string.local_tasks_resume))
                     }
                 }
-                if (status != "Unknown") TextButton({ submit { binding.stop(ref) } }, enabled = !busy) {
+                if (row.can_stop) TextButton({ submit { binding.stop(ref) } }, enabled = !busy) {
                     Text(stringResource(R.string.local_tasks_stop))
                 }
             }
@@ -602,10 +610,12 @@ private fun TaskRunCard(
     }
 }
 
+private data class JournalFailure(val label: Int, val retryable: Boolean)
+
 @Composable
 private fun TaskJournal(
     binding: TaskBinding,
-    link: JsonObject,
+    link: WireTaskLink,
     names: Map<String, String>,
     refresh: Int,
     busy: Boolean,
@@ -613,18 +623,19 @@ private fun TaskJournal(
     back: () -> Unit,
     submit: (suspend () -> Unit) -> Unit
 ) {
-    var shown by remember(link) { mutableStateOf<JsonObject?>(null) }
+    var shown by remember(link) { mutableStateOf<WireTaskRow?>(null) }
     var transcript by remember(link) { mutableStateOf<PrivateTurn?>(null) }
-    var error by remember(link) { mutableStateOf<Int?>(null) }
+    var error by remember(link) { mutableStateOf<JournalFailure?>(null) }
+    var reread by remember(link) { mutableStateOf(0) }
     BackHandler(onBack = back)
-    LaunchedEffect(link, refresh) {
+    LaunchedEffect(link, refresh, reread) {
         try {
             do {
                 val row = binding.entry(link)
                 shown = row
-                val running = row.flag("active")
-                val run = row.getValue("run").jsonPrimitive.longOrNull
-                if (run != null && (!running || transcript == null || row["tool"] is JsonObject)) {
+                val running = row.active
+                val run = row.runId
+                if (run != null && (!running || transcript == null || row.tool != null)) {
                     transcript = binding.transcript(run)
                 }
                 error = null
@@ -637,8 +648,8 @@ private fun TaskJournal(
             if (e is HomeFailure && e.code == "missing") {
                 shown = null
                 transcript = null
-                error = R.string.local_tasks_journal_missing
-            } else error = e.chatIssue()
+                error = JournalFailure(R.string.local_tasks_journal_missing, retryable = false)
+            } else error = JournalFailure(e.chatIssue(), retryable = (e as? HomeFailure)?.code != "denied")
         }
     }
     SubPageScaffold(stringResource(R.string.local_tasks_open_result), back) { padding ->
@@ -647,18 +658,26 @@ private fun TaskJournal(
             contentPadding = PaddingValues(DalappSpacing.Page),
             verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)
         ) {
-            (issue ?: error)?.let { message -> item { TaskError(message) } }
+            issue?.let { message -> item { TaskError(message) } }
+            error?.let { failure ->
+                item {
+                    TaskError(failure.label)
+                    if (failure.retryable) TextButton({ reread++ }) {
+                        Text(stringResource(R.string.message_retry_step))
+                    }
+                }
+            }
             val current = shown
             if (current == null) {
                 if (error == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             } else {
-                item { TaskRunCard(binding, current, names, busy, current.flag("active"), null, submit) }
+                item { TaskRunCard(binding, current, names, busy, current.active, null, submit) }
                 val journal = transcript
                 if (journal != null) {
                     val tools = groupReceipts(journal.lines).filter { it.batches.isNotEmpty() }
-                    items(tools, key = { it.message.id }) { batch -> ToolHistory(batch, null) }
+                    items(tools, key = { it.message.id }) { batch -> ToolHistory(batch, null, journal.toolHistory) }
                     if (journal.audience != null) item {
-                        val ref = TurnRef(current.string("assistant"), current.number("run"))
+                        val ref = TurnRef(checkNotNull(current.assistant), checkNotNull(current.runId))
                         ReleasedParts(binding.resident, ref, journal.audience)
                     }
                 }

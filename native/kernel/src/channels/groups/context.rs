@@ -5,7 +5,7 @@ use crate::chat::{self, CompactionChoice, Message};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-#[derive(Default, Deserialize)]
+#[derive(serde::Serialize, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupMeterDraft {
     body: String,
@@ -47,8 +47,8 @@ pub struct GroupStamp {
     through: i64,
     selection: i64,
     policy: i64,
-    service: String,
-    revision: i64,
+    pub service: String,
+    pub revision: i64,
     choice: CompactionChoice,
 }
 
@@ -117,7 +117,86 @@ fn target_stamp(
     ))
 }
 
-fn public_stats(db: &Connection, room: i64) -> Result<serde_json::Value> {
+#[derive(Serialize)]
+pub struct GroupPublicStats {
+    messages: i64,
+    characters: i64,
+    images: i64,
+    audio: i64,
+    files: i64,
+}
+
+#[derive(Serialize)]
+pub struct GroupMemberReading {
+    assistant: String,
+    tokens: Option<usize>,
+    limit: Option<usize>,
+    trigger: Option<usize>,
+    summary: Option<String>,
+    compactions: i32,
+    cache: Option<f64>,
+    seen: Option<GroupStamp>,
+    model: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum GroupRing {
+    Unknown,
+    Pending {
+        assistant: String,
+    },
+    Estimate {
+        assistant: String,
+        percent: i32,
+        single: bool,
+        complete: bool,
+    },
+}
+
+fn ring(rows: &[GroupMemberReading], mentions: &[String]) -> GroupRing {
+    let mut total = 0;
+    let mut known = 0;
+    let mut last = None;
+    let mut top: Option<(&str, f64)> = None;
+    for row in rows {
+        if !mentions.is_empty() && !mentions.contains(&row.assistant) {
+            continue;
+        }
+        total += 1;
+        last = Some(&row.assistant);
+        if let (Some(tokens), Some(limit)) = (row.tokens, row.limit.filter(|n| *n > 0)) {
+            known += 1;
+            let ratio = tokens as f64 / limit as f64;
+            if top.is_none_or(|(_, best)| ratio > best) {
+                top = Some((&row.assistant, ratio));
+            }
+        }
+    }
+    match (top, last) {
+        (Some((assistant, ratio)), _) => GroupRing::Estimate {
+            assistant: assistant.to_owned(),
+            percent: (ratio * 100.0) as i32,
+            single: total == 1,
+            complete: known == total,
+        },
+        (None, Some(assistant)) if total == 1 => GroupRing::Pending {
+            assistant: assistant.clone(),
+        },
+        _ => GroupRing::Unknown,
+    }
+}
+
+#[derive(Serialize)]
+pub struct GroupUsage {
+    ring: GroupRing,
+    members: Vec<GroupMemberReading>,
+    totals: Option<GroupPublicStats>,
+    busy: bool,
+    history: GroupHistory,
+}
+
+fn public_stats(db: &Connection, room: i64) -> Result<GroupPublicStats> {
     db.query_row("WITH files(kind) AS (
         SELECT CASE WHEN a.kind='IMAGE' THEN 'image' WHEN a.mime LIKE 'audio/%' THEN 'audio' ELSE 'file' END
         FROM ch_posts p JOIN chat_attachments a ON a.post=p.id WHERE p.room=?1
@@ -126,10 +205,9 @@ fn public_stats(db: &Connection, room: i64) -> Result<serde_json::Value> {
     ) SELECT count(*),coalesce(sum(length(body)),0),
         (SELECT count(*) FROM files WHERE kind='image'),(SELECT count(*) FROM files WHERE kind='audio'),
         (SELECT count(*) FROM files WHERE kind NOT IN ('image','audio'))
-        FROM ch_posts WHERE room=?1 AND profile=0",[room],|r|Ok(json!({
-        "messages":r.get::<_,i64>(0)?,"characters":r.get::<_,i64>(1)?,
-        "images":r.get::<_,i64>(2)?,"audio":r.get::<_,i64>(3)?,"files":r.get::<_,i64>(4)?
-    }))).map_err(Into::into)
+        FROM ch_posts WHERE room=?1 AND profile=0",[room],|r| Ok(GroupPublicStats {
+            messages: r.get(0)?, characters: r.get(1)?, images: r.get(2)?, audio: r.get(3)?, files: r.get(4)?,
+        })).map_err(Into::into)
 }
 
 fn cache(db: &Connection, v: &View) -> Result<Option<f64>> {
@@ -153,7 +231,7 @@ impl Home {
         details: bool,
         draft: GroupMeterDraft,
         inputs: &chat::ContextMeter<'_>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<GroupUsage> {
         let mut state = self.state()?;
         Grant::owner(&state.db, owner)?;
         current(&state.db, &self.id, group)?;
@@ -198,16 +276,25 @@ impl Home {
         for who in &group.members {
             let v = idle_member(db, group, who)?;
             let (through, summary) = checkpoint(db, v.room, who)?;
-            let mut reading = json!({"assistant":who});
+            let mut reading = GroupMemberReading {
+                assistant: who.clone(),
+                tokens: None,
+                limit: None,
+                trigger: None,
+                summary: None,
+                compactions: 0,
+                cache: None,
+                seen: None,
+                model: None,
+            };
             if details {
-                let compactions: i64 = db.query_row(
+                reading.compactions = db.query_row(
                     "SELECT count(*) FROM ch_group_checkpoints WHERE room=? AND assistant=?",
                     params![v.room, who],
                     |r| r.get(0),
                 )?;
-                reading["summary"] = json!(summary);
-                reading["compactions"] = json!(compactions);
-                reading["cache"] = json!(cache(db, &v)?);
+                reading.summary = summary.clone();
+                reading.cache = cache(db, &v)?;
             }
             if let Some(main) = chat::selection(db, who)? {
                 let (bytes, foldable) =
@@ -218,14 +305,14 @@ impl Home {
                         (chat::cost(&projection.messages)?, projection.through > 0)
                     };
                 history.bytes.insert(who.clone(), bytes);
-                reading["limit"] = json!(main.model.window.saturating_sub(main.model.reserve));
-                reading["trigger"] = json!(chat::threshold(&main.model, choice.percent));
+                reading.limit = Some(main.model.window.saturating_sub(main.model.reserve));
+                reading.trigger = chat::threshold(&main.model, choice.percent);
                 if details {
                     match target_stamp(db, &v, &main, &choice, through) {
                         Ok((seen, name)) => {
-                            reading["model"] = json!(name);
+                            reading.model = Some(name);
                             if foldable && !busy {
-                                reading["seen"] = json!(seen);
+                                reading.seen = Some(seen);
                             }
                         }
                         Err(Error::Missing | Error::Stale | Error::Conflict) => (),
@@ -259,12 +346,15 @@ impl Home {
             // An expired or changed incoming file invalidates this editor
             // estimate only. Existing public history and compaction stamps
             // were read independently and remain usable.
-            let current = match attachments::draft_items(self, &model, question(event, who), files) {
+            let current = match attachments::draft_items(self, &model, question(event, who), files)
+            {
                 Ok(current) => current,
-                Err(Error::Content | Error::Storage | Error::Io(_)) if !files.is_empty() => continue,
+                Err(Error::Content | Error::Storage | Error::Io(_)) if !files.is_empty() => {
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
-            readings[index]["tokens"] = json!(next.units(
+            readings[index].tokens = Some(next.units(
                 self,
                 inputs,
                 &target,
@@ -274,7 +364,13 @@ impl Home {
                 bytes.saturating_add(post).saturating_add(current),
             )?);
         }
-        Ok(json!({"members":readings,"totals":totals,"busy":busy,"history":history}))
+        Ok(GroupUsage {
+            ring: ring(&readings, &mentions),
+            members: readings,
+            totals,
+            busy,
+            history,
+        })
     }
 
     pub fn compact_group(

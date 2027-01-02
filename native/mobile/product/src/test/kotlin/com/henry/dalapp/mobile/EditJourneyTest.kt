@@ -4,6 +4,8 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WirePhase
 import com.henry.dalapp.session.UiMessages
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -39,10 +41,7 @@ internal class EditJourneyTest : OriginalScreenJourney() {
                 models.choose(resident.chat.page(id).stamp, models.directory(id).first.single().toPresets().single())
                 id
             }
-            val project = h.command("project") {
-                put("target", h.target(id))
-                put("name", "气象")
-            }.jsonObject.getValue("id")
+            val project = h.command(Command.Project(h.recipient(id), "气象")).jsonObject.getValue("id")
             respond = { upload ->
                 if (upload.body.contains(addition)) frame(buildJsonObject { put("content", oldAnswer) }, "stop")
                 else tool(
@@ -73,7 +72,7 @@ internal class EditJourneyTest : OriginalScreenJourney() {
                 await { has(oldAnswer) && has(addition) }
                 assertEquals(2, calls.size)
                 assertTrue(calls.last().body.contains("call-file_write"))
-                await { !h.command("inbox").jsonArray.single().jsonObject.flag("unread") }
+                await { !h.command(Command.Inbox).jsonArray.single().jsonObject.flag("unread") }
                 type(draft)
                 button(original)
                 icon(getString(R.string.message_edit))
@@ -101,7 +100,7 @@ internal class EditJourneyTest : OriginalScreenJourney() {
                     stream.sink.write(bytes, bytes.size)
                     await { has(partial) }
                     icon(getString(com.henry.dalapp.designsystem.R.string.status_stop_replying))
-                    await { runBlocking { resident.chat.page(id).turns.first().phase == "Stopping" } }
+                    await { runBlocking { resident.chat.page(id).turns.first().phase == WirePhase.Stopping } }
                 } finally {
                     stream.sink.close()
                 }
@@ -121,7 +120,7 @@ internal class EditJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.resident_end_keep_record))
                 await {
                     !has(getString(R.string.resident_check_receipt)) &&
-                        runBlocking { resident.chat.page(who).turns.first().phase == "Stopped" }
+                        runBlocking { resident.chat.page(who).turns.first().phase == WirePhase.Stopped }
                 }
                 assertTrue(nodes().any { it.config.getOrNull(SemanticsProperties.EditableText)?.text == draft })
             }

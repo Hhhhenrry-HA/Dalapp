@@ -1,20 +1,21 @@
 package com.henry.dalapp.ui.navigation
 
-import com.henry.dalapp.storage.WorkHead
+import com.henry.dalapp.contract.resident.WireTaskLink
+import com.henry.dalapp.contract.resident.WireWorkHead
 import com.henry.dalapp.mobile.ChatLocation
 
 internal sealed interface Route {
     data object Messages : Route
     data object Contacts : Route
     data object Me : Route
-    data class Chat(val id: String, val thread: WorkHead? = null, val search: Boolean = false, val hit: ChatLocation? = null) : Route
+    data class Chat(val id: String, val thread: WireWorkHead? = null, val search: Boolean = false, val hit: ChatLocation? = null) : Route
     data class Contact(val id: String) : Route
     data class Hosted(val address: String) : Route
     data class Persona(val id: String?) : Route
     data class Search(val id: String? = null) : Route
     data class Workspace(val id: String, val source: Chat? = null) : Route
     data class Presets(val id: String?) : Route
-    data class Tasks(val assistantId: String? = null, val link: kotlinx.serialization.json.JsonObject? = null) : Route
+    data class Tasks(val assistantId: String? = null, val link: WireTaskLink? = null) : Route
     data class PrivateMemory(val id: String) : Route
     data class Skills(val source: Chat? = null) : Route
     data class Group(val room: Long?, val hit: Long? = null) : Route

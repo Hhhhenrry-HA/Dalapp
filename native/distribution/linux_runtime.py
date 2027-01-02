@@ -1,4 +1,4 @@
-"""Inspect an independently pinned, installed Linux host before executing it."""
+"""Independent, read-only installation checks for the disposable CI account."""
 
 import json
 import os
@@ -43,13 +43,8 @@ def invoke(step, *args, timeout=15, allowed=(0,), payload=None, expected=None):
     return completed
 
 
-def receipt(program, action, root, expected=None, *, source=None):
-    timeout = 70 if action in ("init", "wait-ready") else 10
-    extra = ()
-    if action == "upgrade37":
-        extra = (source,)
-        timeout = 900
-    result = invoke(action, program, action, root, *extra, timeout=timeout, allowed=(0, 1), expected=expected)
+def receipt(program, action, root, expected):
+    result = invoke(action, program, action, root, timeout=10, allowed=(0, 1), expected=expected)
     try:
         value = json.loads(result.stdout)
     except ValueError:
@@ -58,19 +53,9 @@ def receipt(program, action, root, expected=None, *, source=None):
         raise Failure(action, "HOST", detail=value["error"])
     if result.returncode:
         raise Failure(action, "UNCONFIRMED")
-    if action == "check-runtime":
-        if value != {"ok": None}:
-            raise Failure(action, "UNCONFIRMED")
-        return
-    if action == "wait-ready":
-        ok = value.get("ok") if isinstance(value, dict) else None
-        pid = ok.pop("pid", None) if isinstance(ok, dict) else None
-        if type(pid) is not int or pid <= 0:
-            raise Failure(action, "UNCONFIRMED")
     if not layout.identity(value) or not layout.HOME_ID.fullmatch(value["ok"]["home"]):
         raise Failure(action, "UNCONFIRMED")
-    home = value["ok"]["home"]
-    return (home, pid) if action == "wait-ready" else home
+    return value["ok"]["home"]
 
 
 def private_file(path, limit, mode):
@@ -92,14 +77,3 @@ def verified_slot(user, token):
     r.require(r.metadata(arch, data) == target, "ARTIFACT_MISMATCH")
     r.require(r.elf_arch(data, runtime=True) == arch, "ARCH_MISMATCH")
     return program
-
-
-def check_runtime(program, root):
-    # The trusted GNU loader catches missing direct/transitive dependencies
-    # and incompatible libc symbol versions. TLS is loaded by the host itself.
-    loader = r.TARGETS[native_arch()].loader
-    invoke("loader", loader, "--verify", program)
-    invoke("dependencies", loader, "--list", program)
-    r.require(Path("/proc/self/fd").is_dir(), "PROC")
-    r.require(Path("/usr/share/zoneinfo/UTC").is_file(), "TZDATA")
-    receipt(program, "check-runtime", root)

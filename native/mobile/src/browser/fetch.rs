@@ -1,18 +1,57 @@
 use super::{Bridge, Code, access::Access, operation::address};
-use crate::network::Network;
+use crate::{
+    http::WebMetadata,
+    network::{Network, WebGateway, WebRoute},
+};
 use dalapp_resident::HttpRequest;
-use serde_json::{Value, json};
-use std::{io::Read, sync::Arc};
+use serde::Serialize;
+use std::{collections::BTreeMap, io::Read, sync::Arc};
 use url::Url;
 
 const PUBLIC_CSP: &str = "default-src 'none'; worker-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline' http: https:; img-src http: https: data:; font-src http: https: data:";
 
-fn headers(fields: &Value, scripts: bool) -> Value {
-    let mut policies = fields["policies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+pub(super) struct ResourceRequest<'a> {
+    pub url: &'a str,
+    pub method: &'a str,
+    pub main: bool,
+    pub initial: bool,
+    pub agent: Option<&'a str>,
+}
+
+impl<'a> ResourceRequest<'a> {
+    pub(super) fn download(url: &'a str) -> Self {
+        Self {
+            url,
+            method: "GET",
+            main: true,
+            initial: true,
+            agent: None,
+        }
+    }
+}
+
+// The bytes after the header are an opaque response body. A response cannot
+// delegate to Chromium by omitting a field or supplying a misleading URL.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WebResourceHeader {
+    Native {
+        route: WebGateway,
+        private: bool,
+    },
+    Response {
+        url: String,
+        status: u16,
+        encoding: Option<String>,
+        mime: String,
+        headers: BTreeMap<String, String>,
+    },
+}
+
+fn headers(fields: &WebMetadata, scripts: bool) -> BTreeMap<String, String> {
+    let mut policies = fields
+        .policies
+        .iter()
         .flat_map(|p| p.split(','))
         .map(|policy| {
             policy
@@ -39,10 +78,14 @@ fn headers(fields: &Value, scripts: bool) -> Value {
         "script-src 'none'; connect-src 'none'"
     };
     policies.push(format!("{PUBLIC_CSP}; {sandbox}"));
-    let mut headers = json!({"Content-Security-Policy":policies.join(", "),
-        "X-Content-Type-Options":"nosniff", "Cache-Control":"no-store", "Referrer-Policy":"no-referrer"});
-    if let Some(disposition) = fields["disposition"].as_str() {
-        headers["Content-Disposition"] = json!(disposition);
+    let mut headers = BTreeMap::from([
+        ("Content-Security-Policy".into(), policies.join(", ")),
+        ("X-Content-Type-Options".into(), "nosniff".into()),
+        ("Cache-Control".into(), "no-store".into()),
+        ("Referrer-Policy".into(), "no-referrer".into()),
+    ]);
+    if let Some(disposition) = &fields.disposition {
+        headers.insert("Content-Disposition".into(), disposition.clone());
     }
     headers
 }
@@ -68,19 +111,14 @@ fn redirect(from: &Url, location: &str) -> Bridge<Url> {
     address(next.as_str(), false).map_err(Code::from)
 }
 
-fn parse_ip(value: &Value) -> Bridge<std::net::IpAddr> {
-    value
-        .as_str()
-        .ok_or(Code::Invalid)?
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.to_canonical())
-        .map_err(|_| Code::Invalid)
-}
-
 impl Access {
     // The only route back to Chromium's own network is a confirmed native
     // page. Anonymous pages get a bounded response and never supply cookies.
-    pub(super) fn fetch(&self, network: &Arc<Network>, request: &Value) -> Bridge<Vec<u8>> {
+    pub(super) fn fetch(
+        &self,
+        network: &Arc<Network>,
+        request: &ResourceRequest<'_>,
+    ) -> Bridge<Vec<u8>> {
         self.fetch_with_metadata(network, request)
             .map(|(bytes, _)| bytes)
     }
@@ -88,53 +126,56 @@ impl Access {
     pub(super) fn fetch_with_metadata(
         &self,
         network: &Arc<Network>,
-        request: &Value,
-    ) -> Bridge<(Vec<u8>, Value)> {
-        let head = request["method"] == "HEAD";
-        let initial = request["initial"] == true;
-        let mut url = address(request["url"].as_str().ok_or(Code::Invalid)?, self.private)
-            .map_err(Code::from)?;
-        let mut query = request.clone();
+        request: &ResourceRequest<'_>,
+    ) -> Bridge<(Vec<u8>, Option<WebMetadata>)> {
+        let head = request.method == "HEAD";
+        let initial = request.initial;
+        let mut url = address(request.url, self.private).map_err(Code::from)?;
         for hop in 0..=5 {
-            query["url"] = json!(url.as_str());
-            let mut route = self.resolve(network, &query, hop != 0)?;
-            if route["private"] != true {
-                let addresses = network.channel()?.device_addresses()?;
-                let local = addresses.as_array().ok_or(Code::Invalid)?;
-                for address in route["addresses"].as_array().ok_or(Code::Invalid)? {
-                    let ip = parse_ip(address)?;
-                    for device in local {
-                        if ip == parse_ip(device)? {
-                            return Err(Code::Denied);
-                        }
+            self.ensure_current(network)?;
+            let route = self.resolve(network, request, url.as_str(), hop != 0)?;
+            if !(self.private && matches!(&route, WebRoute::Native(_))) {
+                let local = network.channel()?.device_addresses()?;
+                for ip in route.addresses()? {
+                    if local
+                        .iter()
+                        .any(|device| ip.to_canonical() == device.to_canonical())
+                    {
+                        return Err(Code::Denied);
                     }
                 }
             }
-            if route["native"] == true {
-                return Ok((frame(&route, &[])?, Value::Null));
-            }
-            if !matches!(request["method"].as_str(), Some("GET" | "HEAD")) {
+            self.ensure_current(network)?;
+            let route = match route {
+                WebRoute::Native(route) => {
+                    let info = WebResourceHeader::Native {
+                        route,
+                        private: self.private,
+                    };
+                    return Ok((frame(&info, &[])?, None));
+                }
+                WebRoute::Anonymous(route) => route.encode().map_err(|_| Code::Invalid)?,
+            };
+            if !matches!(request.method, "GET" | "HEAD") {
                 return Err(Code::Denied);
             }
-            route["timeoutMs"] = json!(20_000);
             let mut sent = vec![];
-            if let Some(agent) = request["agent"]
-                .as_str()
-                .filter(|v| v.is_ascii() && v.len() <= 1024)
-            {
+            if let Some(agent) = request.agent.filter(|v| v.is_ascii() && v.len() <= 1024) {
                 sent.push(("User-Agent", agent.to_string()));
             }
-            let (status, fields, stream) = network.channel()?.web(
+            let response = network.channel()?.web(
                 head,
                 &HttpRequest {
                     url: url.as_str(),
                     headers: &sent,
-                    proxy: Some(&route.to_string()),
+                    proxy: Some(&route),
                     body: &[],
                     cancel: &self.cancelled,
                 },
                 (network, self.route_epoch),
-            )?;
+            );
+            self.ensure_current(network)?;
+            let (status, fields, stream) = response?;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 // Only the prepared document (loaded under its final URL) and
                 // downloads can follow redirects. A subresource callback would
@@ -142,7 +183,7 @@ impl Access {
                 if hop == 5 || !initial {
                     return Err(Code::WebRedirect);
                 }
-                url = redirect(&url, fields["location"].as_str().ok_or(Code::WebRedirect)?)
+                url = redirect(&url, fields.location.as_deref().ok_or(Code::WebRedirect)?)
                     .map_err(|_| Code::WebRedirect)?;
                 continue;
             }
@@ -158,10 +199,9 @@ impl Access {
                 dalapp_kernel::resources::MAX_INPUT_BYTES
             };
             let mut bytes = Vec::new();
-            stream
-                .take(limit as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| crate::http::web_error(e.kind()))?;
+            let read = stream.take(limit as u64 + 1).read_to_end(&mut bytes);
+            self.ensure_current(network)?;
+            read.map_err(|e| crate::http::web_error(e.kind()))?;
             if bytes.len() > limit {
                 return Err(Code::Budget);
             }
@@ -169,12 +209,18 @@ impl Access {
                 if bytes.is_empty() {
                     return Err(Code::Content);
                 }
-                return Ok((bytes, fields));
+                return Ok((bytes, Some(fields)));
             }
-            let info = json!({"url":url.as_str(),"status":status,"encoding":fields["encoding"],
-                "mime":fields["mime"].as_str().unwrap_or("application/octet-stream"),
-                "headers":headers(&fields,self.scripts)});
-            return Ok((frame(&info, &bytes)?, Value::Null));
+            let info = WebResourceHeader::Response {
+                url: url.into(),
+                status,
+                headers: headers(&fields, self.scripts),
+                encoding: fields.encoding,
+                mime: fields
+                    .mime
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+            };
+            return Ok((frame(&info, &bytes)?, None));
         }
         Err(Code::Denied)
     }
@@ -182,7 +228,7 @@ impl Access {
 
 // A length-prefixed metadata block followed by unchanged response bytes.
 // No base64 expansion and no binary data in tool output or page diagnostics.
-fn frame(info: &Value, bytes: &[u8]) -> Bridge<Vec<u8>> {
+fn frame(info: &WebResourceHeader, bytes: &[u8]) -> Bridge<Vec<u8>> {
     let data = serde_json::to_vec(info).map_err(|_| Code::Content)?;
     let mut out = Vec::with_capacity(4 + data.len() + bytes.len());
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());

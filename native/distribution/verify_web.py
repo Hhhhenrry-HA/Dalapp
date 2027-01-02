@@ -6,9 +6,9 @@ from pathlib import Path
 import secrets
 import socket
 
-import hostctl
 import layout
-import phone
+import user_service as system
+from linux_runtime import invoke, private_file, verified_slot
 import release as r
 
 
@@ -28,9 +28,14 @@ def check_portal(path, origin, frontend):
     headers = {"Host": origin.removeprefix("https://")}
     status, _, page = forward(path, "GET", "/", headers, None)
     r.require(status == 200 and f'name="dalapp-ui" content="{frontend}"'.encode() in page, "WEB_PAGE")
-    for resource in ("app.js", "desk.css"):
-        status, _, content = forward(path, "GET", f"/{frontend}/{resource}", headers, None)
-        r.require(status == 200 and content, "WEB_ASSET")
+    for resource in ("app.js", "desk.css", "generated/web.js"):
+        status, metadata, content = forward(path, "GET", f"/{frontend}/{resource}", headers, None)
+        kind = dict((key.lower(), value) for key, value in metadata).get("content-type", "")
+        expected_type = "text/css" if resource.endswith(".css") else "text/javascript"
+        r.require(status == 200 and content and kind.split(";")[0] == expected_type, "WEB_ASSET")
+    for rejected in ("/stale/app.js", f"/{frontend}/generated/web.ts", "/manifest.json"):
+        status, _, _ = forward(path, "GET", rejected, headers, None)
+        r.require(status == 404, "WEB_UNLISTED_ASSET")
     headers.update({"Content-Type": "application/json", "Origin": origin, "X-Dalapp-UI": frontend})
     for changed, expected in (({}, 200), ({"Origin": "https://other.invalid"}, 403),
                               ({"X-Dalapp-UI": "stale"}, 409)):
@@ -40,13 +45,26 @@ def check_portal(path, origin, frontend):
 
 def verify(user, assistant, frontend, browser=None):
     secret = secrets.token_hex(32)
+    token = system.managed_unit(user / layout.UNIT_DIR / layout.UNIT)
+    program = verified_slot(user, token)
+    raw = private_file(program.parent / r.MANIFEST, r.MAX_MANIFEST, 0o600)
+    pin = r.digest(raw)
+
+    def exchange(method, **fields):
+        packet = raw + r.canonical(dict(fields, method=method, secret=secret))
+        out = invoke("phone", program, "phone", pin, payload=packet, timeout=120, allowed=(0, 20))
+        greeting, line = out.stdout.splitlines()
+        reply = json.loads(line)
+        r.require(greeting == f"dalapp {pin}".encode() and reply["status"] == "ok", "PHONE_CHANNEL")
+        return reply["value"]
 
     def manage(method, **changes):
-        with hostctl.management_lock(user):
-            view = phone.inspect(user, secret)
-            r.require(view["home"] == assistant["home"], "PHONE_HOME")
-            req = {key: view[key] for key in ("home", "slot", "generation", "switch")}
-            return phone.execute(user, dict(req, method=method, secret=secret, **changes), view, None)
+        view = exchange("inspect")
+        r.require(view["home"] == assistant["home"], "PHONE_HOME")
+        if method == "inspect":
+            return view
+        req = {key: view[key] for key in ("home", "slot", "generation", "switch")}
+        return exchange(method, **req, **changes)
 
     def admin(op, **fields):
         return manage("web-admin", data=dict(op=op, **fields))

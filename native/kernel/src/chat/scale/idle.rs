@@ -113,9 +113,12 @@ fn idle_deadline_is_rechecked_and_optional_billing_does_not_block_the_owner() ->
             let hidden = serde_json::to_value(home.turn_progress(&key, &t, run, None)?).unwrap();
             assert_eq!(hidden["issue_dismissed"], true);
             assert_eq!(hidden["failure"], progress["failure"]);
-            let logs = home.diagnostics(&key)?;
-            assert!(logs["logs"][0]["error"].is_null());
-            assert_eq!(logs["logs"][1]["error"], progress["failure"]["error"]);
+            let logs = home.diagnostics(&key)?.logs;
+            assert!(logs[0].error.is_none());
+            assert_eq!(
+                logs[1].error.as_deref(),
+                progress["failure"]["error"].as_str()
+            );
             home.clear_diagnostics(&key)?;
             let cleared = serde_json::to_value(home.turn_progress(&key, &t, run, None)?).unwrap();
             assert!(cleared["failure"].is_null());

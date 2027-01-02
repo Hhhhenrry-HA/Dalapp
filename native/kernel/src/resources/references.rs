@@ -3,7 +3,14 @@
 use super::{Audience, delivery};
 use crate::{Error, Phase, Result, Target, digest};
 use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use serde_json::Value;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ReviewedReference {
+    pub name: String,
+    pub sha256: String,
+    pub bytes: usize,
+}
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -16,8 +23,12 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub(super) fn summary(&self) -> Value {
-        json!({"name":self.name,"sha256":self.hash,"bytes":self.bytes})
+    pub(super) fn summary(&self) -> ReviewedReference {
+        ReviewedReference {
+            name: self.name.clone(),
+            sha256: self.hash.clone(),
+            bytes: self.bytes,
+        }
     }
     pub(super) fn recheck(&self, db: &Connection, audience: Audience) -> Result<()> {
         if let Some(run) = self.released {

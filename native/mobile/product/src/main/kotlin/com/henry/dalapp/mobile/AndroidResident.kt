@@ -1,9 +1,11 @@
 package com.henry.dalapp.mobile
 
-import android.content.res.AssetManager
+import com.henry.dalapp.contract.resident.*
+
 import com.henry.dalapp.storage.CompressionPreference
 import com.henry.dalapp.storage.PrivateChat
-import com.henry.dalapp.storage.ResidentJson
+import com.henry.dalapp.storage.choice
+import com.henry.dalapp.storage.preference
 import com.henry.dalapp.agent.ProviderProfile
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -19,83 +21,63 @@ import kotlinx.serialization.json.*
 class AndroidResident internal constructor(factory: () -> PhoneHome) {
     private val home by lazy(factory)
     internal suspend fun <T> archiveIo(action: PhoneHome.() -> T) = withContext(Dispatchers.IO) { home.action() }
-    internal suspend fun speech(request: JsonObject, audio: ByteArray? = null) = withContext(Dispatchers.IO) {
+    internal suspend fun speech(request: WireSpeechRequest, audio: ByteArray? = null) = withContext(Dispatchers.IO) {
         home.speech(request, audio)
     }
     // WebView requests run on its worker threads. Never hold the UI mutex
     // while Rust waits for DNS, an HTTP response or a cancelled page.
-    internal fun webResource(request: JsonObject) = home.webResource(request)
+    internal fun webResource(request: WireBrowserCommand) = home.webResource(request)
 
-    internal suspend fun network(request: JsonObject) = withContext(Dispatchers.IO) {
+    internal suspend fun network(request: WireNetworkRequest) = withContext(Dispatchers.IO) {
         home.network(request)
     }
-    internal suspend fun previewTool(draft: JsonObject) = withContext(Dispatchers.IO) {
+    internal suspend fun previewTool(draft: WireToolPreview) = withContext(Dispatchers.IO) {
         home.previewTool(draft)
     }
 
-    internal suspend fun dsh(op: String, fields: JsonObjectBuilder.() -> Unit = {}) = withContext(Dispatchers.IO) {
-        home.tools("dsh") { put("op", op); fields() }.jsonObject
+    internal suspend fun dsh(command: WireDshCommand) = withContext(Dispatchers.IO) {
+        home.dsh(command)
     }
 
-    internal suspend fun vps(assets: AssetManager, request: JsonObject) = withContext(Dispatchers.IO) {
-        runInterruptible {
-            if (request["method"] == JsonPrimitive("collaborate") &&
-                (request["data"] as? JsonObject)?.get("op")?.jsonPrimitive?.content in
-                setOf("submit", "create_room", "transfer", "room", "room_post", "sync", "resolve")) {
-                changed { vps(assets, request) }
-            } else home.vps(assets, request)
-        }
-    }
-
-    // SSH waits outside the phone UI mutex. Rust reacquires the owner gate for each commit.
-    internal suspend fun deviceMcp(op: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject =
+    // SSH waits outside the UI lock. The native owner gate protects each commit.
+    internal suspend fun device(input: WireDeviceCommand, lan: Boolean = false): JsonObject =
         withContext(Dispatchers.IO) {
-            val request = buildJsonObject(fields)
-            fun dispatch() = home.tools("device_mcp") {
-                put("op", op)
-                request.forEach { (key, value) -> put(key, value) }
-            }.jsonObject
-            // The PTY handshake calls the platform on this same thread. Signal
-            // dismissal while the socket is opening, before authentication.
-            val result = if (op == "terminal_open") runInterruptible { dispatch() } else dispatch()
-            if (result["removed"] != null && result["removed"] == request["id"] &&
-                (op == "forget" || op == "uninstall") && result.string("status") == "ok") {
-                home.forgetResource(request.string("id"))
+            fun dispatch() = home.device(input, lan)
+            when (input) {
+                is WireDeviceCommand.Host, is WireDeviceCommand.Computer, is WireDeviceCommand.PhoneLink,
+                is WireDeviceCommand.TerminalOpen, is WireDeviceCommand.LocalTerminal -> runInterruptible { dispatch() }
+                is WireDeviceCommand.Collaborate -> runInterruptible {
+                    when (input.data) {
+                        is WirePeerOperation.Submit, is WirePeerOperation.CreateRoom,
+                        is WirePeerOperation.Transfer, is WirePeerOperation.Room, is WirePeerOperation.RoomPost,
+                        WirePeerOperation.Sync, is WirePeerOperation.Resolve -> changed { device(input, lan) }
+                        else -> dispatch()
+                    }
+                }
+                else -> dispatch()
             }
-            result
         }
 
     internal suspend fun settings(): CompressionPreference = read {
-        Json.decodeFromJsonElement(command("compression_preference"))
+        WireCompactionChoice.read(command(Command.CompressionPreference)).preference()
     }
 
     internal suspend fun deletePrivateHistory(owner: String, history: Long) = change {
-        command("clear_private") {
-            put("target", target(owner))
-            put("revision", history)
-        }
+        command(Command.ClearPrivate(recipient(owner), history))
     }
 
     internal suspend fun settings(seen: CompressionPreference, next: CompressionPreference) = change {
-        command("set_compression_preference") {
-            put("seen", ResidentJson.encodeToJsonElement(seen))
-            put("choice", ResidentJson.encodeToJsonElement(next))
-        }
+        command(Command.SetCompressionPreference(seen.choice(), next.choice()))
         Unit
     }
 
-    val mail = com.henry.dalapp.storage.DeviceMail { action, fields ->
-        read { command(action, fields).jsonArray }
-    }
-    val chat = PrivateChat { owner, action, fields ->
-        val request: PhoneHome.() -> JsonElement = {
-            command(action) {
-                put("target", target(owner))
-                fields()
-            }
+    internal val mail = com.henry.dalapp.storage.DeviceMail { request -> read { command(request).jsonArray } }
+    internal val chat = PrivateChat { owner, build ->
+        withContext(Dispatchers.IO) {
+            val request = build(home.recipient(owner))
+            if (request is Command.PostLocal || request is Command.TranslateMessage) home.command(request)
+            else read { command(request) }
         }
-        if (action == PrivateChat.POST_LOCAL || action == PrivateChat.TRANSLATE) withContext(Dispatchers.IO) { home.request() }
-        else read(request)
     }
     private val lock = Mutex()
     internal val changes = MutableStateFlow(0L)
@@ -112,12 +94,7 @@ class AndroidResident internal constructor(factory: () -> PhoneHome) {
     internal suspend fun submitQuestion(owner: String, request: String, system: Boolean, text: String) =
         withContext(Dispatchers.IO) {
             changed {
-                command("quick_question") {
-                    put("target", target(owner))
-                    put("request", request)
-                    put("system", system)
-                    put("text", text)
-                }.jsonPrimitive.long
+                command(Command.QuickQuestion(recipient(owner), request, text, system)).jsonPrimitive.long
             }
         }
 
@@ -140,19 +117,19 @@ internal class ProfileSlots(
     private val active = mutableMapOf<String, ByteArray>()
 
     fun forPairedHost(slot: ByteArray): ByteArray? =
-        vault.load(slot)?.json()?.jsonObject?.getValue("connection")?.toString()?.encodeToByteArray()
+        vault.load(slot)?.sealedConnection()?.toString()?.encodeToByteArray()
 
     override fun load(slot: ByteArray): ByteArray? {
         val bytes = vault.load(slot) ?: return null
         if (bytes.isEmpty()) return bytes
-        val connection = bytes.json().jsonObject.getValue("connection").jsonObject
-        active[connection.string("service")] = slot
+        val connection = bytes.sealedConnection()
+        active[WireConnection.read(connection).service] = slot
         return connection.toString().encodeToByteArray()
     }
 
-    fun restore(service: JsonObject): ProviderProfile {
-        val slot = active.getValue(service.string("id"))
-        return service.profile(checkNotNull(vault.load(slot)).json().jsonObject)
+    fun restore(service: WireService): ProviderProfile {
+        val slot = active.getValue(service.id)
+        return service.profile(checkNotNull(vault.load(slot)))
     }
 
     fun stage(profile: ProviderProfile, stamp: Long, edit: (ServiceConnections.Writer) -> Unit) {
@@ -160,8 +137,7 @@ internal class ProfileSlots(
         try {
             edit { slot, bytes ->
                 target = slot
-                val payload = profile.sealInput(bytes.json().jsonObject, stamp)
-                writer.save(slot, payload.toString().encodeToByteArray())
+                writer.save(slot, profile.sealInput(bytes, stamp))
             }
         } catch (failure: Exception) {
             target?.let { key ->
@@ -178,7 +154,15 @@ internal class ProfileSlots(
     }
 }
 
-internal class HomeFailure(val code: String) : IllegalStateException(code)
+internal class SpeechBindingFailure(val issue: WireSpeechFailure) : Exception()
+
+internal class HomeFailure(val code: String, val host: WireHostFailure? = null) : IllegalStateException(code) {
+    constructor(failure: WireHostFailure) : this(failure.code, failure)
+    constructor(failure: WireCode) : this(when (failure) {
+        is WireCode.WebHttp -> "${failure.wireName}:${failure.value}"
+        else -> failure.wireName
+    })
+}
 
 internal fun Exception.bindingCode() = when (this) {
     is HomeFailure -> code
@@ -186,12 +170,10 @@ internal fun Exception.bindingCode() = when (this) {
     else -> null
 }
 
-// JNI only borrows the current call's APK reader; credentials stay in the normal vault.
+// Credentials stay in the normal vault; APK resource reads belong to the system channel.
 private class VpsVault(
-    vault: ServiceConnections.Editable, private val assets: AssetManager, private val slots: ProfileSlots,
+    vault: ServiceConnections.Editable, private val slots: ProfileSlots,
 ) : ServiceConnections.Editable by vault {
-    fun open(arch: String): java.io.InputStream = AndroidLinuxPackages.upload(assets, arch)
-    fun cancelled(): Boolean = Thread.currentThread().isInterrupted
     fun modelSlot(slot: ByteArray) = slots.forPairedHost(slot)
 
     fun memberKey(): ByteArray {
@@ -201,10 +183,10 @@ private class VpsVault(
         try {
             val key = java.io.ByteArrayOutputStream()
             pair.writePrivateKey(key)
-            return buildJsonObject {
-                put("private", key.toString("US-ASCII"))
-                put("public", android.util.Base64.encodeToString(pair.publicKeyBlob, android.util.Base64.NO_WRAP))
-            }.toString().encodeToByteArray()
+            return WireMemberKey(
+                key.toString("US-ASCII"),
+                android.util.Base64.encodeToString(pair.publicKeyBlob, android.util.Base64.NO_WRAP),
+            ).wire().toString().encodeToByteArray()
         } finally { pair.dispose() }
     }
 }
@@ -223,7 +205,7 @@ internal class PhoneHome(
     init {
         try {
             session.startWith(directory, owner, create, slots, resources, channel)
-            id = command("identify").jsonObject.string("home")
+            id = WireIdentity.read(command(Command.Identify)).home
         } catch (failure: Exception) {
             if (session.isOpen) session.close()
             throw failure
@@ -234,32 +216,33 @@ internal class PhoneHome(
 
     fun wake() = session.wake()
 
-    fun speech(request: JsonObject, audio: ByteArray?): ByteArray {
-        val bytes = request.toString().encodeToByteArray()
-        return try { session.speech(bytes, audio, resources, channel) } finally { bytes.fill(0) }
+    fun speech(request: WireSpeechRequest, audio: ByteArray?): ByteArray {
+        val bytes = request.wire().toString().encodeToByteArray()
+        val failure = arrayOfNulls<ByteArray>(1)
+        return try {
+            session.speech(bytes, audio, resources, channel, failure)
+                ?: throw SpeechBindingFailure(WireSpeechFailure.read(checkNotNull(failure[0]).json()))
+        } finally { bytes.fill(0) }
     }
 
-    fun webResource(request: JsonObject) =
-        session.browser(request.toString().encodeToByteArray(), null, resources)
+    fun webResource(request: WireBrowserCommand) =
+        session.browser(request.wire().toString().encodeToByteArray(), null, resources)
 
-    fun browser(request: JsonObject, bytes: ByteArray? = null) =
-        session.browser(request.toString().encodeToByteArray(), bytes, resources).json()
+    fun browser(request: WireBrowserCommand, bytes: ByteArray? = null) =
+        session.browser(request.wire().toString().encodeToByteArray(), bytes, resources).json()
 
-    fun portraits(assistant: String, edit: JsonObject, image: ByteArray? = null): ByteArray {
-        val request = JsonArray(listOf(target(assistant), edit))
+    fun portraits(assistant: String, edit: WirePortraitEdit, image: ByteArray? = null): ByteArray {
+        val request = WirePortraitRequest(recipient(assistant), edit).wire()
         return session.portraits(request.toString().encodeToByteArray(), image)
     }
 
-    fun previewTool(draft: JsonObject): ByteArray {
-        val bytes = buildJsonObject {
-            draft.forEach { (key,value) -> put(key,value) }
-            put("home", id)
-        }.toString().encodeToByteArray()
+    fun previewTool(draft: WireToolPreview): ByteArray {
+        val bytes = WirePreviewRequest(id, draft).wire().toString().encodeToByteArray()
         return try { session.previewTool(bytes, resources, channel) } finally { bytes.fill(0) }
     }
 
-    fun network(request: JsonObject): JsonObject {
-        val bytes = request.toString().encodeToByteArray()
+    fun network(request: WireNetworkRequest): JsonObject {
+        val bytes = request.wire().toString().encodeToByteArray()
         return try {
             session.networkSettings(bytes, resources, channel, NetworkYaml).json().jsonObject
         } finally {
@@ -271,61 +254,59 @@ internal class PhoneHome(
 
     fun transfer(copy: String) = File(directory, "transfer-$copy")
 
-    fun archive(op: String, copy: String? = null, arguments: JsonObjectBuilder.() -> Unit = {}) =
-        archiveRequest(op, copy, arguments).json()
+    fun archive(input: WireArchiveCommand, copy: String? = null) = archiveRequest(input, copy).json()
 
     fun archiveAttachment(copy: String, attachment: String, sha256: String) =
-        archiveRequest("attachment", copy) {
-            put("attachment", attachment)
-            put("sha256", sha256)
-        }
+        archiveRequest(WireArchiveCommand.Attachment(attachment, sha256), copy)
 
-    private fun archiveRequest(op: String, copy: String?, arguments: JsonObjectBuilder.() -> Unit): ByteArray {
-        val request = buildJsonObject {
-            arguments()
-            put("action", "backup")
-            put("home", id)
-            put("op", op)
-            if (copy != null) put("id", copy)
-        }.toString().encodeToByteArray()
+    private fun archiveRequest(input: WireArchiveCommand, copy: String?): ByteArray {
         // The sealed owner travels with this copy only, outside portable contents.
         val vault = if (copy == null) resources else ConnectionVault(directory, "restored-$copy", "dalapp.mobile.restore.v1")
-        return try { session.toolSettings(request, vault) } finally { request.fill(0) }
+        return owner(WireOwnerAction.Backup(input, copy), vault)
     }
 
-    fun vps(assets: AssetManager, input: JsonObject): JsonObject {
-        val bytes = buildJsonObject {
-            input.forEach { (key, value) -> put(key, value) }
-            put("home", id)
-            put("action", "device_mcp")
-            put("op", "vps")
-            if (input["windows"] != JsonPrimitive(true)) put("manifest", AndroidLinuxPackages.manifestPin())
-        }.toString().encodeToByteArray()
-        return try { session.toolSettings(bytes, VpsVault(resources, assets, slots)).json().jsonObject }
-        finally { bytes.fill(0) }
-    }
-
-    fun tools(action: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonElement {
-        val request = buildJsonObject {
-            fields()
-            put("home", id)
-            put("action", action)
+    fun device(input: WireDeviceCommand, lan: Boolean = false): JsonObject {
+        val vault = when (input) {
+            is WireDeviceCommand.Host, is WireDeviceCommand.Computer,
+            is WireDeviceCommand.Collaborate -> VpsVault(resources, slots)
+            else -> resources
         }
-        val bytes = request.toString().encodeToByteArray()
-        return try {
-            val reply = session.toolSettings(bytes, resources).json()
-            if (action == "remove") resources.forgetBoth(request.string("id"))
-            reply
-        } finally {
-            bytes.fill(0)
+        val manifest = if (input is WireDeviceCommand.Host && !input.route.windows)
+            AndroidLinuxPackages.manifestPin() else null
+        val result = owner(WireOwnerAction.Device(input, lan, manifest), vault).json().jsonObject
+        val removed = when (input) {
+            is WireDeviceCommand.Forget -> input.id
+            is WireDeviceCommand.Uninstall -> input.id
+            else -> null
         }
+        if (removed != null) {
+            val reply = WireMcpManageReply.read(result)
+            if (reply is WireMcpManageReply.Ok) {
+                check(reply.removed == removed)
+                resources.forgetBoth(removed)
+            }
+        }
+        return result
     }
 
-    fun readDocument(request: JsonObject): ByteArray? =
-        session.workspaceDocument(request.toString().encodeToByteArray())
+    fun dsh(command: WireDshCommand) = owner(WireOwnerAction.Dsh(command)).json().jsonObject
 
-    fun writeDocument(choice: JsonElement, bytes: ByteArray) =
-        session.importDocument(choice.toString().encodeToByteArray(), bytes).json().jsonObject
+    fun tools(input: WireToolCommand): JsonElement {
+        val result = owner(WireOwnerAction.Tools(input)).json()
+        if (input is WireToolCommand.Remove) resources.forgetBoth(input.id)
+        return result
+    }
+
+    private fun owner(input: WireOwnerAction, vault: ServiceConnections.Editable = resources): ByteArray {
+        val bytes = WireOwnerRequest(id, input).wire().toString().encodeToByteArray()
+        return try { session.toolSettings(bytes, vault) } finally { bytes.fill(0) }
+    }
+
+    fun readDocument(request: WireWorkspaceRead): ByteArray? =
+        session.workspaceDocument(request.wire().toString().encodeToByteArray())
+
+    fun writeDocument(choice: WireImportTarget, bytes: ByteArray) =
+        WireFileVersion.read(session.importDocument(choice.wire().toString().encodeToByteArray(), bytes).json())
 
     fun incoming(id: String): File {
         require(java.util.UUID.fromString(id).toString() == id)
@@ -337,26 +318,20 @@ internal class PhoneHome(
         return File(directory, "portraits/self-$id." + if (staging) "part" else "png")
     }
 
-    fun target(assistant: String) = buildJsonObject {
-        put("home", id)
-        put("assistant", assistant)
-    }
+    fun recipient(assistant: String) = WireTarget(id, assistant)
 
-    fun command(action: String, arguments: JsonObjectBuilder.() -> Unit = {}): JsonElement {
-        val request = buildJsonObject {
-            put("protocol", 1)
-            if (action != "identify") put("home", id)
-            putJsonObject("intent") {
-                put("action", action)
-                arguments()
-            }
+    fun command(command: Command): JsonElement {
+        val request = WireEnvelope(
+            com.henry.dalapp.contract.PROTOCOL.toLong(), if (command === Command.Identify) null else id, command,
+        )
+        return when (val reply = WireResponse.read(session.exchange(request.wire().toString().encodeToByteArray()).json())) {
+            is WireResponse.Ok -> reply.value
+            is WireResponse.Error -> throw HomeFailure(reply.value)
         }
-        val reply = session.exchange(request.toString().encodeToByteArray()).json().jsonObject
-        return reply["ok"] ?: throw HomeFailure(reply.string("error"))
     }
 
     fun edit(profile: ProviderProfile, revision: Long, stamp: Long) {
-        val config = profile.setting(id, revision).toString().encodeToByteArray()
+        val config = profile.serviceInput(id, revision)
         try {
             slots.stage(profile, stamp) { session.editService(config, it, channel) }
         } finally {
@@ -370,7 +345,7 @@ internal class PhoneHome(
     }
 
     fun discover(profile: ProviderProfile): List<String> {
-        val config = profile.connection(1, discovery = true).toString().encodeToByteArray()
+        val config = profile.discoveryInput()
         return try {
             session.discoverModels(config, channel).json().jsonArray.map { it.jsonPrimitive.content }
         } finally {

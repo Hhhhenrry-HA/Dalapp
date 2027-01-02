@@ -13,90 +13,66 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
+import com.henry.dalapp.contract.resident.WireGroupMemberReading
+import com.henry.dalapp.contract.resident.WireGroupStamp
+import com.henry.dalapp.contract.resident.WireGroupRing
+import com.henry.dalapp.contract.resident.WireGroupUsage
+import com.henry.dalapp.contract.resident.WireGroupWork
 import com.henry.dalapp.storage.*
 import com.henry.dalapp.ui.chat.*
 import com.henry.dalapp.ui.components.*
 import java.text.NumberFormat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonObject
-
-@Serializable
-internal data class MemberReading(
-    val assistant: String,
-    val tokens: Int? = null,
-    val limit: Int? = null,
-    val trigger: Int? = null,
-    val summary: String? = null,
-    val compactions: Int = 0,
-    val cache: Double? = null,
-    val seen: JsonObject? = null,
-    val model: String? = null,
-) {
-    val display get() = tokens?.let { ContextUsage.Ready(it) } ?: ContextUsage.Unavailable
-}
-
-@Serializable
-internal data class GroupPublicStats(val messages: Long, val characters: Long, val images: Long, val audio: Long, val files: Long)
-
-@Serializable
-internal data class GroupUsage(
-    val members: List<MemberReading>,
-    val totals: GroupPublicStats?,
-    val busy: Boolean,
-    val history: JsonObject,
-)
+private val WireGroupMemberReading.display get() = tokens?.let { ContextUsage.Ready(it) } ?: ContextUsage.Unavailable
 
 @Composable
 internal fun GroupContextButton(
     roster: List<GroupMember>,
-    recipients: List<String>,
-    context: GroupUsage?,
-    work: GroupActivity?,
+    context: WireGroupUsage?,
+    work: WireGroupWork?,
     modifier: Modifier,
     onClick: () -> Unit
 ) {
-    val relevant = if (recipients.isEmpty()) roster else roster.filter { it.id in recipients }
-    val compacting = work?.active?.firstOrNull { it.flag("compacting") }?.string("assistant")
-    val known = relevant.mapNotNull { member ->
-        val data = context?.members?.find { it.assistant == member.id } ?: return@mapNotNull null
-        val used = data.tokens ?: return@mapNotNull null
-        val limit = data.limit?.takeIf { it > 0 } ?: return@mapNotNull null
-        Triple(member, data, used.toDouble() / limit)
+    val compacting = roster.find { it.id == work?.compacting }
+    val ring = context?.ring
+    val focus = when (ring) {
+        is WireGroupRing.Estimate -> ring.assistant
+        is WireGroupRing.Pending -> ring.assistant
+        else -> null
     }
-    val top = known.maxByOrNull { it.third }
+    val member = roster.find { it.id == focus }
     val label = when {
-        compacting != null -> stringResource(R.string.group_context_compacting_by, roster.first { it.id == compacting }.nameIn(roster))
-        top != null -> {
+        compacting != null -> stringResource(R.string.group_context_compacting_by, compacting.nameIn(roster))
+        member != null && ring is WireGroupRing.Estimate -> {
             val source = when {
-                relevant.size == 1 -> R.string.group_context_selected_estimate
-                known.size == relevant.size -> R.string.group_context_highest
+                ring.single -> R.string.group_context_selected_estimate
+                ring.complete -> R.string.group_context_highest
                 else -> R.string.group_context_highest_known
             }
-            stringResource(source, top.first.labelIn(roster), (top.third * 100).toInt())
+            stringResource(source, member.labelIn(roster), ring.percent)
         }
-        relevant.size == 1 -> stringResource(R.string.group_context_selected_pending, relevant.single().name)
+        member != null -> stringResource(R.string.group_context_selected_pending, member.name)
         else -> stringResource(R.string.group_context)
     }
-    val data = top?.second
+    val data = context?.members?.find { it.assistant == member?.id }
     ContextUsageButton(data?.display ?: ContextUsage.Unavailable, data?.limit ?: 0, data?.trigger, compacting != null,
         onClick, modifier, label, true)
 }
 
-private data class Confirmation(val member: GroupMember, val seen: JsonObject, val name: String, val provider: String)
+private data class Confirmation(val member: GroupMember, val seen: WireGroupStamp, val name: String, val provider: String)
 
 @Composable
 internal fun GroupContextScreen(
     binding: GroupBinding,
     shown: GroupHeader,
-    usage: GroupUsage?,
-    work: GroupActivity?,
+    usage: WireGroupUsage?,
+    work: WireGroupWork?,
     saving: Boolean,
     issue: Int?,
     back: () -> Unit,
     refresh: () -> Unit,
-    compact: (JsonObject) -> Unit,
+    compact: (WireGroupStamp) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
@@ -131,7 +107,7 @@ internal fun GroupContextScreen(
                 items(roster, key = GroupMember::id) { member ->
                     val data = usage?.members?.find { it.assistant == member.id }
                     val seen = data?.seen
-                    val compacting = work?.active?.any { it.string("assistant") == member.id && it.flag("compacting") } == true
+                    val compacting = work?.active?.any { it.assistant == member.id && it.compacting } == true
                     SectionCard(member.nameIn(roster), member.device) {
                         if (compacting) Text(stringResource(R.string.group_context_compacting))
                         if (data != null) {
@@ -167,7 +143,7 @@ internal fun GroupContextScreen(
     confirmation?.let { ask ->
         GroupConfirm(stringResource(R.string.context_compact),
             stringResource(R.string.group_compact_confirm, ask.member.labelIn(roster), modelLabel(ask.name, ask.provider)),
-            editable && usage.members.any { it.seen == ask.seen }, { confirmation = null }, destructive = false) {
+            editable && usage?.members?.any { it.seen == ask.seen } == true, { confirmation = null }, destructive = false) {
             confirmation = null
             compact(ask.seen)
         }

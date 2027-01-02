@@ -11,7 +11,6 @@ import sys
 import tempfile
 import time
 
-import hostctl
 import layout
 import release as r
 import user_service as system
@@ -31,7 +30,8 @@ def frontend_version(program, arch):
 def runner():
     r.require(os.environ.get("GITHUB_ACTIONS") == "true"
               and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted", "DISPOSABLE_VM_ONLY")
-    user = hostctl.user_directory()
+    import pwd
+    user = r.unsymlinked_dir(Path(pwd.getpwuid(os.geteuid()).pw_dir))
     r.require(not os.path.lexists(user / layout.INSTALL) and
               not os.path.lexists(user / layout.UNIT_DIR / layout.UNIT), "NOT_EMPTY")
     return user
@@ -68,7 +68,7 @@ def prepare_manager():
 
 
 def run_ctl(program, *args, error=None, payload=None):
-    result = invoke("hostctl", sys.executable, "-E", "-s", "-B", program, *args,
+    result = invoke("manage", program, "manage", *args,
                     timeout=300, allowed=(0, 1), payload=payload)
     if error is not None:
         r.require(result.returncode == 1 and json.loads(result.stderr)["error"] == error, "ACCEPTED_UNSAFE_CHANGE")
@@ -148,32 +148,16 @@ def verify_recovery(ctl, user, unit, assistant, memory, project, version, exchan
         }))
 
 
-def refuse_legacy_home(user, ctl, source, pin, unit):
-    # Fixed location of the historical user service. Exclusive creation in
-    # the disposable account: never read or remove an existing directory.
-    original = hostctl.ensure(user, Path(".local/share")) / "dalapp-server"
-    original.mkdir(mode=0o700)
-    marker = original / "fixture"
-    contents = secrets.token_bytes(32)
-    layout.exclusive(marker, contents)
-    ctl("install", source, pin, "--init", error="OLD_WRITER")
-    r.require(not os.path.lexists(user / layout.INSTALL) and not os.path.lexists(unit)
-              and private_file(marker, len(contents), 0o600) == contents, "LEGACY_DATA_CHANGED")
-    marker.unlink()
-    original.rmdir()
-    print("legacy-home=refused original=unchanged candidate=absent")
-
-
 def accept(apk, pin, report, joint):
     user = runner()
     r.verify_assets(apk, pin)
-    ctl = partial(run_ctl, apk.parent / "manager" / "hostctl.py")
     source = r.apk_payload(apk)
     unit = user / layout.UNIT_DIR / layout.UNIT
     arch = native_arch()
+    manager = source / r.filename(arch)
+    manager.chmod(0o500)
+    ctl = partial(run_ctl, manager)
     evidence = {"arch": arch, "manifest": pin}
-    if joint:
-        refuse_legacy_home(user, ctl, source, pin, unit)
     try:
         setup = ctl("install", source, pin, "--init")
         home = setup["home"]
@@ -193,7 +177,7 @@ def accept(apk, pin, report, joint):
             "id": "local-check", "name": "复核", "description": "交付前检查记录",
             "body": "逐一核对文件和记录。", "enabled": True,
         })
-        project = ask("project_permissions", target=assistant)[0]["item"]["id"]
+        project = ask("project_permissions", target=assistant)[0]["space"]["project"]
         choice = ask("prepare_import", target=assistant, project=project, name="note.txt", base=None)
         version = ask("new_upload", choice=choice, bytes=list(b"offline"))
 

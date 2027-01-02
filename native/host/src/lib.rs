@@ -27,6 +27,10 @@ pub mod connections;
 pub mod http;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod management;
+#[cfg(target_os = "linux")]
+pub mod ssh;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod local;
 #[cfg(any(windows, target_os = "linux"))]
@@ -44,9 +48,7 @@ pub mod zones;
 #[cfg(any(windows, target_os = "linux"))]
 mod service;
 #[cfg(any(windows, target_os = "linux"))]
-pub mod upgrade37;
-#[cfg(any(windows, target_os = "linux"))]
 pub use service::{
-    configure, configure_resource, create, discover_models, identify, open, remove,
+    HostReceipt, configure, configure_resource, create, discover_models, identify, open, remove,
     remove_resource, restore_copy, serve, serve_local_model, shutdown,
 };

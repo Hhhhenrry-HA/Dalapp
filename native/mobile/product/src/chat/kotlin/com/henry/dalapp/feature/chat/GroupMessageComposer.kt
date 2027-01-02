@@ -83,7 +83,7 @@ internal fun GroupMessageComposer(
 ) {
     var choosing by remember { mutableStateOf(false) }
     var marker by remember { mutableStateOf<Int?>(null) }
-    val enabled = !draft.loading && !saving
+    val enabled = !draft.loading && !draft.importing && !saving
     fun chooseMember(id: String?) {
         if (id == null) onEveryone(true) else onMention(id)
         val at = marker
@@ -143,7 +143,7 @@ internal fun GroupMessageComposer(
         }, leading = { target ->
             Box {
                 ComposerMoreMenu(
-                    target, enabled && !draft.importing, media.pickImages, media.pickFiles, media.takePhoto,
+                    target, enabled, media.pickImages, media.pickFiles, media.takePhoto,
                     onVoiceInput = media.voiceInput, onOpenSpeech = onSpeech,
                     onMention = {
                         marker = null
@@ -189,7 +189,7 @@ internal fun GroupMessageComposer(
                 running = false,
                 target = target,
                 onClick = onSend,
-                enabled = sendingAllowed && enabled && !draft.importing && draft.error == null &&
+                enabled = sendingAllowed && enabled && draft.error == null &&
                     (input.text.isNotBlank() || mentions.isNotEmpty() || draft.files.isNotEmpty())
             )
         })

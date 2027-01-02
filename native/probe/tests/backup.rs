@@ -120,12 +120,7 @@ fn k10_selective_encrypted_backup_tamper_resistance_and_isolated_import()
     drop(res);
     drop(home);
     let home = Home::open(&src_dir, &old_key)?;
-    assert!(
-        !home.diagnostics(&old_key)?["logs"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!home.diagnostics(&old_key)?.logs.is_empty());
 
     // 1. Short passphrase must be rejected.
     let backup_path = dir.path().join("alice-only.dalappbk");
@@ -192,12 +187,7 @@ fn k10_selective_encrypted_backup_tamper_resistance_and_isolated_import()
     assert_eq!(summary.imported_assistants, vec![alice.assistant.clone()]);
     drop(imported);
     let imported = Home::open(&imported_dir, &new_key)?;
-    assert!(
-        imported.diagnostics(&new_key)?["logs"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(imported.diagnostics(&new_key)?.logs.is_empty());
 
     // Old credential must NOT work on imported home!
     assert!(matches!(imported.identity(&old_key), Err(Error::Denied)));

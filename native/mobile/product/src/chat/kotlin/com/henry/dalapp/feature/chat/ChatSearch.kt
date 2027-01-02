@@ -14,12 +14,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireJournalCursor
+import com.henry.dalapp.contract.resident.WireJournalHit
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.chat.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.serialization.json.JsonObject
 
 @Composable
 internal fun ChatSearch(chat: LocalChat, close: () -> Unit) {
@@ -55,10 +56,10 @@ internal fun JournalResults(
     room: Long? = null,
     names: LazyListScope.() -> Unit = {},
     showEmpty: Boolean = true,
-    open: (JournalHit) -> Unit,
+    open: (WireJournalHit) -> Unit,
 ) = key(resident, query, owner, thread, room) {
-    var hits by remember { mutableStateOf(emptyList<JournalHit>()) }
-    var next by remember { mutableStateOf<JsonObject?>(null) }
+    var hits by remember { mutableStateOf(emptyList<WireJournalHit>()) }
+    var next by remember { mutableStateOf<WireJournalCursor?>(null) }
     var busy by remember { mutableStateOf(query.isNotBlank()) }
     var error by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(busy) {

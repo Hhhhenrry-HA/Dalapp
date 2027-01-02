@@ -2,15 +2,44 @@
 //! resident. No shadow job list, transcript, or remote authorization.
 use super::*;
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PhoneControls {
-    alerts: bool,
+    pub(super) alerts: bool,
     inline_reply: bool,
     assistant: bool,
     share: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct PhoneRun {
+    run: i64,
+    address: String,
+    name: String,
+    thread: Option<i64>,
+    owner: String,
+}
+
+#[derive(Serialize)]
+pub struct PhoneCard {
+    notice: Notice,
+    address: String,
+    name: String,
+    thread: Option<i64>,
+    input: bool,
+    // Opaque snapshot of the posted answer. Never reconstruct it from the latest run.
+    reply: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PhoneSignals {
+    running: Vec<PhoneRun>,
+    attention: std::collections::BTreeSet<i64>,
+    cards: Vec<PhoneCard>,
+    silent: Vec<Notice>,
+    alerts: bool,
+    inline_reply: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -21,7 +50,34 @@ pub enum WidgetAction {
     Camera,
 }
 
-fn controls(db: &Connection) -> Result<PhoneControls> {
+#[derive(Serialize)]
+pub struct QuickAnswer {
+    waiting: bool,
+    review: bool,
+    text: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PhoneWidget {
+    address: String,
+    action: WidgetAction,
+}
+
+#[derive(Serialize)]
+pub struct PendingPhoneReply {
+    run: i64,
+    body: String,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ReplyDraftReceipt {
+    Pending(PendingPhoneReply),
+    Accepted(crate::inbox::Draft),
+    Empty,
+}
+
+pub(super) fn controls(db: &Connection) -> Result<PhoneControls> {
     let share = db
         .prepare_cached("SELECT address FROM phone_share ORDER BY position")?
         .query_map([], |r| r.get(0))?
@@ -152,23 +208,34 @@ impl Home {
         target: &Target,
         run: i64,
         request: &str,
-    ) -> Result<Value> {
+    ) -> Result<QuickAnswer> {
         let state = self.state()?;
         let origin = notices::owner(&state.db, key)?;
         self.check_target(&state.db, target)?;
         // Only the confirmed answer to this specific question is visible on
         // an overlay. Do not expose tool results, thoughts or adjacent turns.
-        state.db.query_row("SELECT r.phase,a.text,
+        state
+            .db
+            .query_row(
+                "SELECT r.phase,a.text,
             EXISTS(SELECT 1 FROM res_actions WHERE run=r.id AND state='waiting')
             OR EXISTS(SELECT 1 FROM ch_approvals WHERE run=r.id) FROM runs r
             LEFT JOIN chat_answers a ON a.run=r.id WHERE r.id=? AND r.assistant=?
             AND r.request=? AND r.scope=0 AND r.origin=?",
-            params![run,target.assistant,request,origin], |r|{
-                let phase:Phase=r.get(0)?;
-                let text:Option<String>=r.get(1)?;
-                let review = r.get::<_,bool>(2)? || phase==Phase::AwaitingApproval;
-                Ok(json!({"waiting":phase.running(),"review":review,"text":text.filter(|_|phase==Phase::Answered)}))
-            }).optional()?.ok_or(Error::Missing)
+                params![run, target.assistant, request, origin],
+                |r| {
+                    let phase: Phase = r.get(0)?;
+                    let text: Option<String> = r.get(1)?;
+                    let review = r.get::<_, bool>(2)? || phase == Phase::AwaitingApproval;
+                    Ok(QuickAnswer {
+                        waiting: phase.running(),
+                        review,
+                        text: text.filter(|_| phase == Phase::Answered),
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Error::Missing)
     }
 
     pub fn accept_share(
@@ -176,8 +243,8 @@ impl Home {
         key: &Credential,
         address: &str,
         text: String,
-        files: Vec<Value>,
-    ) -> Result<Value> {
+        files: Vec<crate::chat::Attachment>,
+    ) -> Result<crate::inbox::Draft> {
         let mut state = self.state()?;
         Grant::owner(&state.db, key)?;
         if !accepts(&state.db, address)? {
@@ -186,12 +253,8 @@ impl Home {
         if files.len() > 10 || text.len() > 65536 || text.trim().is_empty() && files.is_empty() {
             return Err(Error::Invalid);
         }
-        for file in &files {
-            let item: crate::chat::attachments::Attachment =
-                serde_json::from_value(file.clone()).map_err(|_| Error::Invalid)?;
-            if !item.valid() {
-                return Err(Error::Invalid);
-            }
+        if files.iter().any(|file| !file.valid()) {
+            return Err(Error::Invalid);
         }
         let tx = state.device(self)?.transaction()?;
         let result = Self::append_input(&tx, address, text, files)?;
@@ -203,8 +266,8 @@ impl Home {
         tx: &Connection,
         address: &str,
         text: String,
-        files: Vec<Value>,
-    ) -> Result<Value> {
+        files: Vec<crate::chat::Attachment>,
+    ) -> Result<crate::inbox::Draft> {
         let existing: Option<String> = tx
             .query_row(
                 "SELECT content FROM drafts WHERE address=?",
@@ -229,19 +292,19 @@ impl Home {
             return Err(Error::Budget);
         }
         draft.files.extend(files);
-        if let Some(group) = &mut draft.group {
-            group.request = crate::unique()?;
+        if address.starts_with("group:") {
+            draft.renew_group_request()?;
         }
         let updated = encode(&draft)?;
         tx.execute("INSERT INTO drafts VALUES(?,?) ON CONFLICT(address) DO UPDATE SET content=excluded.content",
             params![address,updated])?;
-        serde_json::to_value(draft).map_err(|_| Error::Storage)
+        Ok(draft)
     }
 
     /// Only a definitely unaccepted reply to a card from this session is
     /// eligible for manual recovery. Revoking permission to send does not
     /// prevent the owner from retrieving the input in the original chat.
-    pub fn keep_reply(&self, key: &Credential, notice: &Notice, text: &str) -> Result<bool> {
+    pub(crate) fn keep_reply(&self, key: &Credential, notice: &Notice, text: &str) -> Result<bool> {
         let NoticeKind::Answer {
             target,
             can_reply: true,
@@ -288,7 +351,7 @@ impl Home {
         address: &str,
         run: Option<i64>,
         accept: Option<bool>,
-    ) -> Result<Value> {
+    ) -> Result<ReplyDraftReceipt> {
         let mut state = self.state()?;
         Grant::owner(&state.db, key)?;
         if !accepts(&state.db, address)? {
@@ -300,10 +363,11 @@ impl Home {
                 .query_row(
                     "SELECT run,body FROM phone_unsent WHERE address=? AND body IS NOT NULL ORDER BY run LIMIT 1",
                     [address],
-                    |r| Ok(json!({"run":r.get::<_,i64>(0)?,"body":r.get::<_,String>(1)?})),
+                    |r| Ok(PendingPhoneReply { run: r.get(0)?, body: r.get(1)? }),
                 )
                 .optional()?
-                .unwrap_or(Value::Null));
+                .map(ReplyDraftReceipt::Pending)
+                .unwrap_or(ReplyDraftReceipt::Empty));
         }
         let (Some(run), Some(accept)) = (run, accept) else {
             return Err(Error::Invalid);
@@ -317,9 +381,9 @@ impl Home {
             .optional()?
             .ok_or(Error::Stale)?;
         let result = if accept {
-            Self::append_input(&tx, address, text, vec![])?
+            ReplyDraftReceipt::Accepted(Self::append_input(&tx, address, text, vec![])?)
         } else {
-            Value::Null
+            ReplyDraftReceipt::Empty
         };
         // Keep only the consumed ticket for this process. A delayed delivery
         // cannot send or reinsert the input after an accept or discard.
@@ -354,7 +418,7 @@ impl Home {
         Ok(())
     }
 
-    pub fn phone_signals(&self, key: &Credential, foreground: bool) -> Result<Value> {
+    pub fn phone_signals(&self, key: &Credential, foreground: bool) -> Result<PhoneSignals> {
         let mut state = self.state()?;
         let recipient = notices::owner(&state.db, key)?;
         let prefs = controls(state.device(self)?)?;
@@ -401,46 +465,77 @@ impl Home {
                 thread,
             }) = destination(db, run)?
             {
-                running.push(
-                    json!({"run":run,"address":address,"name":name,"thread":thread,"owner":owner}),
-                );
-            }
-        }
-        let pending = notices::batch(db, recipient, foreground)?;
-        let mut cards = Vec::new();
-        if prefs.alerts && !foreground {
-            for notice in &pending {
-                let Some(Destination {
+                running.push(PhoneRun {
+                    run,
                     address,
                     name,
                     thread,
-                }) = destination(db, notice.run)?
-                else {
-                    continue;
-                };
-                let input = matches!(
-                    notice.kind,
-                    NoticeKind::Tool { .. } | NoticeKind::Approval(_)
-                );
-                if !input && muted(device, &address)? {
-                    continue;
-                }
-                let reply = prefs.inline_reply
-                    && matches!(
-                        notice.kind,
-                        NoticeKind::Answer {
-                            can_reply: true,
-                            ..
-                        }
-                    );
-                cards.push(json!({"address":address,"name":name,"thread":thread,"run":notice.run,"input":input,
-                    "reply":reply.then_some(notice)}));
+                    owner,
+                });
             }
         }
-        Ok(
-            json!({"running":running,"attention":attention,"cards":cards,"pending":pending,
-                "alerts":prefs.alerts, "inline_reply":prefs.inline_reply}),
-        )
+        let mut cards = Vec::new();
+        let mut silent = Vec::new();
+        for notice in notices::batch(db, recipient, foreground)? {
+            if foreground || !prefs.alerts {
+                silent.push(notice);
+                continue;
+            }
+            let input = matches!(
+                notice.kind,
+                NoticeKind::Tool { .. } | NoticeKind::Approval(_)
+            );
+            let Some(Destination {
+                address,
+                name,
+                thread,
+            }) = destination(db, notice.run)?
+            else {
+                // Scheduled approvals share ch_seen with task cards. A blocked task
+                // channel must not be acknowledged by the chat collector.
+                // Result markers are separate: their durable delivery bit belongs to ch_occurrences.
+                if !input
+                    || !db
+                        .prepare_cached("SELECT 1 FROM ch_occurrences WHERE run=?")?
+                        .exists([notice.run])?
+                {
+                    silent.push(notice);
+                }
+                continue;
+            };
+            if !input && muted(device, &address)? {
+                silent.push(notice);
+                continue;
+            }
+            let reply = if prefs.inline_reply
+                && matches!(
+                    notice.kind,
+                    NoticeKind::Answer {
+                        can_reply: true,
+                        ..
+                    }
+                ) {
+                Some(serde_json::to_string(&notice).map_err(|_| Error::Content)?)
+            } else {
+                None
+            };
+            cards.push(PhoneCard {
+                notice,
+                address,
+                name,
+                thread,
+                input,
+                reply,
+            });
+        }
+        Ok(PhoneSignals {
+            running,
+            attention,
+            cards,
+            silent,
+            alerts: prefs.alerts,
+            inline_reply: prefs.inline_reply,
+        })
     }
 }
 
@@ -493,7 +588,7 @@ impl Home {
         key: &Credential,
         id: i32,
         edit: Option<(String, WidgetAction)>,
-    ) -> Result<Value> {
+    ) -> Result<Option<PhoneWidget>> {
         let mut state = self.state()?;
         Grant::owner(&state.db, key)?;
         if id <= 0 {
@@ -521,13 +616,13 @@ impl Home {
             )
             .optional()?;
         let Some((address, action)) = record else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         if !accepts(&state.db, &address)? {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         let action: WidgetAction = decode(&action)?;
-        Ok(json!({"address":address,"action":action}))
+        Ok(Some(PhoneWidget { address, action }))
     }
 
     pub fn delete_widgets(&self, key: &Credential, ids: &[i32]) -> Result<()> {

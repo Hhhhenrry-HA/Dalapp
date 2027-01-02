@@ -11,11 +11,11 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.AgentMessage
 import com.henry.dalapp.agent.ToolCall
-import com.henry.dalapp.agent.ToolOutcomeStatus
-import com.henry.dalapp.storage.ShellTool
+import com.henry.dalapp.contract.resident.WireFileHistoryDetails
+import com.henry.dalapp.contract.resident.WireToolHistorySummary
+import com.henry.dalapp.contract.resident.WireToolHistoryView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
 
 internal class ChangeLine(val inserted: Boolean, val number: Int, val text: String)
 private const val SHOW = 128
@@ -98,71 +98,31 @@ internal fun DiffView(rows: List<ChangeLine>) {
     }
 }
 
-private fun JsonObject.valueOf(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
-private fun JsonObject.numberOf(key: String) = (get(key) as? JsonPrimitive)?.longOrNull
-private fun JsonObject.countOf(key: String) = (get(key) as? JsonArray)?.size
-private fun objectData(text: String) = try {
-    Json.parseToJsonElement(text) as? JsonObject
-} catch (_: IllegalArgumentException) {
-    // Some tools return plain text. It belongs in the explicit original view.
-    null
-}
-
-// Only project known receipt fields. Queries, URL parameters, form values,
-// command output and third-party payloads may all contain private text.
 private class Summary(val label: Int, vararg val values: Any)
 
-private fun overview(name: String, args: JsonObject?, data: JsonObject?): Summary? {
-    if (data == null) return null
-    if ("shortened_at_ms" in data) return Summary(R.string.review_shortened)
-    if (data["ok"] == JsonPrimitive(false)) return Summary(
-        if (data["sent"] == JsonPrimitive(false)) R.string.review_not_sent else R.string.review_failed)
-    return when (name) {
-        "file_list", "file_find" -> data.numberOf("total")?.let { Summary(R.string.review_files_count, it) }
-        "file_search" -> data.numberOf("total")?.let {
-            Summary(R.string.review_matches, it, data.countOf("skipped") ?: 0)
-        }
-        "history_search", "skill_search", "memory_search", "browser_read" ->
-            data.countOf("items")?.let { Summary(R.string.review_items, it) }
-        "history_read" -> data.numberOf("seq")?.let { Summary(R.string.review_record, it) }
-        "web_fetch", "web_read_more" -> data.countOf("results")?.let {
-            val failed = data.countOf("failures") ?: 0
-            if (failed > 0) Summary(R.string.tool_web_fetch_partial, it, failed)
-            else Summary(R.string.review_pages, it)
-        }
-        "web_search", "retrieve" -> data.countOf("results")?.let { Summary(R.string.review_items, it) }
-        "read_turn_attachment" -> data.countOf("files")?.let { Summary(R.string.review_files_count, it) }
-            ?: if (data["eof"] == JsonPrimitive(false)) Summary(R.string.tool_file_read_partial) else null
-        "release_reply" -> data.numberOf("parts")?.let { Summary(R.string.review_parts, it) }
-        "generate_image" -> data.countOf("versions")?.let { Summary(R.string.review_files_count, it) }
-        "command", ShellTool.RUN.wire, ShellTool.READ.wire, ShellTool.STOP.wire ->
-            (data.numberOf("exitCode") ?: data.numberOf("code"))?.let { Summary(R.string.review_exit, it) }
-        "file_edit" -> args?.countOf("edits")?.let { Summary(R.string.review_edits, it) }
-        else -> null
-    }
-}
-
-private const val MAX_EDITS = 12
-
-private fun editChanges(edits: JsonArray?): List<List<ChangeLine>> {
-    val changes = mutableListOf<List<ChangeLine>>()
-    for (pair in edits.orEmpty().take(MAX_EDITS)) {
-        val entry = pair as? JsonObject ?: continue
-        val before = entry.valueOf("old") ?: continue
-        val after = entry.valueOf("new") ?: continue
-        changes.add(lineChanges(before, after))
-    }
-    return changes
+private fun WireToolHistorySummary.display(): Summary = when (this) {
+    WireToolHistorySummary.Shortened -> Summary(R.string.review_shortened)
+    WireToolHistorySummary.NotSent -> Summary(R.string.review_not_sent)
+    WireToolHistorySummary.Failed -> Summary(R.string.review_failed)
+    is WireToolHistorySummary.Files -> Summary(R.string.review_files_count, count)
+    is WireToolHistorySummary.Matches -> Summary(R.string.review_matches, count, skipped)
+    is WireToolHistorySummary.Items -> Summary(R.string.review_items, count)
+    is WireToolHistorySummary.Record -> Summary(R.string.review_record, seq)
+    is WireToolHistorySummary.Pages -> Summary(R.string.review_pages, count)
+    is WireToolHistorySummary.PartialPages -> Summary(R.string.tool_web_fetch_partial, count, failed)
+    WireToolHistorySummary.PartialFile -> Summary(R.string.tool_file_read_partial)
+    is WireToolHistorySummary.Parts -> Summary(R.string.review_parts, count)
+    is WireToolHistorySummary.Exit -> Summary(R.string.review_exit, code)
+    is WireToolHistorySummary.Edits -> Summary(R.string.review_edits, count)
 }
 
 @Composable
-private fun FileDetails(args: JsonObject, edit: Boolean) {
-    val edits = args["edits"] as? JsonArray
-    val text = args.valueOf("text")
-    if ((edit && edits.isNullOrEmpty()) || (!edit && text == null)) return
-    val overwrite = !edit && (args["destination"] as? JsonObject)?.valueOf("base") != null
+private fun FileDetails(details: WireFileHistoryDetails) {
+    val write = details as? WireFileHistoryDetails.Write
+    val edit = details as? WireFileHistoryDetails.Edit
+    val overwrite = write?.overwrite == true
     if (overwrite) Text(stringResource(R.string.review_previous_missing))
-    var expanded by remember(args) { mutableStateOf(false) }
+    var expanded by remember(details) { mutableStateOf(false) }
     TextButton(onClick = { expanded = !expanded }) {
         Text(stringResource(when {
             expanded -> R.string.diff_collapse
@@ -172,71 +132,58 @@ private fun FileDetails(args: JsonObject, edit: Boolean) {
     }
     if (!expanded) return
     if (overwrite) {
-        if (text.isNullOrEmpty()) Text(stringResource(R.string.tool_file_empty_text))
+        val text = checkNotNull(write).text
+        if (text.isEmpty()) Text(stringResource(R.string.tool_file_empty_text))
         else ReceiptText(text)
         return
     }
-    val pairs by produceState<List<List<ChangeLine>>?>(null, args) {
+    val pairs by produceState<List<List<ChangeLine>>?>(null, details) {
         value = withContext(Dispatchers.Default) {
-            if (edit) editChanges(edits) else listOf(lineChanges("", text.orEmpty()))
+            when (details) {
+                is WireFileHistoryDetails.Edit -> details.pairs.map { lineChanges(it.before, it.after) }
+                is WireFileHistoryDetails.Write -> listOf(lineChanges("", details.text))
+            }
         }
     }
     if (pairs == null) LinearProgressIndicator(Modifier.fillMaxWidth())
     pairs?.forEachIndexed { index, rows ->
-        if (edit) Text(stringResource(R.string.tool_file_edit_number, index + 1))
+        if (edit != null) Text(stringResource(R.string.tool_file_edit_number, index + 1))
         if (rows.isEmpty()) Text(stringResource(
-            if (edit) R.string.tool_file_patch_unchanged else R.string.tool_file_empty_text))
+            if (edit != null) R.string.tool_file_patch_unchanged else R.string.tool_file_empty_text))
         else DiffView(rows)
     }
-    if (edits != null && edits.size > MAX_EDITS)
-        Text(stringResource(R.string.review_more_changes, edits.size - MAX_EDITS))
+    if (edit != null && edit.more > 0) Text(stringResource(R.string.review_more_changes, edit.more))
 }
 
 @Composable
-internal fun ToolDetails(call: ToolCall, result: AgentMessage, shell: ShellTool?) {
-    key(result.id, call) { ToolDetailsContent(call, result, shell) }
+internal fun ToolDetails(call: ToolCall, result: AgentMessage, view: WireToolHistoryView) {
+    key(result.id, call) { ToolDetailsContent(call, result, view) }
 }
 
 @Composable
-private fun ToolDetailsContent(call: ToolCall, result: AgentMessage, shell: ShellTool?) {
-    val parsed by produceState<Pair<JsonObject?, JsonObject?>?>(null, result) {
-        value = withContext(Dispatchers.Default) { objectData(call.argumentsJson) to objectData(result.content) }
-    }
-    val details = parsed
-    if (details == null) {
-        LinearProgressIndicator(Modifier.fillMaxWidth())
-        return
-    }
-    val (args, data) = details
-    val plan = call.name == TASK_PLAN && result.toolStatus == ToolOutcomeStatus.SUCCEEDED
-    if (plan) PlanDetails(result)
+private fun ToolDetailsContent(call: ToolCall, result: AgentMessage, view: WireToolHistoryView) {
+    val plan = view.plan
+    if (plan != null) TaskPlanDetails(plan)
     else {
-        val path = when (call.name) {
-            "file_read", "file_write", "file_edit", "file_delete", "import_attachment", "render_office",
-            "generate_image", "generate_speech", "generate_audio", "generate_video", "browser_capture", "browser_files" ->
-                (data?.get("version") as? JsonObject)?.valueOf("path")?.takeIf { it.destinationLabel() }
-            else -> null
-        }
+        val path = view.path
         if (path != null) SelectionContainer { Text(stringResource(R.string.tool_file_path, path)) }
-        val summary = overview(call.name, args, data)
+        val summary = view.summary?.display()
         if (summary != null) Text(stringResource(summary.label, *summary.values))
         else if (path == null) Text(stringResource(R.string.review_private_details))
-        if (args != null && (call.name == "file_edit" || call.name == "file_write"))
-            FileDetails(args, call.name == "file_edit")
+        view.files?.let { FileDetails(it) }
     }
-    val shortened = data != null && "shortened_at_ms" in data
-    val formatted = shell != null && args != null && data != null && !shortened
+    val shell = view.shell
     var original by remember(result.id) { mutableStateOf(false) }
     TextButton(onClick = { original = !original }) {
         Text(stringResource(when {
             original -> R.string.diff_collapse
-            formatted -> R.string.review_shell_details
-            shortened -> R.string.review_view_excerpt
+            shell != null -> R.string.review_shell_details
+            view.shortened -> R.string.review_view_excerpt
             else -> R.string.review_tool_original
         }))
     }
     if (original) {
-        if (formatted && shell != null) ShellDetails(shell, call, result)
+        if (shell != null) ShellDetails(call, result, shell)
         else RawToolData(call, result)
     }
 }

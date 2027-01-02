@@ -13,6 +13,7 @@ interface ServiceConnections {
     }
 
     interface Editable extends ServiceConnections, Writer {
+        default boolean cancelled() { return Thread.currentThread().isInterrupted(); }
         void forgetBoth(String service) throws Exception;
     }
 }

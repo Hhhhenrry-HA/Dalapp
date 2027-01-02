@@ -1,5 +1,7 @@
 package com.henry.dalapp.ui.screens
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -47,17 +49,22 @@ internal fun NewFriend(models: AssistantModels, back: () -> Unit, saved: (String
     }
 }
 
-private enum class ProfileField(val key: String, val title: Int, val hint: Int) {
-    Name("name", Design.string.persona_name, R.string.profile_persona_scope),
-    Gender("gender", Design.string.persona_gender, R.string.friend_gender_hint),
-    Appearance("appearance", Design.string.persona_appearance, R.string.friend_appearance_hint),
-    Identity("persona", Design.string.persona_identity, R.string.profile_persona_identity_hint),
-    Soul("style", Design.string.persona_soul, R.string.profile_persona_soul_hint),
+private enum class ProfileField(
+    val title: Int,
+    val hint: Int,
+    val text: (WireProfile) -> String,
+    val edit: (WireProfile, String) -> WireProfile,
+) {
+    Name(Design.string.persona_name, R.string.profile_persona_scope, WireProfile::name, { p, v -> p.copy(name = v) }),
+    Gender(Design.string.persona_gender, R.string.friend_gender_hint, WireProfile::gender, { p, v -> p.copy(gender = v) }),
+    Appearance(Design.string.persona_appearance, R.string.friend_appearance_hint, WireProfile::appearance, { p, v -> p.copy(appearance = v) }),
+    Identity(Design.string.persona_identity, R.string.profile_persona_identity_hint, WireProfile::persona, { p, v -> p.copy(persona = v) }),
+    Soul(Design.string.persona_soul, R.string.profile_persona_soul_hint, WireProfile::style, { p, v -> p.copy(style = v) }),
 }
 
 @Composable
 internal fun ProfileEditor(resident: AndroidResident, owner: String, back: () -> Unit, speech: () -> Unit, settings: () -> Unit) {
-    var current by remember { mutableStateOf<JsonObject?>(null) }
+    var current by remember { mutableStateOf<WireProfile?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     var failed by remember { mutableStateOf(false) }
     var conflict by remember { mutableStateOf(false) }
@@ -65,7 +72,7 @@ internal fun ProfileEditor(resident: AndroidResident, owner: String, back: () ->
     var voice by rememberSaveable(owner) { mutableStateOf(false) }
     LaunchedEffect(owner, retry) {
         failed = false
-        try { current = resident.read { command("profile") { put("target", target(owner)) }.jsonObject } }
+        try { current = resident.read { WireProfile.read(command(Command.Profile(recipient(owner)))) } }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed = true }
     }
@@ -77,7 +84,7 @@ internal fun ProfileEditor(resident: AndroidResident, owner: String, back: () ->
     }
     if (saved != null && open != null) {
         DocumentPage(
-            title = stringResource(open.title), text = saved.string(open.key),
+            title = stringResource(open.title), text = open.text(saved),
             onBack = { field = null; retry++ },
             failure = stringResource(if (conflict) R.string.profile_conflict else R.string.profile_save_failed),
             subtitle = stringResource(open.hint),
@@ -89,14 +96,11 @@ internal fun ProfileEditor(resident: AndroidResident, owner: String, back: () ->
             canSave = { open != ProfileField.Name || it.isNotBlank() },
             onSave = { _, draft ->
                 try {
-                    val next = JsonObject(saved + (open.key to JsonPrimitive(draft)))
+                    val next = open.edit(saved, draft)
                     val revision = resident.change {
-                        command("set_profile") {
-                            put("target", target(owner))
-                            put("profile", next)
-                        }
+                        command(Command.SetProfile(recipient(owner), next)).jsonPrimitive.long
                     }
-                    current = JsonObject(next + ("revision" to revision))
+                    current = next.copy(revision = revision)
                     true
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
@@ -114,11 +118,11 @@ internal fun ProfileEditor(resident: AndroidResident, owner: String, back: () ->
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             ProfileRows {
                 for (item in ProfileField.entries) {
-                    ProfileRow(stringResource(item.title), summary(saved?.string(item.key), failed),
+                    ProfileRow(stringResource(item.title), summary(saved?.let(item.text), failed),
                         enabled = saved != null && !failed) { field = item }
                     if (item == ProfileField.Gender) ProfileRow(
                         stringResource(R.string.friend_voice),
-                        if (saved != null) voiceLabel(saved["voice"] as? JsonObject) else summary(null, failed),
+                        if (saved != null) voiceLabel(saved.voice) else summary(null, failed),
                         enabled = saved != null && !failed,
                     ) { voice = true }
                 }

@@ -1,7 +1,45 @@
 //! Offline paste chooser. No network or process launch while editing.
 use super::{check_http_url, check_mcp};
 use dalapp_kernel::{Error, Result};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Why a pasted server cannot be added from the phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceIssue {
+    Website,
+    Stdio,
+    Environment,
+    Mixed,
+    Sse,
+    Headers,
+    Command,
+    Invalid,
+}
+
+/// One server recognised in a paste. Header values go back only to the owner
+/// who pasted them, to fill the unsaved draft.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum McpSource {
+    Issue {
+        name: String,
+        issue: SourceIssue,
+    },
+    Package {
+        name: String,
+        package: String,
+        version: String,
+        arguments: Vec<String>,
+    },
+    Remote {
+        name: String,
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+}
 
 fn safe_text(text: &str) -> bool {
     !text
@@ -54,17 +92,20 @@ fn coordinate(input: &str) -> Option<(&str, &str)> {
     Some((package, revision))
 }
 
-fn issue(name: &str, reason: &str) -> Value {
-    json!({"name":name,"issue":reason})
+fn issue(name: &str, issue: SourceIssue) -> McpSource {
+    McpSource::Issue {
+        name: name.to_owned(),
+        issue,
+    }
 }
 
-fn npm(name: &str, words: &[&str]) -> Value {
+fn npm(name: &str, words: &[&str]) -> McpSource {
     let words = match words {
         ["-y" | "--yes", rest @ ..] => rest,
         _ => words,
     };
     let Some((package, version)) = words.first().and_then(|s| coordinate(s)) else {
-        return issue(name, "stdio");
+        return issue(name, SourceIssue::Stdio);
     };
     let args = &words[1..];
     if args.len() > 64
@@ -73,12 +114,17 @@ fn npm(name: &str, words: &[&str]) -> Value {
             .iter()
             .any(|s| !safe_text(s) || s.contains("${") || s.contains("{{"))
     {
-        return issue(name, "environment");
+        return issue(name, SourceIssue::Environment);
     }
-    json!({"name":name,"package":package,"version":version,"arguments":args})
+    McpSource::Package {
+        name: name.to_owned(),
+        package: package.to_owned(),
+        version: version.to_owned(),
+        arguments: args.iter().map(|s| (*s).to_owned()).collect(),
+    }
 }
 
-fn entry(name: &str, entry: &Value) -> Result<Value> {
+fn entry(name: &str, entry: &Value) -> Result<McpSource> {
     let obj = entry.as_object().ok_or(Error::Invalid)?;
     let kind = match obj.get("type") {
         Some(v) => v.as_str().ok_or(Error::Invalid)?.to_ascii_lowercase(),
@@ -95,7 +141,7 @@ fn entry(name: &str, entry: &Value) -> Result<Value> {
     {
         if !urls.is_empty() || obj.contains_key("headers") || !matches!(kind.as_str(), "" | "stdio")
         {
-            return Ok(issue(name, "mixed"));
+            return Ok(issue(name, SourceIssue::Mixed));
         }
         if obj
             .keys()
@@ -104,10 +150,10 @@ fn entry(name: &str, entry: &Value) -> Result<Value> {
                 .get("env")
                 .is_some_and(|v| !v.as_object().is_some_and(|o| o.is_empty()))
         {
-            return Ok(issue(name, "environment"));
+            return Ok(issue(name, SourceIssue::Environment));
         }
         if entry["command"].as_str().ok_or(Error::Invalid)? != "npx" || !entry["args"].is_array() {
-            return Ok(issue(name, "stdio"));
+            return Ok(issue(name, SourceIssue::Stdio));
         }
         let args = entry["args"]
             .as_array()
@@ -118,7 +164,7 @@ fn entry(name: &str, entry: &Value) -> Result<Value> {
         return Ok(npm(name, &args));
     }
     if kind == "sse" {
-        return Ok(issue(name, "sse"));
+        return Ok(issue(name, SourceIssue::Sse));
     }
     if urls.len() != 1
         || !matches!(
@@ -146,7 +192,7 @@ fn entry(name: &str, entry: &Value) -> Result<Value> {
     let url = urls[0].as_str().ok_or(Error::Invalid)?.trim();
     check_http_url(url)?;
     if super::mcp_website(url)? {
-        return Ok(issue(name, "website"));
+        return Ok(issue(name, SourceIssue::Website));
     }
     check_mcp(url, &Default::default(), None)?;
     let Ok(headers) = obj
@@ -155,16 +201,20 @@ fn entry(name: &str, entry: &Value) -> Result<Value> {
         .map(serde_json::from_value)
         .transpose()
     else {
-        return Ok(issue(name, "headers"));
+        return Ok(issue(name, SourceIssue::Headers));
     };
     let headers = headers.unwrap_or_default();
     if check_mcp(url, &headers, None).is_err() {
-        return Ok(issue(name, "headers"));
+        return Ok(issue(name, SourceIssue::Headers));
     }
-    Ok(json!({"name":name,"url":url,"headers":headers}))
+    Ok(McpSource::Remote {
+        name: name.to_owned(),
+        url: url.to_owned(),
+        headers,
+    })
 }
 
-pub fn mcp_sources(input: &str) -> Result<Vec<Value>> {
+pub fn mcp_sources(input: &str) -> Result<Vec<McpSource>> {
     let raw = input.trim();
     if raw.is_empty() || raw.len() > 65536 {
         return Err(Error::Invalid);
@@ -175,10 +225,10 @@ pub fn mcp_sources(input: &str) -> Result<Vec<Value>> {
             || lower.starts_with("git@github.com:")
             || lower.ends_with(".git")
         {
-            return Ok(vec![issue("", "website")]);
+            return Ok(vec![issue("", SourceIssue::Website)]);
         }
         if raw.contains("://") && !raw.contains(' ') {
-            return Ok(vec![entry("", &json!({"url":raw}))?]);
+            return Ok(vec![entry("", &serde_json::json!({"url":raw}))?]);
         }
         let words = raw.split_whitespace().collect::<Vec<_>>();
         if words.first() == Some(&"npx")
@@ -206,7 +256,7 @@ pub fn mcp_sources(input: &str) -> Result<Vec<Value>> {
                     | "bunx"
             )
         {
-            return Ok(vec![issue("", "command")]);
+            return Ok(vec![issue("", SourceIssue::Command)]);
         }
         coordinate(raw).ok_or(Error::Invalid)?;
         return Ok(vec![npm("", &words)]);
@@ -244,9 +294,9 @@ pub fn mcp_sources(input: &str) -> Result<Vec<Value>> {
         .iter()
         .map(|(name, item)| {
             if name.trim().is_empty() || name.encode_utf16().count() > 128 || !safe_text(name) {
-                return issue("", "invalid");
+                return issue("", SourceIssue::Invalid);
             }
-            entry(name, item).unwrap_or_else(|_| issue(name, "invalid"))
+            entry(name, item).unwrap_or_else(|_| issue(name, SourceIssue::Invalid))
         })
         .collect())
 }

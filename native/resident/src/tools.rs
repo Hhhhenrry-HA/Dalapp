@@ -86,6 +86,18 @@ pub enum ToolConfig {
     },
 }
 
+impl ToolConfig {
+    pub fn search(exa: bool, endpoint: String, credential: String) -> Self {
+        Self::WebSearch {
+            exa,
+            endpoint,
+            credential,
+            proxy: None,
+            max_results: default_max_results(),
+        }
+    }
+}
+
 fn default_max_results() -> usize {
     5
 }
@@ -439,6 +451,38 @@ impl ToolHost {
     /// Publish the committed revision. Calls already dispatched retain their
     /// original connection, without holding a lock across transport I/O.
     pub fn replace(&self, item: &Item, binding: ToolBinding) -> Result<()> {
+        self.replace_on_commit(|prepare| prepare(item, binding))?.1
+    }
+
+    /// Prepare the complete runtime entry inside the caller's edit transaction.
+    /// Do not hold the entries lock while taking the database lock. A failed
+    /// live publication is independent of the committed registration.
+    pub fn replace_on_commit<T>(
+        &self,
+        commit: impl FnOnce(&mut dyn FnMut(&Item, ToolBinding) -> Result<()>) -> Result<T>,
+    ) -> Result<(T, Result<()>)> {
+        let mut next = None;
+        let result = commit(&mut |item, binding| {
+            next = Some((
+                item.id.clone(),
+                Arc::new(self.prepare_entry(item, binding)?),
+            ));
+            Ok(())
+        })?;
+        let live = if let Some((id, entry)) = next {
+            self.entries
+                .write()
+                .map(|mut entries| {
+                    entries.insert(id, entry);
+                })
+                .map_err(|_| Error::Poisoned)
+        } else {
+            Ok(())
+        };
+        Ok((result, live))
+    }
+
+    fn prepare_entry(&self, item: &Item, binding: ToolBinding) -> Result<Entry> {
         binding.check()?;
         if binding.id != item.id || binding.revision != item.revision || binding.kind != item.kind {
             return Err(Error::Stale);
@@ -528,15 +572,11 @@ impl ToolHost {
                 }
             }
         };
-        self.entries.write().map_err(|_| Error::Poisoned)?.insert(
-            item.id.clone(),
-            Arc::new(Entry {
-                revision: item.revision,
-                kind: item.kind,
-                backend,
-            }),
-        );
-        Ok(())
+        Ok(Entry {
+            revision: item.revision,
+            kind: item.kind,
+            backend,
+        })
     }
 
     /// Ordinary startup assembly across registered service items. One unreadable,
@@ -981,8 +1021,14 @@ impl ResourceHost for ToolHost {
                 .is_some_and(|extra| extra.available(service))
     }
 
-    fn mcp_destination(&self, item: &Item) -> Option<serde_json::Value> {
-        self.device_mcp.as_deref()?.mcp_destination(item)
+    fn mcp_destination(
+        &self,
+        item: &Item,
+    ) -> Result<Option<dalapp_kernel::resources::ReviewedDevice>> {
+        match self.device_mcp.as_deref() {
+            Some(host) => host.mcp_destination(item),
+            None => Ok(None),
+        }
     }
     fn group_mcp(&self, service: &Item) -> bool {
         service.kind == Kind::Mcp

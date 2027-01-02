@@ -13,6 +13,13 @@ import androidx.core.view.descendants
 import com.henry.dalapp.Dalapp
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WirePhase
+import com.henry.dalapp.contract.resident.WireAudience
+import com.henry.dalapp.contract.resident.WirePart
+import com.henry.dalapp.contract.resident.WireDraft
+import com.henry.dalapp.contract.resident.WireAttachment
+import com.henry.dalapp.contract.resident.WireTaskLink
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.speech.SpeechDelivery
 import com.henry.dalapp.speech.SpeechException
@@ -103,7 +110,7 @@ internal abstract class OriginalScreenJourney : ResidentFixture() {
         await { nodes().firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.SetText)?.action }?.invoke(AnnotatedString(text)) == true }
     }
 
-    protected fun screen(resident: AndroidResident, link: JsonObject? = null, visit: ComponentActivity.() -> Unit) {
+    protected fun screen(resident: AndroidResident, link: WireTaskLink? = null, visit: ComponentActivity.() -> Unit) {
         Robolectric.buildActivity(ComponentActivity::class.java).setup().use { controller ->
             main.idleFor(Duration.ofMillis(64))
             controller.windowFocusChanged(true)
@@ -231,7 +238,7 @@ internal class AndroidJourneyTest : OriginalScreenJourney() {
                     }.toList()
                     choices.lastOrNull()?.invoke() == true
                 }
-                await { runBlocking { resident.chat.page(id).checkpoint?.string("text") == "海口晴" } }
+                await { runBlocking { resident.chat.page(id).checkpoint?.text == "海口晴" } }
             }
             id
         }
@@ -245,7 +252,7 @@ internal class AndroidJourneyTest : OriginalScreenJourney() {
                 val page = runBlocking { resident.chat.page(who) }
                 assertEquals(first, page.turns.last().lines.first().content)
                 assertEquals(answer, page.turns.last().lines.last().content)
-                assertEquals("海口晴", page.checkpoint?.string("text"))
+                assertEquals("海口晴", page.checkpoint?.text)
                 icon(getString(R.string.work_title))
                 button("材料核对")
                 await { has("分身已核对原始材料") }
@@ -391,10 +398,7 @@ internal class DeliveryJourneyTest : OriginalScreenJourney() {
                 models.choose(resident.chat.page(id).stamp, models.directory(id).first.single().toPresets().single())
                 id
             }
-            val project = h.command("project") {
-                put("target", h.target(id))
-                put("name", "天气")
-            }.jsonObject.getValue("id")
+            val project = h.command(Command.Project(h.recipient(id), "天气")).jsonObject.getValue("id")
             respond = { upload ->
                 val last = Json.parseToJsonElement(upload.body).jsonObject.getValue("messages").jsonArray.last().jsonObject
                 when (last["tool_call_id"]?.jsonPrimitive?.content) {
@@ -452,21 +456,18 @@ internal class DeliveryJourneyTest : OriginalScreenJourney() {
             }
             val ref = TurnRef(owner, runBlocking { resident.chat.page(owner).latest!! })
             val receipt = runBlocking { resident.released(ref) }
-            val version = receipt.getValue("parts").jsonArray[1].jsonObject.getValue("file").jsonObject
+            val version = (receipt.parts[1] as WirePart.File).value
             // Both readers use the ordered public text exactly once. Wrong
             // recipients and revoked releases must never get speech input.
             val reading = VoiceBinding(resident)
-            val source = SpeechDelivery(ref.run, receipt.getValue("audience"))
+            val source = SpeechDelivery(ref.run, receipt.audience)
             fun parts(delivery: SpeechDelivery) = runBlocking {
                 reading.segments("记录如下\n核对结束", null, owner, delivery)
             }
             assertEquals(listOf("记录如下\n核对结束"), parts(source))
-            val other = source.copy(audience = buildJsonObject { put("group", 1L) })
+            val other = source.copy(audience = WireAudience.Group(1L))
             assertTrue(runCatching { parts(other) }.exceptionOrNull() is SpeechException)
-            h.command("withdraw") {
-                put("target", h.target(owner))
-                put("run", ref.run)
-            }
+            h.command(Command.Withdraw(h.recipient(owner), ref.run))
             assertTrue(runCatching { runBlocking { resident.fileBytes(ref, version, receipt, 1) } }.exceptionOrNull() is HomeFailure)
             assertTrue(runCatching { parts(source) }.exceptionOrNull() is SpeechException)
             assertEquals(body, runBlocking { resident.fileBytes(ref, version, null, 0) }.decodeToString())
@@ -483,15 +484,8 @@ internal class StreamJourneyTest : OriginalScreenJourney() {
         val question = "核对附件里的数"
         val text = "气温 23℃"
         val raw = text.encodeToByteArray()
-        val file = MessageAttachment(
-            name = "气温.txt",
-            mimeType = "text/plain",
-            kind = AttachmentKind.TEXT_DOCUMENT,
-            sizeBytes = raw.size.toLong(),
-            sha256 = java.security.MessageDigest.getInstance("SHA-256").digest(raw).joinToString("") { "%02x".format(it) }
-        )
         val pipe = okio.Pipe(8192)
-        val who = home(true).use { h ->
+        val (who, file) = home(true).use { h ->
             val resident = AndroidResident { h }
             val id = runBlocking {
                 val models = AssistantModels(resident, UiMessages())
@@ -508,14 +502,10 @@ internal class StreamJourneyTest : OriginalScreenJourney() {
                 models.choose(resident.chat.page(id).stamp, models.directory(id).first.single().toPresets().single())
                 id
             }
-            h.incoming(file.id).writeBytes(raw)
-            h.command("draft") {
-                put("address", id)
-                putJsonObject("edit") {
-                    put("text", question)
-                    put("files", ResidentJson.encodeToJsonElement(listOf(file)))
-                }
-            }
+            val input = h.prepareAttachment("气温.txt", "text/plain")
+            h.incoming(input.id).writeBytes(raw)
+            val file = WireAttachment.read(h.command(Command.InspectAttachment(input)))
+            h.command(Command.Draft(id, WireDraft(question, listOf(file))))
             bodyStream = pipe
             screen(resident) {
                 try {
@@ -527,15 +517,15 @@ internal class StreamJourneyTest : OriginalScreenJourney() {
                     pipe.sink.write(bytes, bytes.size)
                     await { has(partial) }
                     icon(getString(com.henry.dalapp.designsystem.R.string.status_stop_replying))
-                    await { runBlocking { resident.chat.page(id).turns.first().phase == "Stopping" } }
+                    await { runBlocking { resident.chat.page(id).turns.first().phase == WirePhase.Stopping } }
                 } finally {
                     pipe.sink.close()
                 }
                 await { has(getString(R.string.resident_check_receipt)) }
-                assertEquals(JsonNull, h.command("draft") { put("address", id) })
+                assertEquals(JsonNull, h.command(Command.Draft(id)))
                 assertFalse(h.incoming(file.id).exists())
             }
-            id
+            id to file.attachment()
         }
         bodyStream = null
         home(false).use { h ->
@@ -553,23 +543,16 @@ internal class StreamJourneyTest : OriginalScreenJourney() {
         home(false).use { h ->
             val chat = AndroidResident { h }.chat
             val turn = runBlocking { chat.page(who).turns.single() }
-            assertEquals("Interrupted", turn.phase)
+            assertEquals(WirePhase.Interrupted, turn.phase)
             assertEquals(question, turn.lines.first().content)
             assertEquals(partial, turn.lines.last().content)
             assertEquals(file, turn.lines.first().attachments.single())
-            val original = h.command("attachment") {
-                put("target", h.target(who))
-                put("id", file.id)
-                put("offset", 0)
-            }.jsonArray.map { it.jsonPrimitive.int.toByte() }.toByteArray()
+            val attachment = Command.Attachment(h.recipient(who), id = file.id, offset = 0)
+            val original = h.command(attachment).jsonArray.map { it.jsonPrimitive.int.toByte() }.toByteArray()
             assertArrayEquals(raw, original)
             runBlocking { chat.forget(who, turn.root!!) }
             assertThrows(HomeFailure::class.java) {
-                h.command("attachment") {
-                    put("target", h.target(who))
-                    put("id", file.id)
-                    put("offset", 0)
-                }
+                h.command(attachment)
             }
             assertEquals(1, calls.size)
         }

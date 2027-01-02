@@ -36,6 +36,31 @@ pub struct Approval {
     pub ticket: Ticket,
     pub assistant: String,
     pub action: Action,
+    pub reviewable: bool,
+}
+
+impl Action {
+    fn reviewable(&self) -> bool {
+        use crate::resources::{
+            Part,
+            review_text::{body, label},
+        };
+        match self {
+            Self::Publish { text, parts, .. } => {
+                body(text)
+                    && parts.iter().all(|part| match part {
+                        Part::Text(text) => body(text),
+                        Part::File(file) => label(&file.path),
+                    })
+            }
+            Self::Execute {
+                instruction,
+                workspace,
+                ..
+            } => body(instruction) && workspace.as_ref().is_none_or(|space| space.reviewable()),
+            Self::Delegate { instruction, .. } => body(instruction),
+        }
+    }
 }
 
 pub(super) fn issue(db: &Connection, run: i64, subject: &str, item: i64) -> Result<()> {
@@ -90,6 +115,7 @@ pub(super) fn pending(db: &Connection, recipient: i64) -> Result<Vec<Approval>> 
                 revision: row.get(0)?,
             },
             assistant: row.get(2)?,
+            reviewable: action.reviewable(),
             action,
         });
     }
@@ -114,6 +140,7 @@ pub(crate) fn delegation_review(db: &Connection, run: i64) -> Result<Option<Appr
     Ok(Some(Approval {
         ticket: Ticket { run, revision },
         assistant,
+        reviewable: action.reviewable(),
         action,
     }))
 }
@@ -250,7 +277,11 @@ impl Home {
             return Err(Error::Denied);
         }
         if accept {
-            let hash = crate::digest(encode(&preview(&tx, &subject, item)?)?.as_bytes());
+            let action = preview(&tx, &subject, item)?;
+            if !action.reviewable() {
+                return Err(Error::Denied);
+            }
+            let hash = crate::digest(encode(&action)?.as_bytes());
             if !tx
                 .prepare("SELECT 1 FROM ch_approvals WHERE ticket=? AND digest=?")?
                 .exists(params![ticket.revision, hash])?

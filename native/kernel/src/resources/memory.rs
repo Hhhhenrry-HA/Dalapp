@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod organizer;
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MemoryBook {
     Private { target: Target },
@@ -15,7 +15,7 @@ pub enum MemoryBook {
     Paired,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryKey {
     pub id: String,
@@ -31,7 +31,8 @@ pub struct MemoryEdit {
     pub body: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryDoc {
     pub key: MemoryKey,
     pub path: String,
@@ -39,27 +40,39 @@ pub struct MemoryDoc {
     pub body: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryPage {
-    pub entries: Vec<Summary>,
+    pub entries: Vec<MemoryRow>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub next: Option<MemoryCursor>,
     pub description_limit: usize,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryCursor {
     path: String,
     id: String,
 }
 
-#[derive(Serialize)]
-pub struct Summary {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRow {
     pub key: MemoryKey,
     pub path: String,
     pub title: String,
     pub preview: String,
     pub individual: bool,
+}
+
+impl MemoryRow {
+    pub fn cursor(&self) -> MemoryCursor {
+        MemoryCursor {
+            path: self.path.clone(),
+            id: self.key.id.clone(),
+        }
+    }
 }
 
 const PREFIX: &str = "<!-- dalapp:description ";
@@ -200,10 +213,7 @@ impl Resources<'_> {
         let mut next = None;
         while let Some(row) = rows.next()? {
             if entries.len() == PAGE {
-                next = entries.last().map(|e: &Summary| MemoryCursor {
-                    path: e.path.clone(),
-                    id: e.key.id.clone(),
-                });
+                next = entries.last().map(MemoryRow::cursor);
                 break;
             }
             let path: String = row.get(2)?;
@@ -229,7 +239,7 @@ impl Resources<'_> {
             } else {
                 description.to_owned()
             };
-            entries.push(Summary {
+            entries.push(MemoryRow {
                 key: MemoryKey {
                     id: row.get(0)?,
                     revision: row.get(1)?,

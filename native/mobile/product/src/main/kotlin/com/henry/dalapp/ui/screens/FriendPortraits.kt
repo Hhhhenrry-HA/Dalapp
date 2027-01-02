@@ -21,16 +21,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WirePortraitEdit
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.storage.resolveAttachment
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
+import com.henry.dalapp.contract.resident.WirePortraitPhoto
+import com.henry.dalapp.contract.resident.WirePortraitCollection
+import com.henry.dalapp.contract.resident.WireProfile
 
 private typealias PhotoSource = suspend () -> ByteArray
 
-private suspend fun AndroidResident.collection(owner: String) = read {
-    portraits(owner, buildJsonObject { put("action", "list") }).json().jsonObject
+private suspend fun AndroidResident.collection(owner: String, revision: Long? = null) = read {
+    WirePortraitCollection.read(portraits(owner, WirePortraitEdit.List(revision)).json())
 }
 
 /** Shared long-press entry for a specific original, never the last photo in a chat. */
@@ -119,14 +122,8 @@ internal fun ConversationAttachments(
 }
 
 private suspend fun AndroidResident.editPhoto(
-    owner: String, seen: JsonObject, action: String, hash: String?, bytes: ByteArray? = null
-) = change {
-    portraits(owner, buildJsonObject {
-        put("action", action)
-        put("revision", seen.number("revision"))
-        if (hash != null) put(if (bytes != null) "replace" else "hash", hash)
-    }, bytes).json().jsonObject
-}
+    owner: String, action: WirePortraitEdit, bytes: ByteArray? = null
+) = change { WirePortraitCollection.read(portraits(owner, action, bytes).json()) }
 
 @Composable
 private fun PortraitPreview(identity: Any, label: String, size: Int, source: PhotoSource) = key(identity) {
@@ -155,13 +152,13 @@ private fun PortraitPreview(identity: Any, label: String, size: Int, source: Pho
 }
 
 @Composable
-private fun SavedPortrait(resident: AndroidResident, owner: String, row: JsonObject, index: Int) {
-    val hash = row.string("hash")
-    val label = if (index == 0) stringResource(R.string.friend_portrait_main)
+private fun SavedPortrait(resident: AndroidResident, owner: String, row: WirePortraitPhoto, index: Int) {
+    val hash = row.hash
+    val label = if (row.preferred) stringResource(R.string.friend_portrait_main)
         else stringResource(R.string.friend_portrait_number, index + 1)
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         PortraitPreview(hash, label, 76) {
-            resident.read { portraits(owner, buildJsonObject { put("action", "read"); put("hash", hash) }) }
+            resident.read { portraits(owner, WirePortraitEdit.Read(hash)) }
         }
         Text(label, style = MaterialTheme.typography.labelSmall)
     }
@@ -173,10 +170,10 @@ internal fun ConfirmPortrait(
     owner: String,
     source: PhotoSource,
     replace: String? = null,
-    expected: JsonObject? = null,
+    expected: WirePortraitCollection? = null,
     dismiss: () -> Unit,
     avatar: Boolean = false,
-    saved: (JsonObject) -> Unit,
+    saved: (WirePortraitCollection) -> Unit,
 ) = key(owner, source, avatar) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -194,23 +191,23 @@ internal fun ConfirmPortrait(
     }
     val row = current
     val data = candidate
-    val photos = if (avatar) null else row?.get("photos")?.jsonArray
-    val full = row != null && photos != null && photos.size.toLong() == row.number("limit")
+    val photos = if (avatar) null else row?.photos
+    val full = !avatar && row?.can_add == false
     AlertDialog(
         onDismissRequest = { if (!working) dismiss() },
         title = { Text(stringResource(if (avatar) R.string.chat_friend_photo_avatar else R.string.friend_portrait_candidate)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (row != null) Text(stringResource(R.string.chat_friend_photo_disambiguation, row.string("name"),
+                if (row != null) Text(stringResource(R.string.chat_friend_photo_disambiguation, row.name,
                     stringResource(R.string.chat_friend_photo_phone)), style = MaterialTheme.typography.titleMedium)
                 Text(stringResource(if (avatar) R.string.chat_friend_photo_avatar_scope else R.string.chat_friend_photo_local_scope))
                 if (data != null) PortraitPreview(data, stringResource(R.string.chat_friend_photo_preview), 200) { data }
                 if (full && replace == null) Text(stringResource(R.string.chat_friend_photo_choose_replacement))
                 photos?.forEachIndexed { index, photo ->
-                    val hash = photo.jsonObject.string("hash")
+                    val hash = photo.hash
                     if (hash == replace || full && replace == null) Row(verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(selected == hash, { selected = hash }, enabled = !working)
-                        SavedPortrait(resident, owner, photo.jsonObject, index)
+                        SavedPortrait(resident, owner, photo, index)
                     }
                 }
                 if (error != 0) Text(stringResource(error), color = MaterialTheme.colorScheme.error)
@@ -225,7 +222,7 @@ internal fun ConfirmPortrait(
                         if (avatar) {
                             resident.chatPhoto(context, owner, checkNotNull(data))
                             saved(checkNotNull(row))
-                        } else saved(resident.editPhoto(owner, checkNotNull(row), "save", selected, checkNotNull(data)))
+                        } else saved(resident.editPhoto(owner, WirePortraitEdit.Save(checkNotNull(row).revision, selected), checkNotNull(data)))
                     }
                     catch (e: CancellationException) { throw e }
                     catch (e: Exception) { error = when {
@@ -242,11 +239,11 @@ internal fun ConfirmPortrait(
 }
 
 @Composable
-internal fun FriendPortraits(resident: AndroidResident, owner: String, profile: JsonObject, settings: () -> Unit, changed: (JsonObject) -> Unit) = key(owner) {
+internal fun FriendPortraits(resident: AndroidResident, owner: String, profile: WireProfile, settings: () -> Unit, changed: (WireProfile) -> Unit) = key(owner) {
     val context = LocalContext.current
     val avatar = LocalChatAvatarCatalog.current.photos[owner]
     val scope = rememberCoroutineScope()
-    var current by remember { mutableStateOf<JsonObject?>(null) }
+    var current by remember { mutableStateOf<WirePortraitCollection?>(null) }
     var busy by remember { mutableStateOf(false) }
     var issue by remember { mutableIntStateOf(0) }
     var replace by remember { mutableStateOf<String?>(null) }
@@ -261,7 +258,7 @@ internal fun FriendPortraits(resident: AndroidResident, owner: String, profile: 
                     while (true) {
                         val n = input.read(part)
                         if (n < 0) break
-                        require(n > 0 && out.size() + n <= checkNotNull(current).number("maxBytes"))
+                        require(n > 0 && out.size() + n <= checkNotNull(current).max_bytes)
                         out.write(part, 0, n)
                     }
                     out.toByteArray()
@@ -276,20 +273,20 @@ internal fun FriendPortraits(resident: AndroidResident, owner: String, profile: 
         catch (_: android.content.ActivityNotFoundException) { issue = R.string.composer_file_picker_unavailable }
     }
     LaunchedEffect(profile) {
-        try { current = resident.collection(owner).also { check(it["revision"] == profile["revision"]) } }
+        try { current = resident.collection(owner, profile.revision) }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { current = null; issue = R.string.profile_conflict }
     }
-    fun update(next: JsonObject) {
+    fun update(next: WirePortraitCollection) {
         current = next
-        changed(JsonObject(profile + ("revision" to next.getValue("revision"))))
+        changed(profile.copy(revision = next.revision))
         source = null
         issue = 0
     }
-    fun change(action: String, hash: String) {
+    fun change(action: WirePortraitEdit) {
         busy = true
         scope.launch {
-            try { update(resident.editPhoto(owner, checkNotNull(current), action, hash)) }
+            try { update(resident.editPhoto(owner, action)) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { issue = R.string.profile_save_failed }
             finally { busy = false }
@@ -299,15 +296,15 @@ internal fun FriendPortraits(resident: AndroidResident, owner: String, profile: 
     Text(stringResource(R.string.friend_portraits), style = MaterialTheme.typography.titleMedium)
     if (issue != 0) Text(stringResource(issue), color = MaterialTheme.colorScheme.error)
     if (row != null) {
-        val photos = row.getValue("photos").jsonArray
-        val limit = row.number("limit").toInt()
+        val photos = row.photos
+        val limit = row.limit
         Text(stringResource(R.string.friend_portraits_hint, limit), style = MaterialTheme.typography.bodySmall)
         for ((i, item) in photos.withIndex()) {
-            val hash = item.jsonObject.string("hash")
+            val hash = item.hash
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                SavedPortrait(resident, owner, item.jsonObject, i)
+                SavedPortrait(resident, owner, item, i)
                 Column {
-                    if (i != 0) TextButton({ change("prefer", hash) }, enabled = !busy) { Text(stringResource(R.string.friend_portrait_promote)) }
+                    if (!item.preferred) TextButton({ change(WirePortraitEdit.Prefer(row.revision, hash)) }, enabled = !busy) { Text(stringResource(R.string.friend_portrait_promote)) }
                     Row {
                         TextButton({ pick(hash) }, enabled = !busy) { Text(stringResource(R.string.friend_portrait_replace)) }
                         TextButton({ remove = hash }, enabled = !busy) { Text(stringResource(R.string.friend_portrait_remove)) }
@@ -315,7 +312,7 @@ internal fun FriendPortraits(resident: AndroidResident, owner: String, profile: 
                 }
             }
         }
-        if (photos.size < limit) {
+        if (row.can_add) {
             Row {
                 TextButton({ pick(null) }, enabled = !busy) { Text(stringResource(R.string.friend_portrait_album)) }
                 TextButton({
@@ -335,10 +332,10 @@ internal fun FriendPortraits(resident: AndroidResident, owner: String, profile: 
             AlertDialog(onDismissRequest = { remove = null },
                 title = { Text(stringResource(R.string.friend_portrait_remove)) },
                 text = {
-                    val index = photos.indexOfFirst { it.jsonObject.string("hash") == hash }
-                    if (index >= 0) SavedPortrait(resident, owner, photos[index].jsonObject, index)
+                    val index = photos.indexOfFirst { it.hash == hash }
+                    if (index >= 0) SavedPortrait(resident, owner, photos[index], index)
                 },
-                confirmButton = { TextButton({ remove = null; change("remove", hash) }) { Text(stringResource(R.string.friend_portrait_remove)) } },
+                confirmButton = { TextButton({ remove = null; change(WirePortraitEdit.Remove(row.revision, hash)) }) { Text(stringResource(R.string.friend_portrait_remove)) } },
                 dismissButton = { TextButton({ remove = null }) { Text(stringResource(android.R.string.cancel)) } })
         }
     }

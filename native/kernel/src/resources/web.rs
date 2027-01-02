@@ -22,6 +22,13 @@ pub(super) struct Fetch {
 }
 
 impl Fetch {
+    pub(super) fn review_urls(self) -> Vec<String> {
+        self.url
+            .into_iter()
+            .chain(self.urls.into_iter().flatten())
+            .collect()
+    }
+
     pub fn checked(mut self) -> Result<Self> {
         let raw = match (self.url.take(), self.urls.take()) {
             (Some(url), None) => vec![url],

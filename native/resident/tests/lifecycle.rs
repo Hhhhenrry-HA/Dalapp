@@ -56,10 +56,15 @@ fn status(s: &Resident, t: &Value, run: i64, phase: &str) -> Value {
 // Reopening a pending bubble must not acknowledge a queue entry, cause a
 // second charge, or mistake a sibling's receipt for this conversation.
 fn pending_bubble(s: &Resident, address: &Value, id: &str) -> Value {
+    let packet = json!({
+        "message":{"id":id,"role":"USER","content":"pending","attachments":[],"createdAt":123},
+        "revision":1,"model":"selected","mode":"ASK","during":null,"later":false
+    })
+    .to_string();
     let mut saved = ok(
         s,
         json!({"action":"outbox","address":address,
-        "change":{"op":"save","id":id,"packet":"{}"}}),
+        "change":{"op":"save","id":id,"packet":packet}}),
     );
     for event in ["detached", "dispatch"] {
         saved = ok(
@@ -804,13 +809,22 @@ fn independent_background_work_uses_the_same_runner_without_sharing_conversation
     let main = admitted(&s, &request);
     let list = json!({"action":"work_list","target":a,"limit":32});
     let jobs = until(
-        || ok(&s, list.clone()),
+        || ok(&s, list.clone())["items"].take(),
         |j| j.as_array().unwrap().len() == 2,
     );
     let second = jobs[0]["run"].as_i64().unwrap();
     let first = jobs[1]["run"].as_i64().unwrap();
     assert_eq!(jobs[0]["title"], jobs[1]["title"]);
     assert_ne!(second, first);
+    let mut single = list.clone();
+    single["limit"] = json!(1);
+    let newest = ok(&s, single.clone());
+    assert_eq!(newest["items"][0]["run"], second);
+    assert_eq!(newest["more"], second);
+    single["before"] = newest["more"].clone();
+    let oldest = ok(&s, single);
+    assert_eq!(oldest["items"][0]["run"], first);
+    assert!(oldest["more"].is_null());
     let visible = |run: i64| {
         until(
             || ok(&s, json!({"action":"run","target":a,"run":run})),
@@ -920,7 +934,7 @@ fn independent_background_work_uses_the_same_runner_without_sharing_conversation
     let mut ports = Ports::default();
     ports.bind("test", 1, Model(calls.clone()), None)?;
     let s = Resident::start(Home::open(&dir.path().join("home"), &owner)?, owner, ports)?;
-    assert_eq!(ok(&s, list).as_array().unwrap().len(), 2);
+    assert_eq!(ok(&s, list)["items"].as_array().unwrap().len(), 2);
     assert_eq!(ok(&s, lookup(second, "again")), last);
     let recall = admitted(
         &s,
@@ -1145,7 +1159,7 @@ fn background_and_private_chat_keep_the_same_explicit_summary_service() -> Resul
     // Observe the actual dispatch and the worker before checking collection.
     // Polling only the waiting parent hides the failed step and its receipts.
     let work = until(
-        || ok(&s, json!({"action":"work_list","target":t,"limit":1})),
+        || ok(&s, json!({"action":"work_list","target":t,"limit":1}))["items"].take(),
         |list| list[0]["id"].is_i64(),
     );
     let id = work[0]["id"].as_i64().unwrap();
@@ -1396,7 +1410,7 @@ fn only_one_racing_approval_can_commit_a_real_resource_edit() -> Result<()> {
     assert_eq!(lines[0]["message"]["User"], "revised request");
     assert_eq!(lines[1]["id"], "during-review");
     assert_eq!(lines[1]["message"]["User"], "after the edit");
-    assert_eq!(edited["turns"][0]["version"], next);
+    assert_eq!(edited["turns"][0]["version"], next["run"]);
     assert_eq!(
         ok(&s, json!({"action":"recall","target":t,"query":""}))[0]["revision"],
         2
@@ -1452,6 +1466,11 @@ fn review_is_scoped_to_the_waiting_write_and_never_shows_a_partial_or_replaced_b
         assert!(row.get("operation").is_none() && row.get("file").is_none());
     }
     let preview = ok(&s, inspect.clone());
+    assert_eq!(preview["reviewable"], true);
+    let mut generic = inspect.clone();
+    generic["action"] = json!("review");
+    generic["approve"] = json!(true);
+    assert_eq!(call(&s, generic)["error"], "denied");
     assert_eq!(
         preview["file"],
         json!({"project":"Notes","path":"draft.txt","shared":false,
@@ -1479,6 +1498,29 @@ fn review_is_scoped_to_the_waiting_write_and_never_shows_a_partial_or_replaced_b
             json!({"action":"file_head","project":project,"name":"draft.txt"})
         ),
         replacement
+    );
+
+    // Refusal must remain possible when rendering the original would hide
+    // part of the pending change. A hand-built approval cannot bypass it.
+    let unsafe_base = upload("unsafe.txt", Value::Null, "before\u{202e}after".as_bytes());
+    let (run, request) = propose("unsafe", "unsafe.txt", unsafe_base["id"].clone());
+    let blocked = ok(&s, request.clone());
+    assert_eq!(blocked["reviewable"], false);
+    assert!(blocked["approval"].is_null());
+    let mut allow = request.clone();
+    allow["action"] = json!("approve_write");
+    assert_eq!(call(&s, allow)["error"], "denied");
+    ok(
+        &s,
+        json!({"action":"review","target":t,"run":run,"operation":request["operation"],"approve":false}),
+    );
+    status(&s, &t, run, "Changed");
+    assert_eq!(
+        ok(
+            &s,
+            json!({"action":"file_head","project":project,"name":"unsafe.txt"})
+        ),
+        unsafe_base
     );
 
     for (label, bytes) in [
@@ -1518,7 +1560,7 @@ fn review_is_scoped_to_the_waiting_write_and_never_shows_a_partial_or_replaced_b
             base
         );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     s.close()
 }
 
@@ -1536,20 +1578,53 @@ fn share_and_cancel_only_release_unclaimed_device_copies() -> Result<()> {
         json!({"action":"draft","address":address,"edit":{"text":"prior","files":[]}}),
     );
     let root = dir.path().join("home");
-    let id = "11111111-1111-4111-8111-111111111111";
-    let other = "22222222-2222-4222-8222-222222222222";
+    for name in [" ", "a\nb", "a\u{202e}b", "a\u{2028}b", "a\u{e0001}b"] {
+        assert_eq!(
+            call(&s, json!({"action":"prepare_attachment","name":name}))["error"],
+            "invalid"
+        );
+    }
+    let prepare = || ok(&s, json!({"action":"prepare_attachment","name":"note.txt"}));
+    let first = prepare();
+    let second = prepare();
+    let id = first["id"].as_str().unwrap();
+    let other = second["id"].as_str().unwrap();
+    assert_ne!(id, other);
+    assert_eq!(first["mime"], "application/octet-stream");
     let path = |id: &str| root.join(format!("incoming-{id}"));
-    let inspect = |id: &str| json!({"action":"inspect_attachment","id":id,"name":"note.txt","mime":"text/plain","shared":true});
+    let inspect =
+        |input: &Value| json!({"action":"inspect_attachment","input":input,"shared":true});
     std::fs::write(path(other), "-----BEGIN OPENSSH PRIVATE KEY-----")?;
-    assert_eq!(call(&s, inspect(other))["error"], "denied");
+    assert_eq!(call(&s, inspect(&second))["error"], "denied");
     std::fs::write(path(id), "shared")?;
-    let attachment = ok(&s, inspect(id));
+    let mut forged = first.clone();
+    forged["name"] = json!("note\u{2066}.txt");
+    assert_eq!(call(&s, inspect(&forged))["error"], "invalid");
+    let attachment = ok(&s, inspect(&first));
     let edited = ok(
         &s,
         json!({"action":"accept_share","address":address,"text":"added","files":[attachment]}),
     );
     ok(&s, json!({"action":"discard_share","files":[id,other]}));
     assert!(path(id).exists() && !path(other).exists());
+    // A copy interrupted before inspection, a reservation without bytes and
+    // an unrelated file whose name happens to look like a staging id.
+    let interrupted = prepare();
+    let abandoned = interrupted["id"].as_str().unwrap();
+    std::fs::write(path(abandoned), "partial")?;
+    let empty = prepare();
+    let queued = prepare();
+    let pending = queued["id"].as_str().unwrap();
+    std::fs::write(path(pending), "pending")?;
+    let packet = json!({"message":{"attachments":[ok(&s, inspect(&queued))]}}).to_string();
+    ok(
+        &s,
+        json!({"action":"outbox","address":"queued-only",
+        "change":{"op":"save","id":"unsent","packet":packet}}),
+    );
+    let unknown = "11111111-1111-4111-8111-111111111111";
+    std::fs::write(path(unknown), "unrelated")?;
+    ok(&s, json!({"action":"discard_share","files":[unknown]}));
     s.close()?;
     let s = Resident::start(
         Home::open(&root, &Credential::restore(key))?,
@@ -1558,14 +1633,30 @@ fn share_and_cancel_only_release_unclaimed_device_copies() -> Result<()> {
     )?;
     let draft = ok(&s, json!({"action":"draft","address":address}));
     assert_eq!(draft, edited);
+    assert_eq!(std::fs::read(path(id))?, b"shared");
+    assert_eq!(std::fs::read(path(pending))?, b"pending");
+    ok(
+        &s,
+        json!({"action":"outbox","address":"queued-only","change":{"op":"retire"}}),
+    );
+    assert!(!path(pending).exists());
+    assert!(!path(abandoned).exists());
+    assert_eq!(std::fs::read(path(unknown))?, b"unrelated");
+    assert_eq!(call(&s, inspect(&empty))["error"], "missing");
     assert_eq!(draft["text"], "prior\nadded");
     assert_eq!(draft["files"][0], attachment);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     s.close()
 }
 
-// Disabling replies invalidates a posted card; duplicate delivery may never
-// buy a second completion or consume the editor's unsent text.
+fn inline_reply(card: &Value, text: &str, unlocked: bool) -> Value {
+    let surface =
+        |unlocked: bool| json!({"unlocked":unlocked,"permitted":true,"posted":true,"timely":true});
+    let reply = card["reply"].as_str().expect("replyable card");
+    json!({"action":"phone_reply","run":card["notice"]["run"],"reply":reply,"text":text,"received":surface(true),"current":surface(unlocked)})
+}
+
+// Duplicate delivery may never buy a second completion or consume the editor's unsent text.
 #[test]
 fn phone_reply_rechecks_settings_and_keeps_the_editor_draft() -> Result<()> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
@@ -1589,16 +1680,16 @@ fn phone_reply_rechecks_settings_and_keeps_the_editor_draft() -> Result<()> {
     );
     status(&s, &target, run.as_i64().unwrap(), "Answered");
     let signals = ok(&s, json!({"action":"phone_signals","foreground":false}));
-    let notice = &signals["cards"][0]["reply"];
+    let notice = &signals["cards"][0]["notice"];
     assert_eq!(notice["run"], run);
     ok(
         &s,
-        json!({"action":"acknowledge_notices","foreground":false,"handled":signals["pending"]}),
+        json!({"action":"acknowledge_notices","foreground":false,"handled":[notice]}),
     );
-    let reply = json!({"action":"phone_reply","notice":notice,"text":"ok"});
-    controls(false);
-    assert_eq!(call(&s, reply.clone())["error"], "denied");
-    controls(true);
+    let reply = inline_reply(&signals["cards"][0], "ok", true);
+    let mut wrong_run = reply.clone();
+    wrong_run["run"] = json!(run.as_i64().unwrap() + 1);
+    assert_eq!(ok(&s, wrong_run), "Expired");
     let next = admitted(&s, &reply);
     status(&s, &target, next, "Answered");
     assert_eq!(admitted(&s, &reply), next);
@@ -1608,18 +1699,15 @@ fn phone_reply_rechecks_settings_and_keeps_the_editor_draft() -> Result<()> {
         "unsent"
     );
     let signal = ok(&s, json!({"action":"phone_signals","foreground":false}));
-    let previous = &signal["cards"][0]["reply"];
+    let previous = &signal["cards"][0]["notice"];
     ok(
         &s,
-        json!({"action":"acknowledge_notices","foreground":false,"handled":signal["pending"]}),
+        json!({"action":"acknowledge_notices","foreground":false,"handled":[previous]}),
     );
     let newer = admitted(&s, &send_live(&s, &target, "newer", "different request"));
     status(&s, &target, newer, "Answered");
-    let failed = ok(
-        &s,
-        json!({"action":"phone_reply","notice":previous,"text":"recover"}),
-    );
-    assert_eq!(failed["retained"], true);
+    let failed = ok(&s, inline_reply(&signal["cards"][0], "recover", true));
+    assert_eq!(failed, "Retained");
     let pending = ok(&s, json!({"action":"reply_draft","address":address}));
     assert_eq!(pending["run"], next);
     assert_eq!(
@@ -1652,35 +1740,37 @@ fn retained_phone_reply_cannot_later_send_or_overwrite_another_chat() -> Result<
         let run = admitted(&s, &send_live(&s, &target, request, "hello"));
         status(&s, &target, run, "Answered");
         let signals = ok(&s, json!({"action":"phone_signals","foreground":false}));
-        let notice = &signals["cards"][0]["reply"];
+        let notice = &signals["cards"][0]["notice"];
         assert_eq!(notice["run"], run);
         ok(
             &s,
-            json!({"action":"acknowledge_notices","foreground":false,"handled":signals["pending"]}),
+            json!({"action":"acknowledge_notices","foreground":false,"handled":[notice]}),
         );
-        notice.clone()
+        signals["cards"][0].clone()
     };
-    let keep = |notice: &Value| json!({"action":"keep_phone_reply","notice":notice,"text":"draft"});
+    let keep = |card: &Value| inline_reply(card, "draft", false);
     let read = json!({"action":"reply_draft","address":address});
     controls(true);
     let first = card("first");
-    let send = json!({"action":"phone_reply","notice":first,"text":"draft"});
+    let send = inline_reply(&first, "draft", true);
     let mut wrong = first.clone();
-    wrong["kind"]["Answer"]["target"] = other.clone();
-    assert_eq!(ok(&s, keep(&wrong)), false);
+    let mut notice = first["notice"].clone();
+    notice["kind"]["Answer"]["target"] = other;
+    wrong["reply"] = json!(notice.to_string());
+    assert_eq!(ok(&s, keep(&wrong)), "Expired");
     controls(false);
-    assert_eq!(ok(&s, keep(&first)), true);
+    assert_eq!(ok(&s, send.clone()), "Retained");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     controls(true);
-    assert_eq!(call(&s, send.clone())["error"], "stale");
-    let discard =
-        json!({"action":"reply_draft","address":address,"run":first["run"],"accept":false});
+    assert_eq!(ok(&s, send.clone()), "Expired");
+    let discard = json!({"action":"reply_draft","address":address,"run":first["notice"]["run"],"accept":false});
     ok(&s, discard);
-    assert_eq!(call(&s, send)["error"], "stale");
-    assert_eq!(ok(&s, keep(&first)), false);
+    assert_eq!(ok(&s, send), "Expired");
+    assert_eq!(ok(&s, keep(&first)), "Expired");
     assert!(ok(&s, read.clone()).is_null());
     let second = card("second");
-    assert_eq!(ok(&s, keep(&second)), true);
-    assert_eq!(ok(&s, read.clone())["run"], second["run"]);
+    assert_eq!(ok(&s, keep(&second)), "Retained");
+    assert_eq!(ok(&s, read.clone())["run"], second["notice"]["run"]);
     s.close()?;
     let owner = Credential::restore(key);
     let reopened = Resident::start(
@@ -1689,7 +1779,7 @@ fn retained_phone_reply_cannot_later_send_or_overwrite_another_chat() -> Result<
         Ports::default(),
     )?;
     assert!(ok(&reopened, read).is_null());
-    assert_eq!(ok(&reopened, keep(&second)), false);
+    assert_eq!(ok(&reopened, keep(&second)), "Expired");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     reopened.close()
 }

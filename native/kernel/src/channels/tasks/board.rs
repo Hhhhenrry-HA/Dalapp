@@ -6,14 +6,24 @@ use serde::Deserialize;
 pub const MAX_TITLE: usize = 100;
 pub const MAX_INSTRUCTION: usize = 8000;
 
-#[derive(Deserialize)]
+pub fn plan_title_valid(title: &str) -> bool {
+    valid(title, MAX_TITLE * 4) && title.chars().count() <= MAX_TITLE
+}
+
+pub fn plan_instruction_valid(instruction: &str, release: bool) -> bool {
+    valid(instruction, MAX_INSTRUCTION * 4)
+        && instruction.chars().count() <= MAX_INSTRUCTION
+        && (!release || valid_project(instruction))
+}
+
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanStamp {
     pub id: i64,
     pub revision: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Assignment {
     Reminder,
@@ -30,7 +40,7 @@ pub enum Assignment {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanEdit {
     pub previous: Option<PlanStamp>,
@@ -144,11 +154,7 @@ pub(super) fn write_plan(
         notice,
         actor: a,
     } = values;
-    if !valid(title, MAX_TITLE * 4)
-        || title.chars().count() > MAX_TITLE
-        || !valid(instruction, MAX_INSTRUCTION * 4)
-        || instruction.chars().count() > MAX_INSTRUCTION
-    {
+    if !plan_title_valid(title) || !plan_instruction_valid(instruction, a.clock == Some("Release")) {
         return Err(Error::Invalid);
     }
     if let Some(stamp) = previous {
@@ -210,12 +216,7 @@ impl Home {
         Grant::owner(&tx, owner)?;
         let actor = match &edit.assignment {
             Assignment::Reminder => Actor::clock("Reminder"),
-            Assignment::Release => {
-                if !valid_project(&edit.instruction) {
-                    return Err(Error::Invalid);
-                }
-                Actor::clock("Release")
-            }
+            Assignment::Release => Actor::clock("Release"),
             Assignment::Assistant {
                 target,
                 policy,

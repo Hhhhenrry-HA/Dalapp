@@ -3,6 +3,12 @@ package com.henry.dalapp.mobile
 import android.net.Uri
 import androidx.compose.ui.semantics.*
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireAttachmentInput
+import com.henry.dalapp.contract.resident.WireArchiveCommand
+import com.henry.dalapp.contract.resident.WireOwnerAction
+import com.henry.dalapp.contract.resident.WireOwnerRequest
+import com.henry.dalapp.contract.resident.WireBackupSelection
 import com.henry.dalapp.session.UiMessages
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -62,22 +68,10 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.archive_title))
                 await { has(getString(R.string.archive_export)) }
             }
-            val receipt = h.archive("export", first) {
-                put("password", password)
-                putJsonObject("selection") {
-                    putJsonArray("assistants") { add(who) }
-                    put("include_channels", true)
-                    put("include_resources", true)
-                }
-            }.jsonObject
+            val selection = WireBackupSelection(listOf(who), include_resources = true, include_channels = true)
+            val receipt = h.archive(WireArchiveCommand.Export(selection, password), first).jsonObject
             val skipped = runBlocking { models.create("仅原机") }
-            h.archive("readable", readable) {
-                putJsonObject("selection") {
-                    putJsonArray("assistants") { add(who) }
-                    put("include_channels", false)
-                    put("include_resources", true)
-                }
-            }
+            h.archive(WireArchiveCommand.Readable(selection.copy(include_channels = false)), readable)
             val zip = h.transfer(readable)
             ZipFile(zip).use { files ->
                 fun read(name: String) = files.getInputStream(checkNotNull(files.getEntry(name)))
@@ -91,22 +85,17 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
                 assertFalse(text.contains("仅原机"))
             }
             // Renaming an exported archive cannot make it a chat attachment.
-            val input = UUID.randomUUID().toString()
+            val input = WireAttachmentInput.read(h.command(Command.PrepareAttachment("renamed.bin")))
             for (privateFile in listOf(zip, h.transfer(first))) {
                 checkDestination(privateFile)
-                privateFile.copyTo(h.incoming(input))
+                privateFile.copyTo(h.incoming(input.id))
                 for (shared in listOf(false, true)) {
                     val failure = runCatching {
-                        h.command("inspect_attachment") {
-                            put("id", input)
-                            put("name", "renamed.bin")
-                            put("mime", "application/octet-stream")
-                            put("shared", shared)
-                        }
+                        h.command(Command.InspectAttachment(input, shared))
                     }.exceptionOrNull()
                     assertEquals("denied", (failure as? Exception)?.bindingCode())
                 }
-                assertTrue(h.incoming(input).delete())
+                assertTrue(h.incoming(input.id).delete())
             }
             receipt.string("source_home") to h.transfer(first)
         }
@@ -122,13 +111,9 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
             }
             override fun forgetBoth(service: String) = error("Unexpected service edit")
         }
-        fun request(op: String, copy: String, passphrase: String = password) = session.toolSettings(buildJsonObject {
-            put("home", live.first)
-            put("action", "backup")
-            put("op", op)
-            put("id", copy)
-            if (op == "restore") put("password", passphrase)
-        }.toString().encodeToByteArray(), vault).json()
+        fun request(op: WireArchiveCommand, copy: String) = session.toolSettings(
+            WireOwnerRequest(live.first, WireOwnerAction.Backup(op, copy)).wire().toString().encodeToByteArray(), vault
+        ).json()
         fun reopen(block: () -> Unit) {
             session.startWith(live.second.parentFile, owner.copyOf(), false, vault, vault, http)
             try { block() } finally { session.close() }
@@ -138,17 +123,17 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
             assertFalse(live.second.resolveSibling("transfer-$readable").exists())
             live.second.writeBytes(encrypted)
             failWrite = true
-            assertTrue(runCatching { request("restore", first) }.exceptionOrNull() is NativeBinding.Failure)
-            assertTrue(request("list", first).jsonObject.getValue("copies").jsonArray.isEmpty())
+            assertTrue(runCatching { request(WireArchiveCommand.Restore(password), first) }.exceptionOrNull() is NativeBinding.Failure)
+            assertTrue(request(WireArchiveCommand.List, first).jsonObject.getValue("copies").jsonArray.isEmpty())
             failWrite = false
-            request("restore", first)
+            request(WireArchiveCommand.Restore(password), first)
             live.second.resolveSibling("transfer-$second").writeBytes(encrypted)
-            request("restore", second)
+            request(WireArchiveCommand.Restore(password), second)
         }
         reopen {
-            request("delete", first)
-            assertTrue(runCatching { request("inbox", first) }.exceptionOrNull() is NativeBinding.Failure)
-            val inbox = request("inbox", second).jsonObject.getValue("rows").jsonArray
+            request(WireArchiveCommand.Delete, first)
+            assertTrue(runCatching { request(WireArchiveCommand.Inbox, first) }.exceptionOrNull() is NativeBinding.Failure)
+            val inbox = request(WireArchiveCommand.Inbox, second).jsonObject.getValue("rows").jsonArray
             assertEquals("归档好友", inbox.single().jsonObject.string("name"))
         }
         // Only the joint run provides a public synthetic backup from the actual Linux service.
@@ -166,7 +151,7 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
             lateinit var summary: JsonObject
             reopen {
                 live.second.resolveSibling("transfer-$imported").writeBytes(packet)
-                summary = request("restore", imported, sample.string("fixture_key")).jsonObject
+                summary = request(WireArchiveCommand.Restore(sample.string("fixture_key")), imported).jsonObject
                 assertEquals(expected.string("source_home"), summary.string("source_home"))
                 assertNotEquals(live.first, summary.string("imported_home"))
                 assertNotEquals(expected.string("source_home"), summary.string("imported_home"))
@@ -174,9 +159,9 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
                 assertEquals(sample.getValue("assistant"), summary.getValue("imported_assistants").jsonArray.single())
             }
             reopen {
-                val inbox = request("inbox", imported).jsonObject.getValue("rows").jsonArray
+                val inbox = request(WireArchiveCommand.Inbox, imported).jsonObject.getValue("rows").jsonArray
                 assertEquals(sample.string("name"), inbox.single().jsonObject.string("name"))
-                request("delete", imported)
+                request(WireArchiveCommand.Delete, imported)
             }
             exchange.resolve("mobile.json").writeText(buildJsonObject {
                 put("archive_sha256", sha)
@@ -184,8 +169,8 @@ internal class BackupJourneyTest : OriginalScreenJourney() {
             }.toString())
         }
         home(false).use { h ->
-            assertEquals(2, h.command("inbox").jsonArray.size)
-            assertEquals(second, h.archive("list").jsonObject.getValue("copies").jsonArray.single().jsonObject.string("id"))
+            assertEquals(2, h.command(Command.Inbox).jsonArray.size)
+            assertEquals(second, h.archive(WireArchiveCommand.List).jsonObject.getValue("copies").jsonArray.single().jsonObject.string("id"))
         }
     }
 }

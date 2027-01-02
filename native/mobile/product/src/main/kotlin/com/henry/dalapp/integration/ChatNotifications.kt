@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import android.annotation.SuppressLint
 import android.app.*
 import android.content.*
@@ -20,17 +22,17 @@ import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import java.util.UUID
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 
 internal const val STOP_RUN = "dalapp.chat.STOP"
 private const val REPLY = "dalapp.chat.REPLY"
 private const val RESULT = "text"
+private const val REPLY_SNAPSHOT = "reply.snapshot"
 private const val MESSAGE = 4730
 private const val ATTENTION = 4731
 private const val BROADCAST_BUDGET = 7_000L
 
-internal fun uriForRun(item: JsonObject) = Uri.Builder().scheme("dalapp-run").authority("local")
-    .appendPath(item.string("run")).build()
+internal fun uriForRun(run: Long) = Uri.Builder().scheme("dalapp-run").authority("local")
+    .appendPath(run.toString()).build()
 
 internal fun chatLocation(address: String, thread: Long? = null): Uri =
     Uri.Builder().scheme("dalapp-chat").authority("open").appendPath(address).apply {
@@ -40,28 +42,23 @@ internal fun chatLocation(address: String, thread: Long? = null): Uri =
 internal fun Context.openChat(link: Uri): PendingIntent = PendingIntent.getActivity(this, 0,
     Intent(this, MainActivity::class.java).setData(link), PendingIntent.FLAG_IMMUTABLE)
 
-internal fun JsonObject.location() = chatLocation(string("address"), this["thread"]?.jsonPrimitive?.longOrNull)
-
 internal class ChatNotifications(private val app: Application, private val resident: AndroidResident) {
     private val manager = checkNotNull(app.getSystemService(NotificationManager::class.java))
-    private fun permitted() = manager.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
-        app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED)
-    private var running = JsonArray(emptyList())
+    private var running = emptyList<WirePhoneRun>()
     private var checks: Set<String>? = null
     private var enabled: Boolean? = null
     private var replies = false
     private var startedFromForeground = false
     private var restricted = false
 
-    suspend fun sync(state: JsonObject, foreground: Boolean): Boolean {
-        val next = state.getValue("running").jsonArray
+    suspend fun sync(state: WirePhoneSignals, foreground: Boolean): Boolean {
+        val next = state.running
         if (running != next || (next.isNotEmpty() && startedFromForeground != foreground)) {
             // A long answer can finish after the initial background wake.
             // Obtain its idle deadline before releasing the foreground service.
             if (!foreground && running.isNotEmpty()) {
-                val live = next.mapTo(mutableSetOf()) { it.jsonObject.getValue("run") }
-                if (running.any { it.jsonObject.getValue("run") !in live }) {
+                val live = next.mapTo(mutableSetOf()) { it.run }
+                if (running.any { it.run !in live }) {
                     try { MaintenanceWorker.rearm(app, resident) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) {
@@ -69,14 +66,12 @@ internal class ChatNotifications(private val app: Application, private val resid
                     }
                 }
             }
-            val service = Intent(app, ChatExecutionService::class.java)
             if (next.isEmpty()) {
-                app.stopService(service)
+                app.stopService(app.executionIntent())
                 restricted = false
             }
             else try {
-                app.startForegroundService(service.setData(next.last().jsonObject.location())
-                    .putExtra("runs", next.toString()).putExtra("visible", foreground))
+                app.startForegroundService(app.executionIntent(next, foreground))
                 restricted = false
             } catch (_: IllegalStateException) {
                 if (!restricted) Toast.makeText(app, R.string.task_notifications_background, Toast.LENGTH_LONG).show()
@@ -85,9 +80,9 @@ internal class ChatNotifications(private val app: Application, private val resid
             running = next
             startedFromForeground = foreground
         }
-        val waiting = state.getValue("attention").jsonArray.map { it.jsonPrimitive.content }.toSet()
-        val alerts = state.flag("alerts")
-        val allowReplies = state.flag("inline_reply")
+        val waiting = state.attention.mapTo(mutableSetOf()) { it.toString() }
+        val alerts = state.alerts
+        val allowReplies = state.inline_reply
         // Existing cards can outlive the process that issued them. Do not
         // dismiss results from unrelated conversations on foregrounding.
         if (checks != waiting || alerts != enabled || replies != allowReplies) {
@@ -100,7 +95,7 @@ internal class ChatNotifications(private val app: Application, private val resid
                     posted.id == EXECUTION_STATUS -> checks == null
                     posted.id == ATTENTION -> !alerts || tag !in waiting
                     posted.id == MESSAGE -> !alerts
-                    channel == taskChannels.getValue("Attention").id -> !alerts || Uri.parse(tag).lastPathSegment.orEmpty() !in waiting
+                    channel == taskChannels.getValue(WireAlertType.Attention).id -> !alerts || Uri.parse(tag).lastPathSegment.orEmpty() !in waiting
                     taskChannels.values.any { it.id == channel } -> !alerts
                     else -> false
                 }
@@ -113,13 +108,11 @@ internal class ChatNotifications(private val app: Application, private val resid
         checks = waiting
         enabled = alerts
         replies = allowReplies
-        val pending = state.getValue("pending").jsonArray
-        if (pending.isEmpty()) return false
-        if (permitted()) {
-            for (card in state.getValue("cards").jsonArray) show(card.jsonObject)
-        }
+        val handled = state.silent.toMutableList()
+        for (card in state.cards) if (show(card)) handled.add(card.notice)
+        if (handled.isEmpty()) return false
         resident.read {
-            command("acknowledge_notices") { put("foreground", foreground); put("handled", pending) }
+            command(Command.AcknowledgeNotices(foreground, handled))
         }
         return true
     }
@@ -131,7 +124,7 @@ internal class ChatNotifications(private val app: Application, private val resid
         // A reply ticket lives only in the session that posted it. Keep
         // the outcome and its navigation, without an unusable input box.
         for (action in actions) action.actionIntent?.cancel()
-        if (permitted()) {
+        if (manager.canPost(app, chatResult.id)) {
             val original = card.clone().apply {
                 this.actions = null
                 extras.remove(REPLY)
@@ -147,44 +140,31 @@ internal class ChatNotifications(private val app: Application, private val resid
         val uri = checkNotNull(intent.data)
         val ticket = checkNotNull(uri.getQueryParameter(REPLY))
         val tag = checkNotNull(intent.getStringExtra("chat"))
-        val notice = Json.parseToJsonElement(checkNotNull(intent.getStringExtra("notice"))).jsonObject
-        check(notice.number("run") == uri.lastPathSegment?.toLongOrNull())
+        val run = checkNotNull(uri.lastPathSegment?.toLongOrNull())
+        val snapshot = intent.getStringExtra(REPLY_SNAPSHOT)
         fun posted() = manager.activeNotifications.firstOrNull {
             it.id == MESSAGE && it.tag == tag && it.notification.extras.getString(REPLY) == ticket &&
                 it.notification.actions.orEmpty().any { action -> !action.remoteInputs.isNullOrEmpty() }
         }?.notification
-        fun allowed() = assistantDeviceUnlocked(app) && permitted() &&
-            manager.getNotificationChannel(chatResult.id)?.let { it.importance != NotificationManager.IMPORTANCE_NONE } == true &&
-            posted() != null && SystemClock.elapsedRealtime() - received < BROADCAST_BUDGET
-
-        val feedback = if (text.isNullOrBlank()) R.string.notification_reply_expired else try {
-            // The phone can lock or the card can be dismissed while waiting
-            // for the resident. Only keep the input if either check fails.
-            val live = allowed()
+        fun surface() = WireReplySurface(
+            unlocked = assistantDeviceUnlocked(app),
+            permitted = manager.canPost(app, chatResult.id),
+            posted = posted() != null,
+            timely = SystemClock.elapsedRealtime() - received < BROADCAST_BUDGET,
+        )
+        val feedback = if (snapshot == null) R.string.notification_reply_expired else try {
+            val initial = surface()
             resident.change {
-                val input: JsonObjectBuilder.() -> Unit = { put("notice", notice); put("text", text) }
-                fun retain() = if (command("keep_phone_reply", input).jsonPrimitive.boolean)
-                    R.string.notification_reply_retained else R.string.notification_reply_expired
-                if (!live || !allowed()) return@change retain()
-                val reply = try { command("phone_reply", input).jsonObject }
-                catch (e: HomeFailure) {
-                    if (e.code == "denied") return@change retain()
-                    throw e
-                }
-                when {
-                    reply["retained"] == JsonPrimitive(true) -> R.string.notification_reply_retained
-                    reply["Admitted"] is JsonObject -> R.string.notification_reply_sent
-                    else -> R.string.notification_reply_unknown
+                val request = Command.PhoneReply(run, snapshot, text.orEmpty(), initial, surface())
+                when (WirePhoneReplyReceipt.read(command(request))) {
+                    WirePhoneReplyReceipt.Retained -> R.string.notification_reply_retained
+                    WirePhoneReplyReceipt.Expired -> R.string.notification_reply_expired
+                    WirePhoneReplyReceipt.NotSaved -> R.string.notification_reply_not_saved
+                    is WirePhoneReplyReceipt.Admitted -> R.string.notification_reply_sent
                 }
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            when (e.bindingCode()) {
-                "stale", "denied", "conflict" -> R.string.notification_reply_expired
-                "invalid", "busy", "missing", "budget" -> R.string.notification_reply_not_saved
-                else -> R.string.notification_reply_unknown
-            }
-        }
+        catch (_: Exception) { R.string.notification_reply_unknown }
         // Keep the original navigation on failure. Never replace a newer
         // answer or re-post a card the user already dismissed.
         posted()?.let { retireReply(tag, it, feedback) }
@@ -192,24 +172,25 @@ internal class ChatNotifications(private val app: Application, private val resid
     }
 
     @SuppressLint("MissingPermission")
-    private fun show(item: JsonObject) {
-        val input = item.flag("input")
+    private fun show(item: WirePhoneCard): Boolean {
+        val input = item.input
         val type = if (input) chatReview else chatResult
         manager.createNotificationChannel(type.channel(app))
-        val link = item.location()
-        val reply = item["reply"] as? JsonObject
+        val link = chatLocation(item.address, item.thread)
+        if (!manager.canPost(app, type.id)) return false
+        val notice = item.notice
         val title = app.getString(type.label)
         val card = Notification.Builder(app, type.id)
-            .setContentTitle(item.string("name")).setSubText(title)
+            .setContentTitle(item.name).setSubText(title)
             .setContentText(app.getString(if (input) R.string.generation_approval_body else R.string.task_notice_local_body))
             .setSmallIcon(android.R.drawable.ic_dialog_info).setVisibility(Notification.VISIBILITY_SECRET)
             .setOnlyAlertOnce(true).setContentIntent(app.openChat(link))
-        if (reply != null) {
+        item.reply?.let { snapshot ->
             val ticket = UUID.randomUUID().toString()
             card.setExtras(android.os.Bundle().apply { putString(REPLY, ticket) })
             val intent = Intent(app, ChatReplyReceiver::class.java).setAction(REPLY)
-                .setData(uriForRun(item).buildUpon().appendQueryParameter(REPLY, ticket).build())
-                .putExtra("notice", reply.toString()).putExtra("chat", link.toString())
+                .setData(uriForRun(notice.run).buildUpon().appendQueryParameter(REPLY, ticket).build())
+                .putExtra(REPLY_SNAPSHOT, snapshot).putExtra("chat", link.toString())
             val token = PendingIntent.getBroadcast(app, 0, intent,
                 PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE)
             val label = app.getString(R.string.notification_reply_action)
@@ -220,8 +201,9 @@ internal class ChatNotifications(private val app: Application, private val resid
             if (Build.VERSION.SDK_INT >= 31) action.setAuthenticationRequired(true)
             card.addAction(action.build())
         }
-        if (input) manager.notify(item.string("run"), ATTENTION, card.build())
+        if (input) manager.notify(notice.run.toString(), ATTENTION, card.build())
         else manager.notify(link.toString(), MESSAGE, card.build())
+        return manager.canPost(app, type.id)
     }
 }
 

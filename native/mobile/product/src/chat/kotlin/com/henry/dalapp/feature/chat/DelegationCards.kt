@@ -14,6 +14,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireDelegationCard
+import com.henry.dalapp.contract.resident.WireDelegationPanel
+import com.henry.dalapp.contract.resident.WireHandoffStatus
+import com.henry.dalapp.contract.resident.WireWorkHead
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.storage.*
 import com.henry.dalapp.ui.markdown.MarkdownText
@@ -22,8 +26,8 @@ import kotlinx.serialization.json.*
 
 /** Read only visible commissions. The card opens the worker, never its approval action. */
 @Composable
-internal fun DelegationCards(chat: LocalChat, source: Long, names: Map<String, String>, open: (WorkHead) -> Unit) {
-    var panel by remember(chat, source) { mutableStateOf<JsonObject?>(null) }
+internal fun DelegationCards(chat: LocalChat, source: Long, names: Map<String, String>, open: (WireWorkHead) -> Unit) {
+    var panel by remember(chat, source) { mutableStateOf<WireDelegationPanel?>(null) }
     var error by remember(chat, source) { mutableStateOf<Int?>(null) }
     var reload by remember { mutableIntStateOf(0) }
     LaunchedEffect(chat, source, reload) {
@@ -39,19 +43,17 @@ internal fun DelegationCards(chat: LocalChat, source: Long, names: Map<String, S
         TextButton({ error = null; reload++ }) { Text(stringResource(issue)) }
     }
     val shown = panel ?: return
-    for (entry in shown.getValue("cards").jsonArray) {
-        val card = entry.jsonObject
-        key(card.number("id")) { DelegationCard(chat, card, names, open) }
+    for (card in shown.cards) {
+        key(card.id) { DelegationCard(chat, card, names, open) }
     }
-    val follow = shown["followup"] as? JsonObject
-    follow?.get("answer")?.jsonPrimitive?.contentOrNull?.let { MarkdownText(it) }
+    shown.followup?.answer?.let { MarkdownText(it) }
 }
 
 @Composable
-private fun DelegationCard(chat: LocalChat, card: JsonObject, names: Map<String, String>, open: (WorkHead) -> Unit) {
-    val work = (card["work"] as? JsonObject)?.workHead()
-    val name = names[card.string("target")] ?: stringResource(R.string.work_friend)
-    val result = card.getValue("answer").jsonPrimitive.contentOrNull
+private fun DelegationCard(chat: LocalChat, card: WireDelegationCard, names: Map<String, String>, open: (WireWorkHead) -> Unit) {
+    val work = card.work
+    val name = names[card.target] ?: stringResource(R.string.work_friend)
+    val result = card.answer
     val color = MaterialTheme.colorScheme
     val tint = when {
         work == null -> color.onSurfaceVariant
@@ -66,17 +68,17 @@ private fun DelegationCard(chat: LocalChat, card: JsonObject, names: Map<String,
                 Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
                     maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                 val label = work?.let { workStatus(it) } ?: stringResource(
-                    when (card.string("status")) {
-                        "Pending" -> R.string.work_approval
-                        "Denied" -> R.string.work_refused
-                        "Expired" -> R.string.work_expired
-                        "Revoked" -> R.string.work_revoked
+                    when (card.status) {
+                        WireHandoffStatus.Pending -> R.string.work_approval
+                        WireHandoffStatus.Denied -> R.string.work_refused
+                        WireHandoffStatus.Expired -> R.string.work_expired
+                        WireHandoffStatus.Revoked -> R.string.work_revoked
                         else -> R.string.assistant_delegate_unknown
                     }
                 )
                 Text(label, style = MaterialTheme.typography.labelMedium, color = tint)
             }
-            Text(card.string("title"), style = MaterialTheme.typography.bodyMedium, color = color.onSurfaceVariant)
+            Text(card.title, style = MaterialTheme.typography.bodyMedium, color = color.onSurfaceVariant)
             if (result != null) {
                 var full by rememberSaveable { mutableStateOf(false) }
                 var overflow by remember(result) { mutableStateOf(false) }
@@ -86,8 +88,8 @@ private fun DelegationCard(chat: LocalChat, card: JsonObject, names: Map<String,
                 if (overflow && !full) TextButton({ full = true }) { Text(stringResource(R.string.assistant_delegate_result)) }
             }
             if (work != null) {
-                card["audience"]?.takeUnless { it is JsonNull }?.let {
-                    ReleasedParts(chat.resident, TurnRef(work.owner, work.run, work.id), it)
+                card.audience?.let {
+                    ReleasedParts(chat.resident, TurnRef(work.assistant, work.run, work.id), it)
                 }
                 if (work.approval) Text(stringResource(R.string.assistant_delegate_request, name), style = MaterialTheme.typography.bodyMedium)
                 TextButton({ open(work) }) {

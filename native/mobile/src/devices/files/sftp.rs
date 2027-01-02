@@ -1,10 +1,9 @@
 //! The Android transport opens a raw SFTP subsystem. The owner's root,
 //! directory traversal, version checks and commit policy stay here.
 mod wire;
-use super::super::Pipe;
-use super::{Account, LIMIT, Settings, fingerprint, valid_name};
+use super::super::{Pipe, reply::SshOutcome};
+use super::{Account, LIMIT, RemoteFileProblem, Settings, fingerprint, valid_name};
 use dalapp_kernel::Result;
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use wire::*;
 
@@ -14,19 +13,72 @@ const FSYNC: &str = "fsync@openssh.com";
 const BLOCK: usize = 32 * 1024;
 const UNKNOWN: &str = "unconfirmed";
 
+pub(super) enum Operation<'a> {
+    List {
+        after: &'a str,
+    },
+    Read,
+    Mkdir,
+    Write {
+        text: &'a str,
+        expected: Option<&'a str>,
+    },
+}
+
+pub(super) enum Outcome {
+    Listing {
+        entries: Vec<(String, bool)>,
+        more: bool,
+    },
+    Document {
+        text: String,
+        version: String,
+    },
+    DirectoryCreated,
+    Failed(RemoteFileProblem),
+}
+
 pub(super) fn request(
     settings: &Settings<'_, '_, '_>,
     account: &Account,
     parts: &[&str],
-    plan: &Value,
-) -> Result<Value> {
+    operation: Operation<'_>,
+) -> Result<Outcome> {
+    use RemoteFileProblem as Problem;
     let (pipe, response) = Pipe::sftp(&settings.devices.0.network, account)?;
-    if response["status"] != "connected" {
-        return Ok(response);
+    let refused = match response {
+        SshOutcome::Connected { .. } => None,
+        SshOutcome::Connection => Some(Problem::Connection),
+        SshOutcome::Changed => Some(Problem::Changed),
+        SshOutcome::Login => Some(Problem::Login),
+        SshOutcome::Key => Some(Problem::Key),
+        SshOutcome::NoSftp => Some(Problem::NoSftp),
+        SshOutcome::Probe { .. } | SshOutcome::Ok | SshOutcome::NoShell => {
+            Some(Problem::Unconfirmed)
+        }
+    };
+    if let Some(problem) = refused {
+        return Ok(Outcome::Failed(problem));
     }
     let reply =
-        Client::init(pipe).and_then(|mut session| session.request(&account.root, parts, plan));
-    Ok(reply.unwrap_or_else(|status| json!({"status":status})))
+        Client::init(pipe).and_then(|mut session| session.request(&account.root, parts, operation));
+    Ok(reply.unwrap_or_else(|status| {
+        Outcome::Failed(match status {
+            "no_sftp" => Problem::NoSftp,
+            "root_missing" => Problem::RootMissing,
+            "write_unsupported" => Problem::WriteUnsupported,
+            "invalid" => Problem::Invalid,
+            "not_text" => Problem::NotText,
+            "not_regular" => Problem::NotRegular,
+            "read_only" => Problem::ReadOnly,
+            "access" => Problem::Access,
+            "large" => Problem::Large,
+            "exists" => Problem::Exists,
+            "missing" => Problem::Missing,
+            "conflict" => Problem::Conflict,
+            _ => Problem::Unconfirmed,
+        })
+    }))
 }
 
 fn child(folder: &str, name: &str) -> String {
@@ -50,7 +102,12 @@ impl Client {
         self.call(LSTAT, field(path), ATTRS)?.attrs()
     }
 
-    fn request(&mut self, root: &str, mut parts: &[&str], plan: &Value) -> Flow<Value> {
+    fn request(
+        &mut self,
+        root: &str,
+        mut parts: &[&str],
+        operation: Operation<'_>,
+    ) -> Flow<Outcome> {
         let mut parent = self
             .realpath(if root.is_empty() { "." } else { root })
             .map_err(|e| {
@@ -60,7 +117,7 @@ impl Client {
                     e
                 }
             })?;
-        let listing = plan["method"] == "list";
+        let listing = matches!(operation, Operation::List { .. });
         let mut name = "";
         if !listing {
             (name, parts) = parts
@@ -77,31 +134,29 @@ impl Client {
         if !self.stat(&parent)?.directory() || self.realpath(&parent)? != parent {
             return Err("access");
         }
-        if listing {
-            return self.list(&parent, plan["after"].as_str().unwrap_or(""));
-        }
         let path = child(&parent, name);
-        match plan["method"].as_str() {
-            Some("read") => {
+        match operation {
+            Operation::List { after } => self.list(&parent, after),
+            Operation::Read => {
                 let (text, version, _) = self.read(&path)?;
-                Ok(json!({"status":"ok","text":text,"version":version}))
+                Ok(Outcome::Document { text, version })
             }
-            Some("mkdir") => {
+            Operation::Mkdir => {
                 self.vacant(&path)?;
                 self.action(MKDIR, field(&path).int(MODE).int(0o700))?;
-                Ok(json!({"status":"ok"}))
+                Ok(Outcome::DirectoryCreated)
             }
-            Some("save" | "create") => {
-                let expected = plan["expected"].as_str();
-                let data = plan["text"].as_str().ok_or("invalid")?;
-                self.commit(&parent, &path, data, expected)?;
+            Operation::Write { text, expected } => {
+                self.commit(&parent, &path, text, expected)?;
                 let (saved, version, _) = self.read(&path).map_err(|_| UNKNOWN)?;
-                if saved != data {
+                if saved != text {
                     return Err(UNKNOWN);
                 }
-                Ok(json!({"status":"ok","version":version}))
+                Ok(Outcome::Document {
+                    text: saved,
+                    version,
+                })
             }
-            _ => Err("invalid"),
         }
     }
 
@@ -113,7 +168,7 @@ impl Client {
         }
     }
 
-    fn list(&mut self, parent: &str, after: &str) -> Flow<Value> {
+    fn list(&mut self, parent: &str, after: &str) -> Flow<Outcome> {
         let handle = self.call(OPENDIR, field(parent), HANDLE)?.bytes()?.to_vec();
         let mut page = BTreeMap::new();
         loop {
@@ -146,12 +201,8 @@ impl Client {
         }
         self.action(CLOSE, field(handle))?;
         let more = page.len() > 100;
-        let entries = page
-            .into_iter()
-            .take(100)
-            .map(|(name, directory)| json!({"name":name,"directory":directory}))
-            .collect::<Vec<_>>();
-        Ok(json!({"status":"ok","more":more,"entries":entries}))
+        let entries = page.into_iter().take(100).collect();
+        Ok(Outcome::Listing { entries, more })
     }
 
     fn read(&mut self, path: &str) -> Flow<(String, String, Attrs)> {

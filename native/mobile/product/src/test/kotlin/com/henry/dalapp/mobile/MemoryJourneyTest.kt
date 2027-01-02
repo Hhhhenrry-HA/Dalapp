@@ -6,6 +6,7 @@ import androidx.compose.ui.text.AnnotatedString
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.designsystem.R as Design
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.CompressionPreference
 import com.henry.dalapp.storage.PrivateTurn
@@ -65,7 +66,7 @@ internal class TopicJourneyTest : LibraryJourney() {
                 models.saveProfile(ProviderProfile(name = "本机", baseUrl = "https://topic.invalid", apiKey = "sample",
                     models = listOf(ProviderModel(modelId = "topic", supportsReasoning = false, supportsTools = false))))
                 models.choose(resident.chat.page(id).stamp, models.directory(id).first.single().toPresets().single())
-                MemoryBinding(resident, id).save(MemoryDoc(null, "notes/paper.md", "", note))
+                MemoryBinding(resident, id).save(WireMemoryEdit(null, "notes/paper.md", "", note))
                 id
             }
             screen(resident) {
@@ -76,7 +77,7 @@ internal class TopicJourneyTest : LibraryJourney() {
                     // The journal commits before the screen observes the new
                     // history stamp. Opening the old sheet would invalidate confirmation.
                     await { has(answer) && runBlocking { resident.chat.page(id).turns.firstOrNull()?.let {
-                        it.phase == "Answered" && it.lines.first().content == question
+                        it.phase == WirePhase.Answered && it.lines.first().content == question
                     } == true } }
                     startTopic()
                     await { runBlocking { resident.chat.page(id).turns.first().topicAfter } }
@@ -164,7 +165,7 @@ internal class AutomaticMemoryJourneyTest : LibraryJourney() {
                 button(name)
                 type(question)
                 icon(getString(R.string.composer_send))
-                await { has(answer) && runBlocking { resident.chat.page(id).turns.singleOrNull()?.phase == "Answered" } }
+                await { has(answer) && runBlocking { resident.chat.page(id).turns.singleOrNull()?.phase == WirePhase.Answered } }
                 turn = runBlocking { resident.chat.page(id).turns.single() }
                 startTopic()
                 await { runBlocking { changes.list().paused == listOf(turn.seq) } }
@@ -277,14 +278,12 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 models.choose(resident.chat.page(id).stamp,
                     models.directory(id).first.single().toPresets().single { it.model == reader.modelId })
                 resident.settings(resident.settings(), choice)
-                SkillBinding(resident, null).save(null, SkillDocument("report", "报告规范", "核对报告用", evidence, true))
+                SkillBinding(resident, null).save(null, WireSkillDraft("report", "报告规范", "核对报告用", evidence, true))
                 id to models.create("旁听者")
             }
-            h.command("create_group") {
-                put("title", group)
-                put("moderated", false)
-                putJsonArray("members") { add(h.target(id)); add(h.target(peer)) }
-            }
+            h.command(Command.CreateGroup(
+                group, members = listOf(h.recipient(id), h.recipient(peer)), moderated = false,
+            ))
             respond = { upload ->
                 val body = Json.parseToJsonElement(upload.body).jsonObject
                 val messages = body.getValue("messages").jsonArray
@@ -353,9 +352,9 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 type(follow)
                 icon(getString(R.string.composer_send))
                 await { has("已保留要求") }
-                prior = runBlocking { resident.chat.work(id, resident.chat.works(id).single().id) }
+                prior = runBlocking { resident.chat.work(id, resident.chat.works(id).items.single().id) }
                 compact(writer.effectiveDisplayName(), false)
-                await { runBlocking { resident.chat.work(id, prior.work.id).checkpoint?.string("text") == workNote } }
+                await { runBlocking { resident.chat.work(id, prior.work.id).checkpoint?.text == workNote } }
                 val changes = AutomaticMemories(resident, id)
                 await { runBlocking { changes.list().entries.singleOrNull()?.thread == prior.work.id } }
             }
@@ -382,7 +381,7 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 val current = resident.chat.work(who, prior.work.id)
                 assertEquals(prior.work.run, current.work.run)
                 assertEquals(prior.turns, current.turns)
-                assertEquals(workNote, current.checkpoint?.string("text"))
+                assertEquals(workNote, current.checkpoint?.text)
                 assertNull(resident.chat.page(who).checkpoint)
                 val changes = AutomaticMemories(resident, who)
                 val row = changes.list().entries.single()
@@ -390,7 +389,7 @@ internal class ScopedMemoryJourneyTest : LibraryJourney() {
                 assertEquals(prior.work.id, row.thread)
                 val detail = changes.detail(row.id)
                 assertEquals(goal, detail.source)
-                assertEquals(prior.turns.minOf { it.seq }, detail.location.seq)
+                assertEquals(prior.turns.minOf { it.seq }, detail.from)
                 assertTrue(runCatching { resident.chat.compact(prior, "old", choice) }.isFailure)
             }
             screen(resident) {
@@ -481,7 +480,7 @@ internal class MemoryJourneyTest : LibraryJourney() {
                 runBlocking {
                     val book = MemoryBinding(resident, id)
                     val row = book.page("", null).entries.single()
-                    book.save(book.read(row.key).copy(body = "另一处保存的内容"))
+                    book.save(book.read(row.key).edit().copy(body = "另一处保存的内容"))
                 }
                 button(getString(Design.string.document_save))
                 await { has(getString(R.string.memory_edit_failed)) }

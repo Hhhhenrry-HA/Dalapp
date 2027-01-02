@@ -20,7 +20,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
-import com.henry.dalapp.mobile.JournalHit
+import com.henry.dalapp.contract.resident.WireJournalHit
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -28,7 +28,7 @@ import java.util.Locale
 /** Render an already-authorized result. Only the app's search route can initiate a query. */
 @Composable
 internal fun SearchHitCard(
-    hit: JournalHit,
+    hit: WireJournalHit,
     query: String,
     onClick: () -> Unit,
 ) {

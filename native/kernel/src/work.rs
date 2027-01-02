@@ -6,6 +6,29 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub(crate) const INLINE_PREFIX: &str = "inline:";
 
+#[derive(serde::Serialize)]
+pub enum PhoneReplyReceipt {
+    Expired,
+    NotSaved,
+    Admitted { run: i64 },
+    Retained,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplySurface {
+    unlocked: bool,
+    permitted: bool,
+    posted: bool,
+    timely: bool,
+}
+
+impl ReplySurface {
+    fn live(&self) -> bool {
+        self.unlocked && self.permitted && self.posted && self.timely
+    }
+}
+
 pub(crate) fn require_transport(
     db: &Connection,
     assistant: &str,
@@ -246,7 +269,7 @@ pub(crate) fn forget_run(db: &Connection, run: i64) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct Contact {
     pub target: Target,
     pub name: String,
@@ -488,19 +511,46 @@ impl Home {
     pub fn phone_reply(
         &self,
         owner: &Credential,
-        notice: &crate::channels::Notice,
+        run: i64,
+        reply: &str,
         text: String,
+        received: ReplySurface,
+        current: ReplySurface,
         installed: &[(&str, i64)],
-    ) -> Result<serde_json::Value> {
-        match self.submit_reply(owner, notice, text.clone(), installed, true) {
-            Ok(receipt) => Ok(serde_json::json!(receipt)),
-            Err(error @ (Error::Busy | Error::Missing | Error::Stale | Error::Budget)) => {
-                if self.keep_reply(owner, notice, &text)? {
-                    Ok(serde_json::json!({"retained":true}))
-                } else {
-                    Err(error)
-                }
-            }
+    ) -> Result<PhoneReplyReceipt> {
+        use PhoneReplyReceipt::*;
+        let Ok(notice) = serde_json::from_str::<crate::channels::Notice>(reply) else {
+            return Ok(Expired);
+        };
+        if run != notice.run || text.trim().is_empty() {
+            return Ok(Expired);
+        }
+        let result = if received.live() && current.live() {
+            self.submit_reply(owner, &notice, text.clone(), installed, true)
+        } else {
+            Err(Error::Denied)
+        };
+        match result {
+            Ok(Receipt::Admitted { run }) => Ok(Admitted { run }),
+            Ok(Receipt::Accepted) => Err(Error::Storage),
+            Err(
+                error @ (Error::Denied
+                | Error::Busy
+                | Error::Missing
+                | Error::Stale
+                | Error::Budget),
+            ) => match self.keep_reply(owner, &notice, &text) {
+                Ok(true) => Ok(Retained),
+                Ok(false) => Ok(match error {
+                    Error::Denied | Error::Stale => Expired,
+                    _ => NotSaved,
+                }),
+                Err(Error::Denied | Error::Stale | Error::Conflict) => Ok(Expired),
+                Err(Error::Missing | Error::Invalid | Error::Budget | Error::Busy) => Ok(NotSaved),
+                Err(e) => Err(e),
+            },
+            Err(Error::Conflict) => Ok(Expired),
+            Err(Error::Invalid) => Ok(NotSaved),
             Err(error) => Err(error),
         }
     }

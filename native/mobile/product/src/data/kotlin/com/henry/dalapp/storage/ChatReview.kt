@@ -1,81 +1,62 @@
 package com.henry.dalapp.storage
 
+import com.henry.dalapp.contract.resident.*
+
 import com.henry.dalapp.mobile.*
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
+/** The owner's answer: refuse, or accept what the page showed. */
+internal sealed interface ReviewAnswer {
+    data object Refuse : ReviewAnswer
+    /** Accept the ticketed action (delegation, group post or task) shown on screen. */
+    data object Ticket : ReviewAnswer
+    /** Accept exactly the command the inspected preview offered. */
+    data class Inspected(val intent: WireReviewIntent) : ReviewAnswer
+}
+
 /** Immutable identity from the visible window. Never substitute the most recent run. */
-internal class ChatReview(val ref: TurnRef, val operation: String?, val delegation: JsonObject?) {
-    private fun JsonObjectBuilder.identity(home: PhoneHome) {
-        put("target", home.target(ref.owner))
-        put("run", ref.run)
-        put("operation", checkNotNull(operation))
-    }
-
-    suspend fun inspect(resident: AndroidResident): JsonObject = resident.read {
-        command("inspect_review") { identity(this@read) }.jsonObject.also {
-            check(it["target"] == target(ref.owner) && it.number("run") == ref.run && it.string("operation") == operation)
+internal class ChatReview(val ref: TurnRef, val operation: String?, val delegation: WireApproval?) {
+    suspend fun inspect(resident: AndroidResident): WireReviewView = resident.read {
+        WireReviewView.read(command(Command.InspectReview(recipient(ref.owner), ref.run, checkNotNull(operation)))).also {
+            check(it.target == recipient(ref.owner) && it.run == ref.run && it.operation == operation)
         }
     }
 
-    suspend fun proposed(resident: AndroidResident, size: Long, digest: String, side: String?, position: Int = 0) = verifiedFile(size, digest) { offset ->
+    suspend fun proposed(resident: AndroidResident, size: Long, digest: String, side: WireWriteSide?, position: Int = 0) = verifiedFile(size, digest) { offset ->
         resident.read {
-            command(if (side == null) "read_review_reply" else "read_review_write") {
-                identity(this@read)
-                if (side == null) put("position", position) else put("side", side)
-                put("offset", offset)
-                put("limit", 64 * 1024)
-            }.jsonArray
+            command(if (side == null) Command.ReadReviewReply(recipient(ref.owner), ref.run, checkNotNull(operation), position, offset, 64 * 1024)
+                else Command.ReadReviewWrite(recipient(ref.owner), ref.run, checkNotNull(operation), side, offset, 64 * 1024)).jsonArray
         }
     }
 
-    suspend fun decide(resident: AndroidResident, accepted: JsonObject?, focused: () -> Boolean) = resident.change {
+    suspend fun decide(resident: AndroidResident, answer: ReviewAnswer, focused: () -> Boolean) = resident.change {
         check(focused())
         if (delegation != null) {
-            check(delegation.string("assistant") == ref.owner)
-            val ticket = delegation.getValue("ticket").jsonObject
-            check(ticket.number("run") == ref.run)
-            command("decide") {
-                put("target", target(ref.owner))
-                put("ticket", ticket)
-                put("approve", accepted != null)
-            }
+            check(answer !is ReviewAnswer.Inspected)
+            check(delegation.assistant == ref.owner && delegation.ticket.run == ref.run)
+            command(Command.Decide(recipient(ref.owner), delegation.ticket, answer == ReviewAnswer.Ticket))
         } else {
-            val intent = accepted?.get("approval") as? JsonObject
-            check(accepted == null || intent != null)
-            command(intent?.string("action") ?: "review") {
-                identity(this@change)
-                if (intent == null) put("approve", false)
-                else for ((name, value) in intent) if (name != "action") put(name, value)
-            }
+            check(answer != ReviewAnswer.Ticket)
+            val who = recipient(ref.owner)
+            val id = checkNotNull(operation)
+            val intent = (answer as? ReviewAnswer.Inspected)?.intent
+            command(intent?.bindReview(who, ref.run, id) ?: Command.Review(who, ref.run, id, false))
         }
         Unit
     }
 }
 
-internal suspend fun AndroidResident.released(ref: TurnRef, audience: JsonElement = JsonPrimitive("private")) = read {
-    command("released") {
-        put("target", target(ref.owner))
-        put("run", ref.run)
-        put("audience", audience)
-    }.jsonObject.also { check(it.number("run") == ref.run && it["audience"] == audience) }
+internal suspend fun AndroidResident.released(ref: TurnRef, audience: WireAudience = WireAudience.Private) = read {
+    WireReply.read(command(Command.Released(recipient(ref.owner), ref.run, audience)))
 }
 
-internal suspend fun AndroidResident.fileBytes(ref: TurnRef, file: JsonObject, receipt: JsonObject?, part: Int) = verifiedFile(file.number("size"), file.string("digest")) { offset ->
+internal suspend fun AndroidResident.fileBytes(ref: TurnRef, file: WireFileVersion, receipt: WireReply?, part: Int) = verifiedFile(file.size.toLong(), file.digest) { offset ->
     read {
-        command(if (receipt == null) "written_chunk" else "download") {
-            put("target", target(ref.owner))
-            if (receipt == null) {
-                put("run", ref.run)
-                put("version", file)
-            } else {
-                put("reply", receipt)
-                put("position", part)
-            }
-            put("offset", offset)
-        }.jsonArray
+        command(if (receipt == null) Command.WrittenChunk(recipient(ref.owner), ref.run, file, offset)
+            else Command.Download(recipient(ref.owner), receipt, part, offset)).jsonArray
     }
 }
 
@@ -107,17 +88,9 @@ data class Unresolved(
     }
 }
 
-internal fun JsonObject.unresolved(ref: TurnRef): Unresolved {
-    check(number("run") == ref.run)
-    return Unresolved(
-        ref,
-        string("id"),
-        string("question"),
-        getValue("call").jsonPrimitive.contentOrNull,
-        flag("summary"),
-        flag("forwarded"),
-        flag("can_end"),
-    )
+internal fun WirePendingReceipt.unresolved(ref: TurnRef): Unresolved {
+    check(run == ref.run)
+    return Unresolved(ref, id, question, call, summary, forwarded, can_end)
 }
 
 internal suspend fun resolveAttachment(

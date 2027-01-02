@@ -12,7 +12,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import com.henry.dalapp.*
-import kotlinx.serialization.json.JsonObject
+import com.henry.dalapp.contract.resident.WireTaskLink
 import java.util.UUID
 
 internal class PhoneEntry(
@@ -21,7 +21,7 @@ internal class PhoneEntry(
     val capture: String? = null,
     val text: String = "",
     val files: List<Uri> = emptyList(),
-    val task: JsonObject? = null,
+    val task: WireTaskLink? = null,
     val dsh: Boolean = false,
     val dshDevice: String? = null,
     val suggested: String? = null,

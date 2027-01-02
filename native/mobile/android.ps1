@@ -6,7 +6,8 @@ param(
     [string]$Ndk,
     [string]$Gradle,
     [switch]$Tests,
-    [switch]$Product,
+    [string]$Version = $env:DALAPP_VERSION,
+    [string]$Code = $env:DALAPP_VERSION_CODE,
     [string]$ProxyArchive,
     [switch]$WithNetwork,
     [string]$AndroidTestRuntime,
@@ -19,22 +20,21 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$bundle = $PSBoundParameters.ContainsKey('LinuxApkRoot')
-if ($Cloud -and (!$Product -or !$Tests -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
+if ($Cloud -and (!$Tests -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) {
     throw 'Cloud mode is limited to hosted product verification'
+}
+# Both the owner-management and SSH tool entries run the verified Linux host.
+if (!$PSBoundParameters.ContainsKey('LinuxApkRoot') -or !$PSBoundParameters.ContainsKey('LinuxManifestSha256')) {
+    Write-Error -Message 'LinuxApkRoot and LinuxManifestSha256 are required to package the application' `
+        -ErrorId 'LINUX_ASSET_PARAMETER_PAIR' -Category InvalidArgument
+}
+if ([string]::IsNullOrWhiteSpace($LinuxApkRoot) -or $LinuxManifestSha256 -cnotmatch '\A[a-f0-9]{64}\z') {
+    throw 'Expected a Linux APK source tree and an independent lowercase manifest digest'
 }
 $platform = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../gradle/android-targets.json') | ConvertFrom-Json -AsHashtable
 if (!$Ndk) { $Ndk = Join-Path $Sdk "ndk/$($platform.Ndk)" }
 if (!$Tools) { $Tools = $platform.BuildTools }
-if ($ProxyArchive -and !$Product) { throw 'Proxy input belongs to the product candidate only' }
-if ($WithNetwork -and (!$Product -or !$ProxyArchive)) { throw 'Network builds require the product and the pinned proxy package' }
-if ($bundle -xor $PSBoundParameters.ContainsKey('LinuxManifestSha256')) {
-    Write-Error -Message 'LinuxApkRoot and LinuxManifestSha256 must be provided together' `
-        -ErrorId 'LINUX_ASSET_PARAMETER_PAIR' -Category InvalidArgument
-}
-if ($bundle -and ([string]::IsNullOrWhiteSpace($LinuxApkRoot) -or $LinuxManifestSha256 -cnotmatch '\A[a-f0-9]{64}\z')) {
-    throw 'Expected a Linux APK source tree and an independent lowercase manifest digest'
-}
+if ($WithNetwork -and !$ProxyArchive) { throw 'Network builds require the product and the pinned proxy package' }
 
 function Assert-AssetBytes([IO.Stream]$stream, [long]$size, [string]$sha256, [IO.Stream]$destination) {
     $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
@@ -64,18 +64,18 @@ function Copy-VerifiedAsset($asset) {
 }
 
 $release = Join-Path $PSScriptRoot '../distribution/release.py'
-if ($bundle) {
-    # First validate the caller's exact tree and the actual ELF bytes, not just their names.
-    & $Python -I -B $release verify-assets $LinuxApkRoot $LinuxManifestSha256
-}
+# First validate the caller's exact tree and the actual ELF bytes, not just their names.
+& $Python -I -B $release verify-assets $LinuxApkRoot $LinuxManifestSha256
 
 $manifest = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../Cargo.toml')).Path
 $bin = (Resolve-Path -LiteralPath (Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin')).Path
-$android = Join-Path $PSScriptRoot 'android'
-$buildDir = 'gradle/build'
-if ($Product) {
-    $android = Join-Path $PSScriptRoot 'product'
-    $buildDir = 'product/app'
+$android = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$buildDir = 'product/app'
+if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $Code -notmatch '^[1-9][0-9]*$') {
+    throw 'Specify the release version and integer version code.'
+}
+if ($env:DALAPP_VERIFY_TARGET -eq 'joint-candidate' -and (!$WithNetwork -or !$Tests)) {
+    throw 'Incomplete release inputs'
 }
 $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target'
 $env:CARGO_NET_OFFLINE = 'true'
@@ -106,40 +106,37 @@ if ($ProxyArchive) {
     . (Join-Path $PSScriptRoot 'proxy-input.ps1')
     $payloadEntries += @(Copy-ProxyInput $ProxyArchive $work $abis)
 }
-$javaIndex = 'null'
-if ($bundle) {
-    $namespace = 'assets/dalapp-host-linux'
-    $sourceRoot = Join-Path (Resolve-Path -LiteralPath $LinuxApkRoot).Path $namespace
-    $stageApk = Join-Path $work 'candidate-input/apk'
-    $stageRoot = Join-Path $stageApk $namespace
-    New-Item -ItemType Directory -Path $stageRoot | Out-Null
-    $manifestPath = Join-Path $sourceRoot 'manifest.json'
-    $manifestSize = (Get-Item -LiteralPath $manifestPath).Length
-    if ($manifestSize -lt 1 -or $manifestSize -gt 4096) { throw 'Invalid Linux manifest size' }
-    $assetManifest = [pscustomobject]@{
-        Name = "$namespace/manifest.json"; Source = $manifestPath; Staged = Join-Path $stageRoot 'manifest.json'
-        Size = $manifestSize; Sha256 = $LinuxManifestSha256
-    }
-    Copy-VerifiedAsset $assetManifest
-    $payloadEntries += $assetManifest
-    # These bytes already match the independent pin. Derive only sizes and digests from them.
-    $index = [IO.File]::ReadAllText($assetManifest.Staged) | ConvertFrom-Json -AsHashtable -Depth 10
-    foreach ($arch in 'amd64','arm64') {
-        $entry = $index.targets[$arch]
-        $asset = [pscustomobject]@{
-            Name = "$namespace/$($entry.file)"; Source = Join-Path $sourceRoot $entry.file; Staged = Join-Path $stageRoot $entry.file
-            Size = [long]$entry.size; Sha256 = $entry.sha256
-        }
-        Copy-VerifiedAsset $asset
-        $payloadEntries += $asset
-    }
-    # Validate again on the local snapshot actually used for ZIP assembly and code generation.
-    & $Python -I -B $release verify-assets $stageApk $LinuxManifestSha256
-    $stamps = foreach ($item in ($payloadEntries | Where-Object { $_.Name.StartsWith("$namespace/") })) {
-        "new LinuxPackageAssets.Stamp($($item.Size)L, `"$($item.Sha256)`")"
-    }
-    $javaIndex = "new LinuxPackageAssets.Index($($stamps -join ', '))"
+$namespace = 'assets/dalapp-host-linux'
+$sourceRoot = Join-Path (Resolve-Path -LiteralPath $LinuxApkRoot).Path $namespace
+$stageApk = Join-Path $work 'candidate-input/apk'
+$stageRoot = Join-Path $stageApk $namespace
+New-Item -ItemType Directory -Path $stageRoot | Out-Null
+$manifestPath = Join-Path $sourceRoot 'manifest.json'
+$manifestSize = (Get-Item -LiteralPath $manifestPath).Length
+if ($manifestSize -lt 1 -or $manifestSize -gt 4096) { throw 'Invalid Linux manifest size' }
+$assetManifest = [pscustomobject]@{
+    Name = "$namespace/manifest.json"; Source = $manifestPath; Staged = Join-Path $stageRoot 'manifest.json'
+    Size = $manifestSize; Sha256 = $LinuxManifestSha256
 }
+Copy-VerifiedAsset $assetManifest
+$payloadEntries += $assetManifest
+# These bytes already match the independent pin. Derive only sizes and digests from them.
+$index = [IO.File]::ReadAllText($assetManifest.Staged) | ConvertFrom-Json -AsHashtable -Depth 10
+foreach ($arch in 'amd64','arm64') {
+    $entry = $index.targets[$arch]
+    $asset = [pscustomobject]@{
+        Name = "$namespace/$($entry.file)"; Source = Join-Path $sourceRoot $entry.file; Staged = Join-Path $stageRoot $entry.file
+        Size = [long]$entry.size; Sha256 = $entry.sha256
+    }
+    Copy-VerifiedAsset $asset
+    $payloadEntries += $asset
+}
+# Validate again on the local snapshot actually used for ZIP assembly and code generation.
+& $Python -I -B $release verify-assets $stageApk $LinuxManifestSha256
+$stamps = foreach ($item in ($payloadEntries | Where-Object { $_.Name.StartsWith("$namespace/") })) {
+    "new LinuxPackageAssets.Stamp($($item.Size)L, `"$($item.Sha256)`")"
+}
+$javaIndex = "new LinuxPackageAssets.Index($($stamps -join ', '))"
 $catalogDir = Join-Path $generated 'com/henry/dalapp/mobile'
 New-Item -ItemType Directory -Path $catalogDir | Out-Null
 @"
@@ -162,9 +159,9 @@ foreach ($triple in $abis.Keys) {
     }
 }
 $flags = @('--no-configuration-cache','--console=plain','-p',$android,"-PmobileInput=$work",
-    "-PmobileAbis=$($abis.Values.Abi -join ',')",':packageRelease')
+    "-PmobileAbis=$($abis.Values.Abi -join ',')","-PreleaseVersionName=$Version","-PreleaseVersionCode=$Code",':app:packageRelease')
 if ($Cloud) {
-    $flags += @('-PverifyCandidate=true','--build-cache','--max-workers=2','--continue','--stacktrace')
+    $flags += @('-PverifyAndroid=true','--build-cache','--max-workers=2','--continue','--stacktrace')
 } else {
     $flags += '--offline'
 }
@@ -181,160 +178,137 @@ if ($Tests) {
     if (!(Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'jvm/release/dalapp_mobile.dll')).Length) {
         throw 'Missing desktop JNI library for Android tests'
     }
-    $flags += ':testReleaseUnitTest'
+    $flags += @(':app:testReleaseUnitTest', ':design:testReleaseUnitTest')
 }
-function Publish-AndroidImage([string]$version, [string]$code) {
-    $payloadEntries = @($script:payloadEntries)
-    if ($version) {
-        if (!$Cloud -or !$bundle -or !$WithNetwork -or !$Tests -or $code -notmatch '^[1-9][0-9]*$' -or
-            $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Incomplete release inputs' }
-        $flags = $script:flags + @("-PhandoverVersion=$version","-PhandoverCode=$code")
+& $Gradle @flags
+$built = @(Get-Item -Path (Join-Path $env:CARGO_TARGET_DIR "$buildDir/outputs/apk/release/*-unsigned.apk"))
+if ($built.Count -ne 1) { throw 'Expected one unsigned release APK' }
+$apk = Join-Path $work 'dalapp-unsigned-aligned.apk'
+$merged = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/assets/release/mergeReleaseAssets"
+foreach ($asset in Get-ChildItem -LiteralPath $merged -Recurse -File) {
+    $path = [IO.Path]::GetRelativePath($merged, $asset.FullName).Replace('\','/')
+    if ($ProxyArchive -and $path -in 'mihomo/LICENSE.txt','mihomo/SOURCE.txt') { continue }
+    if ($path.StartsWith('dalapp-host-linux/') -and "assets/$path" -cin $payloadEntries.Name) { continue }
+    if ($path -notmatch '^(?:PublicSuffixDatabase\.list$|china-rules/|dalapp-browser/)') { throw "Unexpected Android asset: $path" }
+    $payloadEntries += [pscustomobject]@{
+        Name = "assets/$path"; Size = $asset.Length
+        Sha256 = (Get-FileHash -LiteralPath $asset.FullName).Hash.ToLowerInvariant()
     }
-    & $Gradle @flags
-    $built = @(Get-Item -Path (Join-Path $env:CARGO_TARGET_DIR "$buildDir/outputs/apk/release/*-unsigned.apk"))
-    if ($built.Count -ne 1) { throw 'Expected one unsigned release APK' }
-    $apk = Join-Path $work 'dalapp-mobile-unsigned-aligned.apk'
-    if ($Product) {
-        $apk = Join-Path $work 'dalapp-product-unsigned-aligned.apk'
-        if ($version) { $apk = Join-Path $work 'dalapp-upgrade-unsigned-aligned.apk' }
-        $merged = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/assets/release/mergeReleaseAssets"
-        foreach ($asset in Get-ChildItem -LiteralPath $merged -Recurse -File) {
-            $path = [IO.Path]::GetRelativePath($merged, $asset.FullName).Replace('\','/')
-            if ($ProxyArchive -and $path -in 'mihomo/LICENSE.txt','mihomo/SOURCE.txt') { continue }
-            if ($bundle -and $path.StartsWith('dalapp-host-linux/') -and "assets/$path" -cin $payloadEntries.Name) { continue }
-            if ($path -notmatch '^(?:PublicSuffixDatabase\.list$|china-rules/|dalapp-browser/)') { throw "Unexpected Android asset: $path" }
-            $payloadEntries += [pscustomobject]@{
-                Name = "assets/$path"; Size = $asset.Length
-                Sha256 = (Get-FileHash -LiteralPath $asset.FullName).Hash.ToLowerInvariant()
-            }
+}
+$zipalign = Join-Path $toolsDir 'zipalign.exe'
+$packagedManifest = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/packaged_manifests/release/processReleaseManifestForPackage/AndroidManifest.xml"
+[xml]$packaged = Get-Content -Raw -Encoding utf8 -LiteralPath $packagedManifest
+$extract = $packaged.manifest.application.GetAttribute('extractNativeLibs', 'http://schemas.android.com/apk/res/android')
+$expectedExtraction = ([bool]$ProxyArchive).ToString().ToLowerInvariant()
+if ($extract -cne $expectedExtraction) { throw 'Native library loading mode does not match the selected package' }
+if ($ProxyArchive) {
+    # Align any remaining stored entries before signing.
+    & $zipalign -P 16 4 $built[0].FullName $apk
+} else {
+    Copy-Item -LiteralPath $built[0].FullName -Destination $apk
+}
+$alignment = & $zipalign -c -P 16 -v 4 $apk
+$alignment | Select-String '\.so |Verification'
+foreach ($triple in $abis.Keys) {
+    $abi = $abis[$triple].Abi
+    $libraries = @('libandroidx.graphics.path.so')
+    foreach ($library in $libraries) {
+        $pathEntry = "lib/$abi/$library"
+        $dependency = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/stripped_native_libs/release/stripReleaseDebugSymbols/out/$pathEntry"
+        $headers = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --wide $dependency
+        Assert-AndroidElf $headers $abis[$triple] $pathEntry
+        $payloadEntries += [pscustomobject]@{
+            Name = $pathEntry; Size = (Get-Item -LiteralPath $dependency).Length
+            Sha256 = (Get-FileHash -LiteralPath $dependency).Hash.ToLowerInvariant()
         }
     }
-    $zipalign = Join-Path $toolsDir 'zipalign.exe'
-    $packagedManifest = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/packaged_manifests/release/processReleaseManifestForPackage/AndroidManifest.xml"
-    [xml]$packaged = Get-Content -Raw -Encoding utf8 -LiteralPath $packagedManifest
-    $extract = $packaged.manifest.application.GetAttribute('extractNativeLibs', 'http://schemas.android.com/apk/res/android')
-    $expectedExtraction = ([bool]$ProxyArchive).ToString().ToLowerInvariant()
-    if ($extract -cne $expectedExtraction) { throw 'Native library loading mode does not match the selected package' }
     if ($ProxyArchive) {
-        # Align any remaining stored entries before signing.
-        & $zipalign -P 16 4 $built[0].FullName $apk
-    } else {
-        Copy-Item -LiteralPath $built[0].FullName -Destination $apk
+        $headers = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --wide (Join-Path $work "lib/$abi/libmihomo.so")
+        Assert-AndroidElf $headers $abis[$triple] "$abi/libmihomo.so"
     }
-    $alignment = & $zipalign -c -P 16 -v 4 $apk
-    $alignment | Select-String '\.so |Verification'
-    foreach ($triple in $abis.Keys) {
-        $abi = $abis[$triple].Abi
-        $libraries = @('libandroidx.graphics.path.so')
-        foreach ($library in $libraries) {
-            $pathEntry = "lib/$abi/$library"
-            $dependency = Join-Path $env:CARGO_TARGET_DIR "$buildDir/intermediates/stripped_native_libs/release/stripReleaseDebugSymbols/out/$pathEntry"
-            $headers = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --wide $dependency
-            Assert-AndroidElf $headers $abis[$triple] $pathEntry
-            $payloadEntries += [pscustomobject]@{
-                Name = $pathEntry; Size = (Get-Item -LiteralPath $dependency).Length
-                Sha256 = (Get-FileHash -LiteralPath $dependency).Hash.ToLowerInvariant()
-            }
-        }
-        if ($ProxyArchive) {
-            $headers = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --wide (Join-Path $work "lib/$abi/libmihomo.so")
-            Assert-AndroidElf $headers $abis[$triple] "$abi/libmihomo.so"
-        }
-    }
-    $actual = [IO.Compression.ZipFile]::OpenRead($apk)
-    try {
-        # WorkManager / Compose may add baseline profiles, not host payloads.
-        $assets = @($actual.Entries | Where-Object { $_.FullName -match '^(?:assets|lib)(?:[\\/]|$)' -and $_.FullName -cnotmatch '^assets/dexopt/baseline\.profm?$' })
-        if ($assets.Count -ne $payloadEntries.Count) { throw 'Unexpected APK asset tree' }
-        foreach ($source in $payloadEntries) {
-            $entries = @($assets | Where-Object { $_.FullName -ceq $source.Name })
-            if ($entries.Count -ne 1 -or $entries[0].Length -ne $source.Size) { throw 'Invalid APK asset entry' }
-            if ($source.Name -like 'lib/*') {
-                if ($ProxyArchive) {
-                    if ($entries[0].CompressedLength -ge $source.Size) { throw "Expected compressed library: $($source.Name)" }
-                } else {
-                    # Direct loading requires both a stored entry and 16 KiB alignment.
-                    $entry = [regex]::Escape($source.Name)
-                    if (!($alignment -match "\s${entry} \(OK\)\s*$")) { throw "Missing stored, aligned native library: $entry" }
-                }
-            }
-            $stream = $entries[0].Open()
-            try { Assert-AssetBytes $stream $source.Size $source.Sha256 } finally { $stream.Dispose() }
-        }
-        $descriptors = foreach ($entry in $actual.Entries) {
-            if ($entry.FullName -cnotmatch '^classes[0-9]*\.dex$') { continue }
-            $dexFile = Join-Path $work "$version-$($entry.FullName)"
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dexFile)
-            & (Join-Path $toolsDir 'dexdump.exe') -f $dexFile | Select-String 'Class descriptor.*L(com/henry/dalapp/|androidx/(room|navigation3)/)'
-        }
-        $required = if ($Product) {
-            # checkProductGraph verifies Room is reachable only through WorkManager.
-            if ($descriptors -match 'Landroidx/navigation3/|Lcom/henry/dalapp/tasks/') {
-                throw 'Retired task execution or navigation in product candidate'
-            }
-            if ($descriptors -match '/mobile/(PanelActivity|HomePanel|ServicePanelKt);') { throw 'Probe screen in product candidate' }
-            if ($descriptors -match '/agent/(ModelCapabilitiesInference|ModelCapabilitiesKt|ModelFamily|ClaudeModel)[;$]') {
-                throw 'Retired Kotlin model capability inference in Android shell'
-            }
-            if ($descriptors -match '/(model/WorkspacePath|ui/components/WorkspaceFileDeliveryKt|feature/environment/(WorkspaceViewModel|AssistantFiles)|env/LocalDirectoryWorkspace)[;$]') {
-                throw 'Retired Kotlin workspace access in Android shell'
-            }
-            if ($descriptors -match '/(storage/(ReplyVersion[^/;]*|ConversationBranch)|feature/chat/(Hosted)?ReplyVersionsUiKt)[;$]') {
-                throw 'Retired reply archive in product candidate'
-            }
-            if ($descriptors -match '/(agent/(AgentRunner|AgentControl|ContextCompactor|DirectLlmClient|LlmAdapter|LlmChatRequest|LlmTurn|GroupTurn|TaskPlanTool)|storage/(DalappDatabase[^/;]*|DalappRepository|MailEvent|WorkDesk|LiveHistory|TurnHandle|TurnBridge|GroupStore|GroupStoreKt|ChangedPositions)|feature/chat/(RunLog|PhoneOutbox|WorkToolsKt)|tasks/TaskStore)[;$]') {
-                throw 'Retired Kotlin execution or storage in Android shell'
-            }
-            'MainActivity','ui/screens/SshTerminalKt','mobile/JschChannel',
-            'ui/screens/VpsScreenKt','mobile/AndroidLinuxPackages',
-            'feature/chat/LocalChat','feature/chat/ChatScreenKt','feature/chat/ContextControlsKt',
-            'feature/chat/GroupChatScreenKt','feature/chat/GroupBinding','feature/chat/GroupDetailsScreenKt',
-            'feature/chat/TaskEditorScreenKt','feature/chat/TaskBinding','TaskWakeJob','TaskSystem',
-            'MaintenanceWorker','feature/chat/TaskCenterScreenKt','feature/providers/PresetsScreenKt','feature/providers/ProviderDetailScreenKt',
-            'mobile/AndroidUpdates','integration/SelectedTextActivity',
-            'feature/chat/SendingBubbleKt','feature/chat/WorkPickerKt',
-            'storage/DeviceMail','storage/PrivateChat','storage/TurnRef','storage/ReplyFrame','storage/WorkPage',
-            'feature/providers/ProvidersViewModel','mobile/AndroidResident','mobile/AndroidHttp','mobile/AssistantModels','mobile/NativeBinding'
-        } else {
-            $panelClasses = 'ModelBinding','AndroidLinuxPackages','NotificationReply','MobileWakeJob','PanelActivity','PanelReview','ReviewPreview','StaticHtml','StaticPage','ForegroundBrowser','BrowserPanelKt','PrivateReply','SaveLocalDocument','ServicePanelKt','Recovery','PanelReader','PanelDictation','CameraOutputProvider'
-            $panelClasses | ForEach-Object { "mobile/$_" }
-        }
-        foreach ($expected in $required) {
-            if (!($descriptors -match "Lcom/henry/dalapp/$expected;")) { throw "Missing mobile DEX entry: $expected" }
-        }
-        if ($descriptors -match '/(JvmProbe|ModelProbe|StreamingProbe|LinuxPackageProbe|MobilePlatformTest|PanelJourneyTest|PanelScreenTest|StaticHtmlTest|PanelReaderTest|PanelDictationTest|DisposableOwner|DisposableConnections|OriginalProvidersTest|[^/;]*JourneyTest|OriginalScreenJourney|ResidentFixture|PreviewApplication)[;$]') {
-            throw 'Test fixture in release DEX'
-        }
-        if ($Product) { 'Android DEX: original chat, model selector, providers, groups, tasks, outbox, work threads, Rust resident present; retired executors, panel and fixtures absent' }
-        else { 'Android DEX: bridges, worker and panel present; JVM fixtures absent' }
-    } finally { $actual.Dispose() }
-    if ($bundle) { 'APK Linux assets match verified input manifest and both binaries' }
-    else { 'APK Linux assets unavailable: no bundle requested' }
-    # Assert the packaged manifest, including permissions merged from dependencies.
-    $permissions = & $aapt2 dump permissions $apk
-    if (!($permissions -match "'android\.permission\.POST_NOTIFICATIONS'") -or
-        !($permissions -match "'android\.permission\.RECORD_AUDIO'")) { throw 'Incomplete Android permission report' }
-    if ([bool]($permissions -match "'android\.permission\.INTERNET'") -ne [bool]$WithNetwork) {
-        throw 'APK network permission does not match build selection'
-    }
-    if ($permissions -match "'android\.permission\.(CAMERA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|READ_MEDIA_[A-Z_]+)'") {
-        throw 'Unexpected camera or storage permission in isolated APK'
-    }
-    $badging = & $aapt2 dump badging $apk
-    if ($Product) {
-        $identity = if ($version) {
-            "com.henry.dalapp' versionCode='$code' versionName='$version"
-        } else { "com.henry.dalapp.localcandidate" }
-        if (!($badging -match ("^package: name='" + [regex]::Escape($identity) + "'")) -or
-            !($badging -match "^launchable-activity: name='com\.henry\.dalapp\.MainActivity'") -or
-            ([bool]($permissions -match "'android\.permission\.ACCESS_LOCAL_NETWORK'") -ne [bool]$WithNetwork) -or
-            ([bool]($permissions -match "'android\.permission\.REQUEST_INSTALL_PACKAGES'") -ne [bool]$WithNetwork)) {
-            throw 'Unexpected Android product manifest'
-        }
-        (Get-FileHash -LiteralPath $apk).Hash
-    }
-    $badging
-    "unsigned artifact: $apk"
 }
-if ($env:DALAPP_VERSION) { Publish-AndroidImage $env:DALAPP_VERSION $env:DALAPP_VERSION_CODE }
-else { Publish-AndroidImage '' '' }
+$actual = [IO.Compression.ZipFile]::OpenRead($apk)
+try {
+    # WorkManager / Compose may add baseline profiles, not host payloads.
+    $assets = @($actual.Entries | Where-Object { $_.FullName -match '^(?:assets|lib)(?:[\\/]|$)' -and $_.FullName -cnotmatch '^assets/dexopt/baseline\.profm?$' })
+    if ($assets.Count -ne $payloadEntries.Count) { throw 'Unexpected APK asset tree' }
+    foreach ($source in $payloadEntries) {
+        $entries = @($assets | Where-Object { $_.FullName -ceq $source.Name })
+        if ($entries.Count -ne 1 -or $entries[0].Length -ne $source.Size) { throw 'Invalid APK asset entry' }
+        if ($source.Name -like 'lib/*') {
+            if ($ProxyArchive) {
+                if ($entries[0].CompressedLength -ge $source.Size) { throw "Expected compressed library: $($source.Name)" }
+            } else {
+                # Direct loading requires both a stored entry and 16 KiB alignment.
+                $entry = [regex]::Escape($source.Name)
+                if (!($alignment -match "\s${entry} \(OK\)\s*$")) { throw "Missing stored, aligned native library: $entry" }
+            }
+        }
+        $stream = $entries[0].Open()
+        try { Assert-AssetBytes $stream $source.Size $source.Sha256 } finally { $stream.Dispose() }
+    }
+    $descriptors = foreach ($entry in $actual.Entries) {
+        if ($entry.FullName -cnotmatch '^classes[0-9]*\.dex$') { continue }
+        $dexFile = Join-Path $work "$version-$($entry.FullName)"
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dexFile)
+        & (Join-Path $toolsDir 'dexdump.exe') -f $dexFile | Select-String 'Class descriptor.*L(com/henry/dalapp/|androidx/(room|navigation3)/)'
+    }
+    $required = @(
+        # checkProductGraph verifies Room is reachable only through WorkManager.
+        if ($descriptors -match 'Landroidx/navigation3/|Lcom/henry/dalapp/tasks/') {
+            throw 'Retired task execution or navigation in Android shell'
+        }
+        if ($descriptors -match '/mobile/(PanelActivity|HomePanel|ServicePanelKt|Upgrade37|UpgradeGateKt);') { throw 'Probe screen in Android shell' }
+        if ($descriptors -match '/agent/(ModelCapabilitiesInference|ModelCapabilitiesKt|ModelFamily|ClaudeModel)[;$]') {
+            throw 'Retired Kotlin model capability inference in Android shell'
+        }
+        if ($descriptors -match '/(model/WorkspacePath|ui/components/WorkspaceFileDeliveryKt|feature/environment/(WorkspaceViewModel|AssistantFiles)|env/LocalDirectoryWorkspace)[;$]') {
+            throw 'Retired Kotlin workspace access in Android shell'
+        }
+        if ($descriptors -match '/(storage/(ReplyVersion[^/;]*|ConversationBranch)|feature/chat/(Hosted)?ReplyVersionsUiKt)[;$]') {
+            throw 'Retired reply archive in Android shell'
+        }
+        if ($descriptors -match '/(agent/(AgentRunner|AgentControl|ContextCompactor|DirectLlmClient|LlmAdapter|LlmChatRequest|LlmTurn|GroupTurn|TaskPlanTool)|storage/(DalappDatabase[^/;]*|DalappRepository|MailEvent|WorkDesk|LiveHistory|TurnHandle|TurnBridge|GroupStore|GroupStoreKt|ChangedPositions)|feature/chat/(RunLog|PhoneOutbox|WorkToolsKt)|tasks/TaskStore)[;$]') {
+            throw 'Retired Kotlin execution or storage in Android shell'
+        }
+        'MainActivity','ui/screens/SshTerminalKt','mobile/JschChannel',
+        'ui/screens/VpsScreenKt','mobile/AndroidLinuxPackages',
+        'feature/chat/LocalChat','feature/chat/ChatScreenKt','feature/chat/ContextControlsKt',
+        'feature/chat/GroupChatScreenKt','feature/chat/GroupBinding','feature/chat/GroupDetailsScreenKt',
+        'feature/chat/TaskEditorScreenKt','feature/chat/TaskBinding','TaskWakeJob','TaskSystem',
+        'MaintenanceWorker','feature/chat/TaskCenterScreenKt','feature/providers/PresetsScreenKt','feature/providers/ProviderDetailScreenKt',
+        'mobile/AndroidUpdates','integration/SelectedTextActivity',
+        'feature/chat/SendingBubbleKt','feature/chat/WorkPickerKt',
+        'storage/DeviceMail','storage/PrivateChat','storage/TurnRef','storage/ReplyFrame','storage/WorkPage',
+        'feature/providers/ProvidersViewModel','mobile/AndroidResident','mobile/AndroidHttp','mobile/AssistantModels','mobile/NativeBinding'
+    )
+    foreach ($expected in $required) {
+        if (!($descriptors -match "Lcom/henry/dalapp/$expected;")) { throw "Missing mobile DEX entry: $expected" }
+    }
+    if ($descriptors -match '/(JvmProbe|ModelProbe|StreamingProbe|LinuxPackageProbe|MobilePlatformTest|PanelJourneyTest|PanelScreenTest|StaticHtmlTest|PanelReaderTest|PanelDictationTest|DisposableOwner|DisposableConnections|OriginalProvidersTest|[^/;]*JourneyTest|OriginalScreenJourney|ResidentFixture|PreviewApplication)[;$]') {
+        throw 'Test fixture in release DEX'
+    }
+    'Android DEX: original screens and Rust resident present; retired executors, panel and fixtures absent'
+} finally { $actual.Dispose() }
+'APK Linux assets match verified input manifest and both binaries'
+# Assert the packaged manifest, including permissions merged from dependencies.
+$permissions = & $aapt2 dump permissions $apk
+if (!($permissions -match "'android\.permission\.POST_NOTIFICATIONS'") -or
+    !($permissions -match "'android\.permission\.RECORD_AUDIO'")) { throw 'Incomplete Android permission report' }
+if ([bool]($permissions -match "'android\.permission\.INTERNET'") -ne [bool]$WithNetwork) {
+    throw 'APK network permission does not match build selection'
+}
+if ($permissions -match "'android\.permission\.(CAMERA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|READ_MEDIA_[A-Z_]+)'") {
+    throw 'Unexpected camera or storage permission in APK'
+}
+$badging = & $aapt2 dump badging $apk
+$identity = "com.henry.dalapp' versionCode='$Code' versionName='$Version"
+if (!($badging -match ("^package: name='" + [regex]::Escape($identity) + "'")) -or
+    !($badging -match "^launchable-activity: name='com\.henry\.dalapp\.MainActivity'") -or
+    ([bool]($permissions -match "'android\.permission\.ACCESS_LOCAL_NETWORK'") -ne [bool]$WithNetwork) -or
+    ([bool]($permissions -match "'android\.permission\.REQUEST_INSTALL_PACKAGES'") -ne [bool]$WithNetwork)) {
+    throw 'Unexpected Android product manifest'
+}
+(Get-FileHash -LiteralPath $apk).Hash
+$badging
+"unsigned artifact: $apk"

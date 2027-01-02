@@ -13,6 +13,10 @@ mod slides;
 
 use dalapp_kernel::{Error, Result};
 use office::Office;
+pub use office_text::{
+    DocumentPreviewBox, DocumentPreviewCell, DocumentPreviewPage, DocumentPreviewShape,
+};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 const MAX_DOCUMENT_TEXT: usize = 4 << 20;
@@ -52,14 +56,20 @@ pub fn document_text(bytes: &[u8]) -> Result<String> {
 
 /// Android's read-only, local view. Nothing from this projection is included
 /// in the text passed to a model.
-pub fn document_preview(bytes: &[u8]) -> Result<Value> {
-    if bytes.starts_with(b"PK\x03\x04") {
-        let mut pages = Vec::new();
-        let text = office_text::read(bytes, Some(&mut pages))?;
-        Ok(json!({"text":text, "pages":pages}))
+#[derive(Serialize)]
+pub struct DocumentPreview {
+    pub text: String,
+    pub pages: Vec<DocumentPreviewPage>,
+}
+
+pub fn document_preview(bytes: &[u8]) -> Result<DocumentPreview> {
+    let mut pages = Vec::new();
+    let text = if bytes.starts_with(b"PK\x03\x04") {
+        office_text::read(bytes, Some(&mut pages))?
     } else {
-        Ok(json!({"text":document_text(bytes)?, "pages":[]}))
-    }
+        document_text(bytes)?
+    };
+    Ok(DocumentPreview { text, pages })
 }
 
 /// `docx`: paragraphs of text; `xlsx`: rows of scalar cells; `pptx`: slides

@@ -3,7 +3,7 @@
 use super::{EntryKey, files};
 use crate::{Error, Result, unique};
 use rusqlite::{Connection, OptionalExtension, functions::FunctionFlags, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn install(db: &Connection) -> Result<()> {
@@ -69,6 +69,10 @@ fn vacant(db: &Connection, project: &str, path: &str) -> Result<bool> {
 }
 
 pub(super) fn mkdir(db: &Connection, project: &str, path: &str) -> Result<()> {
+    // A valid new parent can still make a descendant exceed the path limit.
+    if !files::path_ok(path) {
+        return Err(Error::Invalid);
+    }
     if !vacant(db, project, path)? {
         return Err(Error::Conflict);
     }
@@ -114,6 +118,56 @@ pub(super) fn child(dir: &str, raw: &str) -> Result<String> {
     Ok(path)
 }
 
+fn relocation(path: &str, destination: &str, rename: bool) -> Result<String> {
+    if path.is_empty() {
+        return Err(Error::Denied);
+    }
+    if rename {
+        return child(parent(path), destination);
+    }
+    let to = destination.trim();
+    if !files::path_ok(to)
+        || to
+            .strip_prefix(path)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(to.into())
+}
+
+/// Syntax only. No directory contents or authority are required for a preview.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceNaming {
+    Child { directory: String },
+    Rename { path: String },
+    Move { path: String },
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceNamePreview {
+    pub value: Option<String>,
+    pub invalid: bool,
+}
+
+impl WorkspaceNaming {
+    pub fn preview(&self, raw: &str) -> WorkspaceNamePreview {
+        let result = match self {
+            Self::Child { directory } => child(directory, raw).map(|_| true),
+            Self::Rename { path } => relocation(path, raw, true).map(|to| to != *path),
+            Self::Move { path } => relocation(path, raw, false).map(|to| to != *path),
+        };
+        WorkspaceNamePreview {
+            invalid: result.is_err() && !raw.is_empty(),
+            value: result
+                .ok()
+                .filter(|changed| *changed)
+                .map(|_| raw.trim().to_owned()),
+        }
+    }
+}
+
 pub(super) fn import_name(db: &Connection, project: &str, dir: &str, name: &str) -> Result<String> {
     let path = child(dir, name)?;
     if vacant(db, project, &path)? {
@@ -131,20 +185,22 @@ pub(super) fn import_name(db: &Connection, project: &str, dir: &str, name: &str)
     Err(Error::Conflict)
 }
 
+/// One page of a project folder, or of a search across the project.
 #[derive(Serialize)]
-pub(super) struct Listing {
-    directory: EntryKey,
-    entries: Vec<Entry>,
-    total: usize,
-    stamp: String,
+pub struct FolderListing {
+    pub directory: EntryKey,
+    pub entries: Vec<FolderEntry>,
+    pub next: Option<usize>,
+    pub stamp: String,
 }
 
 #[derive(Serialize)]
-struct Entry {
-    key: EntryKey,
-    directory: bool,
-    child_count: i64,
-    size: i64,
+pub struct FolderEntry {
+    pub key: EntryKey,
+    pub directory: bool,
+    pub child_count: i64,
+    pub empty_first: bool,
+    pub size: i64,
 }
 
 fn entries(db: &Connection, project: &str, prefix: &str) -> Result<Vec<(EntryKey, bool)>> {
@@ -173,7 +229,7 @@ pub(super) fn list(
     path: String,
     query: &str,
     offset: usize,
-) -> Result<Listing> {
+) -> Result<FolderListing> {
     let id = folder(db, project, &path)?.ok_or(Error::Missing)?;
     let needle = query.trim().to_lowercase();
     // Browsing is one level deep. Search covers files throughout the
@@ -211,22 +267,24 @@ pub(super) fn list(
         );
         stamp.update(child_count.to_le_bytes());
         if (offset..offset.saturating_add(files::PAGE_MAX)).contains(&total) {
-            entries.push(Entry {
+            entries.push(FolderEntry {
                 key: EntryKey {
                     path: row.get(0)?,
                     id: row.get(1)?,
                 },
                 directory: row.get(2)?,
                 child_count,
+                empty_first: child_count > 0,
                 size: row.get(3)?,
             });
         }
         total += 1;
     }
-    Ok(Listing {
+    let next = offset.saturating_add(entries.len());
+    Ok(FolderListing {
         directory: EntryKey { path, id },
         entries,
-        total,
+        next: (next < total).then_some(next),
         stamp: crate::hex_digest(&stamp.finalize()),
     })
 }
@@ -297,14 +355,7 @@ pub(super) fn relocate(
     destination: &str,
     rename: bool,
 ) -> Result<()> {
-    if entry.path.is_empty() {
-        return Err(Error::Denied);
-    }
-    let to = if rename {
-        child(parent(&entry.path), destination)?
-    } else {
-        destination.trim().to_string()
-    };
+    let to = relocation(&entry.path, destination, rename)?;
     if !vacant(db, project, &to)? || parent_id(db, project, &to)?.is_none() {
         return Err(Error::Conflict);
     }
@@ -313,9 +364,6 @@ pub(super) fn relocate(
     }
     verify_dir(db, project, entry)?;
     let prefix = format!("{}/", entry.path);
-    if to.starts_with(&prefix) {
-        return Err(Error::Invalid);
-    }
     let children = entries(db, project, &prefix)?;
     mkdir(db, project, &to)?;
     // Folder names precede their descendants in the ordered projection.

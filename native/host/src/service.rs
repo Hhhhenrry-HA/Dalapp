@@ -2,7 +2,8 @@
 //! reached the expected home, but cannot open the writer or change its path.
 use super::{connections, http, local, resources};
 use dalapp_kernel::{Credential, Error, Home, Result};
-use dalapp_resident::{Connection, PROTOCOL, Ports, Resident};
+use dalapp_resident::{Connection, Intent, PROTOCOL, Ports, Resident};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -10,7 +11,7 @@ const HOME: &str = "home";
 
 pub fn create(root: &Path) -> Result<String> {
     let key = local::initialize(root)?;
-    let home = Home::create(&root.join(HOME), &key)?;
+    let home = Home::create_with_starters(&root.join(HOME), &key)?;
     Ok(home.identity(&key)?.to_owned())
 }
 
@@ -179,8 +180,27 @@ fn launch(
     served
 }
 
-fn control(home: Option<&str>, action: &str) -> Vec<u8> {
-    json!({"protocol":PROTOCOL,"home":home,"intent":{"action":action}})
+/// Which home a host command reached, and (for `wait-ready`) its writer.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostReceipt {
+    pub home: String,
+    pub protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+}
+impl HostReceipt {
+    pub fn new(home: String, pid: Option<i32>) -> Self {
+        Self {
+            home,
+            protocol: PROTOCOL,
+            pid,
+        }
+    }
+}
+
+fn control(home: Option<&str>, intent: Intent) -> Vec<u8> {
+    json!({"protocol":PROTOCOL,"home":home,"intent":intent})
         .to_string()
         .into_bytes()
 }
@@ -191,24 +211,22 @@ fn accepted(reply: &[u8]) -> Result<Value> {
 }
 
 pub fn identify(root: &Path) -> Result<String> {
-    identity(&local::request(root, &control(None, "identify"))?)
+    identity(&local::request(root, &control(None, Intent::Identify {}))?)
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn identify_with_peer(root: &Path) -> Result<(String, i32)> {
-    let (reply, pid) = local::request_with_peer(root, &control(None, "identify"))?;
+    let (reply, pid) = local::request_with_peer(root, &control(None, Intent::Identify {}))?;
     Ok((identity(&reply)?, pid))
 }
 
 fn identity(bytes: &[u8]) -> Result<String> {
-    let reply = accepted(bytes)?;
-    if reply["protocol"] != PROTOCOL {
+    let reply: HostReceipt =
+        serde_json::from_value(accepted(bytes)?).map_err(|_| Error::Invalid)?;
+    if reply.protocol != PROTOCOL {
         return Err(Error::Invalid);
     }
-    reply["home"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or(Error::Invalid)
+    Ok(reply.home)
 }
 
 /// Acknowledgement means stop was accepted, not that the process has exited.
@@ -216,7 +234,7 @@ pub fn shutdown(root: &Path) -> Result<()> {
     let identity = identify(root)?;
     if !accepted(&local::request(
         root,
-        &control(Some(&identity), "shutdown"),
+        &control(Some(&identity), Intent::Shutdown {}),
     )?)?
     .is_null()
     {

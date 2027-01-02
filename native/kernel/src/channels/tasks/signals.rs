@@ -31,6 +31,7 @@ pub struct TaskAlert {
 
 #[derive(Serialize)]
 pub struct TaskSignals {
+    present: bool,
     pub next: Option<i64>,
     pub running: bool,
     pub alerts: Vec<TaskAlert>,
@@ -165,14 +166,16 @@ fn collect(db: &Connection, recipient: i64, foreground: bool) -> Result<Vec<Task
 impl Home {
     pub fn task_signals(&self, owner: &Credential, foreground: bool) -> Result<TaskSignals> {
         let mut state = self.state()?;
+        let recipient = notices::owner(&state.db, owner)?;
+        let present = foreground || super::super::phone::controls(state.device(self)?)?.alerts;
         let db = &mut state.db;
-        let recipient = notices::owner(db, owner)?;
         let alerts = collect(db, recipient, foreground)?;
         let next=db.query_row("SELECT min(due) FROM ch_plans p WHERE paused=0 AND due IS NOT NULL AND local_kind IS NOT NULL AND NOT EXISTS(SELECT 1 FROM ch_clock_runs c WHERE c.plan=p.id AND (c.outcome IS NULL OR c.outcome='Active'))",[],|r|r.get(0))?;
         let running=db.prepare_cached("SELECT 1 FROM ch_clock_runs WHERE outcome IS NULL OR outcome='Active'
             UNION ALL SELECT 1 FROM runs r JOIN ch_occurrences o ON o.run=r.id WHERE r.phase IN (?,?,?,?) LIMIT 1")?
             .exists(params![Phase::Accepted,Phase::Requesting,Phase::Stopping,Phase::Writing])?;
         Ok(TaskSignals {
+            present,
             next,
             running,
             alerts,

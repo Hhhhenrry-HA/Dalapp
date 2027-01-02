@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,7 +17,6 @@ import com.henry.dalapp.feature.chat.readAttachment
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.screens.InboxRow
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 
 @Composable
 internal fun ShareChooser(
@@ -32,7 +33,7 @@ internal fun ShareChooser(
     LaunchedEffect(request.suggested) {
         val address = request.suggested ?: return@LaunchedEffect
         suggested = try {
-            resident.read { command("phone_controls").jsonObject.shareTargets().firstOrNull { it == address } }
+            resident.read { WirePhoneControls.read(command(Command.PhoneControls())).share.firstOrNull { it == address } }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
             android.widget.Toast.makeText(context, R.string.quick_assistant_load_failed, android.widget.Toast.LENGTH_LONG).show()
@@ -56,8 +57,7 @@ internal fun ShareChooser(
                 copies = staged.toList()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                error = if (e.bindingCode() == "denied") R.string.integration_incoming_sensitive
-                    else R.string.integration_incoming_unreadable
+                error = e.attachmentIssue(R.string.integration_incoming_unreadable)
                 return@LaunchedEffect
             } finally { checking = false }
             awaitCancellation()
@@ -67,7 +67,7 @@ internal fun ShareChooser(
             if (staged.isNotEmpty()) withContext(NonCancellable) {
                 try {
                     resident.read {
-                        command("discard_share") { putJsonArray("files") { staged.forEach { add(it.id) } } }
+                        command(Command.DiscardShare(staged.map { it.id }))
                     }
                 } catch (_: Exception) {
                     android.widget.Toast.makeText(context, R.string.resident_failed, android.widget.Toast.LENGTH_LONG).show()

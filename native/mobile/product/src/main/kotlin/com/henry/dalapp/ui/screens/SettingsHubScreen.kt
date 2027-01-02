@@ -1,5 +1,7 @@
 package com.henry.dalapp.ui.screens
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -49,7 +51,6 @@ import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.SubPageScaffold
 import com.henry.dalapp.ui.navigation.Route
 import kotlinx.coroutines.CancellationException
-import kotlinx.serialization.json.*
 
 private data class SettingsEntry(
     val icon: ImageVector,
@@ -60,7 +61,7 @@ private data class SettingsEntry(
 
 private data class SettingsSection(val title: Int, val entries: List<SettingsEntry>)
 
-private data class HubOverview(val services: Int, val delivery: Boolean, val tools: JsonObject)
+private data class HubOverview(val services: Int, val delivery: Boolean, val tools: WireToolSummary)
 
 @Composable
 internal fun SettingsHubScreen(
@@ -77,17 +78,16 @@ internal fun SettingsHubScreen(
         try {
             summary = resident.read {
                 HubOverview(
-                    command("provider_catalog").jsonObject.getValue("services").jsonArray.size,
-                    command("reply_settings").jsonObject.flag("enabled"),
-                    tools("summary").jsonObject,
+                    WireServiceCatalog.read(command(Command.ProviderCatalog)).services.size,
+                    WireReplySettings.read(command(Command.ReplySettings)).enabled,
+                    WireToolSummary.read(tools(WireToolCommand.Summary)),
                 )
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed = true }
     }
-    @Composable fun provider(key: String) = summary?.tools?.get(key)?.jsonPrimitive?.contentOrNull
-        ?.let { stringResource(it.providerLabel) }
-    @Composable fun count(key: String) = summary?.tools?.number(key)?.takeIf { it > 0 }
+    @Composable fun provider(key: String?) = key?.let { stringResource(it.providerLabel) }
+    @Composable fun count(value: Int?) = value?.takeIf { it > 0 }
         ?.let { stringResource(R.string.settings_enabled_count, it) }
     val settingsSections = listOf(
         SettingsSection(R.string.settings_models, listOf(
@@ -96,16 +96,16 @@ internal fun SettingsHubScreen(
             SettingsEntry(Icons.Rounded.Compress, R.string.context_settings_title, Route.CompactionSettings),
         )),
         SettingsSection(R.string.settings_multimedia, listOf(
-            SettingsEntry(Icons.Rounded.Image, R.string.settings_drawing, Route.ImageGeneration, provider("image")),
+            SettingsEntry(Icons.Rounded.Image, R.string.settings_drawing, Route.ImageGeneration, provider(summary?.tools?.image)),
             SettingsEntry(Icons.Rounded.Mic, R.string.speech_settings_title, Route.Speech),
         )),
         SettingsSection(R.string.settings_extensions, listOf(
             SettingsEntry(Icons.Rounded.FactCheck, R.string.settings_delivery, Route.DeliverResponse,
                 if (summary?.delivery == true) stringResource(R.string.addon_active) else null),
-            SettingsEntry(Icons.Rounded.Public, R.string.settings_search, Route.WebSearch, provider("web")),
+            SettingsEntry(Icons.Rounded.Public, R.string.settings_search, Route.WebSearch, provider(summary?.tools?.web)),
             SettingsEntry(Icons.Rounded.Public, R.string.web_tool_name, Route.BrowserSettings),
-            SettingsEntry(Icons.Rounded.AutoAwesome, R.string.skills_title, Route.Skills(), count("skills")),
-            SettingsEntry(Icons.Rounded.Extension, R.string.settings_mcp, Route.Mcp, count("mcp")),
+            SettingsEntry(Icons.Rounded.AutoAwesome, R.string.skills_title, Route.Skills(), count(summary?.tools?.skills)),
+            SettingsEntry(Icons.Rounded.Extension, R.string.settings_mcp, Route.Mcp, count(summary?.tools?.mcp)),
         )),
         SettingsSection(R.string.settings_local_data, listOf(
             SettingsEntry(Icons.Rounded.Analytics, R.string.usage_title, Route.Diagnostics),

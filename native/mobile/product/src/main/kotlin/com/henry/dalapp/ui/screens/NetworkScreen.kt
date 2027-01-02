@@ -35,10 +35,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.henry.dalapp.R
-import com.henry.dalapp.network.NetworkPage
+import com.henry.dalapp.contract.resident.WireNetworkPanel
+import com.henry.dalapp.contract.resident.WireNetworkPanelSource
+import com.henry.dalapp.contract.resident.WireNetworkPanelStatus as Status
 import com.henry.dalapp.network.NetworkPageBinding
 import com.henry.dalapp.network.MAX_NETWORK_INPUT_CHARS
-import com.henry.dalapp.network.NetworkSource
+import com.henry.dalapp.network.subscription
 import com.henry.dalapp.ui.components.DalappDialogBody
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.SubPageScaffold
@@ -57,19 +59,18 @@ internal fun NetworkHomeEntry(network: NetworkPageBinding, onClick: () -> Unit) 
 }
 
 @Composable
-private fun routeSummary(page: NetworkPage?, compact: Boolean): String {
+private fun routeSummary(page: WireNetworkPanel?, compact: Boolean): String {
     if (page == null) return stringResource(R.string.network_reading)
-    if (compact && page.status in setOf("node", "split")) return requireNotNull(page.selected)
+    if (compact && (page.status == Status.Node || page.status == Status.Split)) return requireNotNull(page.selected)
     return stringResource(when (page.status) {
-        "system" -> R.string.network_follow_system
-        "unselected" -> if (compact) R.string.network_follow_system else R.string.network_select_to_enable
-        "choose" -> if (compact) R.string.network_choose_node else R.string.network_select_again
-        "no_channel" -> R.string.network_no_channel
-        "missing_core" -> if (compact) R.string.network_paused else R.string.network_core_required
-        "split" -> R.string.network_node_split
-        "node" -> R.string.network_node_manual
-        "broken" -> if (compact) R.string.network_paused else R.string.network_unreadable
-        else -> R.string.network_read_failed
+        Status.System -> R.string.network_follow_system
+        Status.Unselected -> if (compact) R.string.network_follow_system else R.string.network_select_to_enable
+        Status.Choose -> if (compact) R.string.network_choose_node else R.string.network_select_again
+        Status.NoChannel -> R.string.network_no_channel
+        Status.MissingCore -> if (compact) R.string.network_paused else R.string.network_core_required
+        Status.Split -> R.string.network_node_split
+        Status.Node -> R.string.network_node_manual
+        Status.Broken -> if (compact) R.string.network_paused else R.string.network_unreadable
     })
 }
 
@@ -99,14 +100,14 @@ internal fun NetworkScreen(network: NetworkPageBinding, onBack: () -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NetworkSettings(
-    state: NetworkPage, network: NetworkPageBinding.Actions, onBack: () -> Unit, reload: suspend () -> Unit,
+    state: WireNetworkPanel, network: NetworkPageBinding.Actions, onBack: () -> Unit, reload: suspend () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val operationFailed = stringResource(R.string.network_action_failed)
     var busy by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf<NetworkPageBinding.Actions?>(null) }
     var editing by remember { mutableStateOf<Pair<NetworkPageBinding.Actions, NetworkEditTarget>?>(null) }
-    var deleting by remember { mutableStateOf<Pair<NetworkPageBinding.Actions, NetworkSource>?>(null) }
+    var deleting by remember { mutableStateOf<Pair<NetworkPageBinding.Actions, WireNetworkPanelSource>?>(null) }
     var resetting by remember(state.revision) { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
     var latency by remember(state.revision) { mutableStateOf<Long?>(null) }
@@ -115,6 +116,7 @@ private fun NetworkSettings(
         state.nodes.filter { it.name.contains(filter.trim(), ignoreCase = true) }
     }
     val sourcesById = remember(state.sources) { state.sources.associateBy { it.id } }
+    val nodesById = remember(state.nodes) { state.nodes.associateBy { it.id } }
     val duplicateNames = remember(state.nodes) { state.nodes.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys }
     val visibleError = actionError
 
@@ -157,15 +159,15 @@ private fun NetworkSettings(
                     }
                 }
             }
-            if (!busy && visibleError == null && state.skippedNodes > 0) {
+            if (!busy && visibleError == null && state.skipped_nodes > 0) {
                 Text(
-                    stringResource(R.string.network_skipped_nodes, state.skippedNodes),
+                    stringResource(R.string.network_skipped_nodes, state.skipped_nodes),
                     modifier = Modifier.padding(horizontal = DalappSpacing.Page, vertical = 8.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (state.status == "broken") {
+            if (state.status == Status.Broken) {
                 Column(Modifier.padding(DalappSpacing.Page)) {
                     Text(routeSummary(state, false), color = MaterialTheme.colorScheme.error)
                     TextButton(enabled = !busy, onClick = { perform { reload() } }) {
@@ -206,13 +208,13 @@ private fun NetworkSettings(
                                 checked = state.enabled,
                                 onCheckedChange = { value -> perform { network.enable(value) } },
                                 modifier = Modifier.semantics { contentDescription = switchLabel },
-                                enabled = !busy && state.canToggle,
+                                enabled = !busy && state.can_toggle,
                             )
                         }
                     }
                 }
                 if (state.enabled) item("domestic_direct") {
-                    val canToggle = !busy && state.canSplit
+                    val canToggle = !busy && state.can_split
                     PreferenceBlock {
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 64.dp)
@@ -233,7 +235,7 @@ private fun NetworkSettings(
                     }
                 }
                 item("route_notice") {
-                    if (state.rulesUnavailable) {
+                    if (state.rules_unavailable) {
                         Text(stringResource(R.string.network_rules_unavailable), style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error)
                     }
@@ -249,7 +251,7 @@ private fun NetworkSettings(
                         }
                         OutlinedButton(
                             onClick = { perform { latency = network.test() } },
-                            enabled = !busy && state.canTest,
+                            enabled = !busy && state.can_test,
                         ) {
                             Icon(Icons.Rounded.NetworkCheck, null, Modifier.padding(end = 6.dp).size(18.dp))
                             Text(stringResource(R.string.network_test))
@@ -257,7 +259,7 @@ private fun NetworkSettings(
                     }
                 }
                 item("test_endpoint") {
-                    Text(stringResource(R.string.network_test_endpoint, state.testUrl),
+                    Text(stringResource(R.string.network_test_endpoint, state.test_url),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 latency?.let { ms ->
@@ -281,7 +283,7 @@ private fun NetworkSettings(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             ) {
                                 TextButton(enabled = !busy, onClick = {
-                                    val single = if (source.subscription) null else state.nodes.singleOrNull { it.sourceId == source.id }
+                                    val single = source.edit_node?.let(nodesById::get)
                                     editing = network to NetworkEditTarget(source, single)
                                 }) { Text(stringResource(R.string.network_edit)) }
                                 if (source.subscription) TextButton(
@@ -305,7 +307,7 @@ private fun NetworkSettings(
                 }
                 items(visibleNodes, key = { "node:${it.id}" }) { node ->
                     val checked = node.selected
-                    val source = sourcesById[node.sourceId]
+                    val source = sourcesById[node.source_id]
                     PreferenceBlock {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Row(

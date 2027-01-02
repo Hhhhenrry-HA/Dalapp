@@ -272,14 +272,14 @@ impl Home {
         let mut rows = stmt.query([run])?;
         let mut operations = Vec::new();
         while let Some(row) = rows.next()? {
-            let outcome = match row.get::<_, String>(2)?.as_str() {
-                "sent" => Outcome::Sent,
-                "confirmed" => Outcome::Confirmed,
-                "failed" => Outcome::Failed,
-                "unknown" => Outcome::Unknown,
-                "reconciled" => Outcome::Reconciled,
-                "superseded" => Outcome::Superseded,
-                _ => return Err(Error::Storage),
+            use super::LogOutcome;
+            let outcome = match crate::stored_variant(&row.get::<_, String>(2)?)? {
+                LogOutcome::Sent => Outcome::Sent,
+                LogOutcome::Confirmed => Outcome::Confirmed,
+                LogOutcome::Failed => Outcome::Failed,
+                LogOutcome::Unknown => Outcome::Unknown,
+                LogOutcome::Reconciled => Outcome::Reconciled,
+                LogOutcome::Superseded => Outcome::Superseded,
             };
             operations.push(Operation {
                 summary: row.get(4)?,

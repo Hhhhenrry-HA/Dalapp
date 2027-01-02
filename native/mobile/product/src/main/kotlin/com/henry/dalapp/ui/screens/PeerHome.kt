@@ -6,6 +6,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.contract.resident.*
+import com.henry.dalapp.contract.resident.HostMethod
+import com.henry.dalapp.contract.resident.WireHostRecovery
+import com.henry.dalapp.contract.resident.WireGuestOperation
+import com.henry.dalapp.contract.resident.WirePcAction
+import com.henry.dalapp.contract.resident.WirePcJob
+import com.henry.dalapp.contract.resident.WireJobServer
+import com.henry.dalapp.contract.resident.WirePcRelay
+import com.henry.dalapp.contract.resident.WireTarget
+import com.henry.dalapp.contract.resident.WirePeerOperation
+import com.henry.dalapp.contract.resident.WireSyncState
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
@@ -14,73 +25,64 @@ import kotlinx.serialization.json.*
 import kotlinx.coroutines.delay
 import androidx.lifecycle.repeatOnLifecycle
 
-internal suspend fun Vps.peer(op: String, fields: JsonObjectBuilder.() -> Unit = {}) =
-    call("collaborate", buildJsonObject { put("op", op); fields() })
 
-internal suspend fun Vps.guest(method: String, token: String? = null, fields: JsonObjectBuilder.() -> Unit = {}) =
-    peer("guest") { put("method", method); token?.let { put("id", it) }; fields() }
+internal suspend fun Vps.guest(operation: WireGuestOperation) = peer(WirePeerOperation.Guest(operation))
 
-internal suspend fun Vps.readAt(remote: Boolean, action: String, fields: JsonObjectBuilder.() -> Unit = {}) =
-    peer("read") {
-        put("remote", remote)
-        putJsonObject("input") { put("action", action); fields() }
-    }
+internal suspend fun Vps.readAt(remote: Boolean, command: Command) =
+    peer(WirePeerOperation.Read(remote, command))
 
-internal suspend fun Vps.people(remote: Boolean): JsonArray {
-    val contacts = mutableListOf<JsonElement>()
-    do {
-        val after = contacts.lastOrNull()?.jsonObject?.obj("target")?.string("assistant")
-        val page = readAt(remote, "contacts") { put("after", after); put("limit", 40) }.jsonArray
-        contacts.addAll(page)
-    } while (page.size == 40)
-    return JsonArray(contacts)
-}
+internal suspend fun Vps.people(remote: Boolean): List<WireContactRow> =
+    peer(WirePeerOperation.People(remote)).jsonArray.map(WireContactRow::read)
+
+/** The assistant a peer page is about, whichever list it was chosen from. */
+internal data class Peer(val target: WireTarget, val name: String)
+
+internal fun WireContactRow.peer() = Peer(target, name)
+internal fun Peer.summary() = name + " · " + target.assistant.takeLast(6)
+internal fun WireContactRow.summary() = peer().summary()
 
 @Composable
 internal fun FamilyScreen(resident: AndroidResident, pair: () -> Unit, exit: () -> Unit) {
     val devices = rememberDevices(resident, load = false)
     val scope = rememberCoroutineScope()
-    var selected by remember { mutableStateOf<JsonObject?>(null) }
+    var selected by remember { mutableStateOf<WireDeviceRoute?>(null) }
     val host = selected
     val ui = remember(host, devices) {
-        val first = if (host == null) VpsPage(R.string.peer_title, { guest("list") }) { result ->
-            val directory = result.jsonObject
+        val first = if (host == null) VpsPage(R.string.peer_title, { directory() }) { directory ->
             PhoneGuestEntry(resident)
             SectionCard(stringResource(R.string.peer_mine), stringResource(R.string.peer_pair_tip)) {
-                directory.rows("hosts").forEach { item ->
-                    OutlinedButton(onClick = { selected = item }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
-                        Text(item.string("id"))
+                directory.hosts.forEach { item ->
+                    OutlinedButton(onClick = { selected = item.route() }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
+                        Text(item.id)
                     }
                 }
-                directory.rows("computers").forEach { computer ->
-                    val name = stringResource(R.string.pc_title, computer.string("id").takeLast(8))
+                directory.computers.forEach { computer ->
+                    val name = stringResource(R.string.pc_title, computer.id.takeLast(8))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { selected = computer }, enabled = ready, modifier = Modifier.weight(1f)) {
+                        OutlinedButton(onClick = { selected = computer.route() }, enabled = ready, modifier = Modifier.weight(1f)) {
                             Text(name)
                         }
                         TextButton(enabled = ready, onClick = {
                             confirm(R.string.pc_forget, R.string.pc_forget_note, name) {
-                                change { call("pc_forget", destination = computer) }
+                                change { this.computer(WirePcAction.Forget, destination = computer.route()) }
                             }
                         }) { Text(stringResource(R.string.pc_forget)) }
                     }
                 }
                 ScanCode(R.string.pc_scan, R.string.pc_rescan) { qr ->
-                    val request = buildJsonObject { put("qr", qr) }
-                    open(R.string.pc_scan, { call("pc_preview", request) }) { preview ->
-                        val check = preview.jsonObject.string("check")
-                        SectionCard(stringResource(R.string.peer_match, check), stringResource(R.string.pc_match)) {
-                            Action(R.string.pc_pair) { launch { selected = call("pc_pair", request).jsonObject } }
+                    open(R.string.pc_scan, { WirePairingCheck.read(computer(WirePcAction.Preview(qr))) }) { preview ->
+                        SectionCard(stringResource(R.string.peer_match, preview.check), stringResource(R.string.pc_match)) {
+                            Action(R.string.pc_pair) {
+                                launch { selected = WireComputerRow.read(computer(WirePcAction.Pair(qr))).route() }
+                            }
                         }
                     }
                 }
                 Action(R.string.peer_pair, click = pair)
             }
-            Invitations(directory.rows("guests"))
+            Invitations(directory.guests)
         } else VpsPage(R.string.peer_title, {
-            val state = inspectHost()
-            if (!state.on("authorized")) throw HomeFailure("AUTH")
-            if (!state.on("active")) throw HomeFailure("INACTIVE")
+            inspectHost()
             syncHome()
         }) {
             if (windows) {
@@ -94,10 +96,10 @@ internal fun FamilyScreen(resident: AndroidResident, pair: () -> Unit, exit: () 
                     Menu(R.string.vps_tasks) { tasks() }
                 }
             }
-            Collaboration(it.jsonObject)
+            Collaboration(it)
             if (windows) Action(R.string.pc_unpair) {
                 confirm(R.string.pc_unpair, R.string.pc_unpair_note) {
-                    launch { call("revoke"); selected = null }
+                    launch { call(HostMethod.Revoke); selected = null }
                 }
             }
         }
@@ -107,18 +109,21 @@ internal fun FamilyScreen(resident: AndroidResident, pair: () -> Unit, exit: () 
 }
 
 internal fun Vps.collaborate() {
-    open(R.string.peer_title, { syncHome() }) { Collaboration(it.jsonObject) }
+    open(R.string.peer_title, { syncHome() }) { Collaboration(it) }
 }
 
-private suspend fun Vps.syncHome(): JsonElement = try {
-    peer("sync")
+/** The collaboration page still opens when the first sync fails; the failure is shown in place. */
+private class SyncHome(val state: WireSyncState?, val issue: Int?)
+
+private suspend fun Vps.syncHome(): SyncHome = try {
+    SyncHome(WireSyncState.read(peer(WirePeerOperation.Sync)), null)
 } catch (failure: Exception) {
     if (failure is kotlinx.coroutines.CancellationException) throw failure
-    buildJsonObject { put("issue", connectionIssue(failure.bindingCode())) }
+    SyncHome(null, connectionIssue(failure.bindingCode()))
 }
 
 @Composable
-private fun Vps.Collaboration(sync: JsonObject) {
+private fun Vps.Collaboration(sync: SyncHome) {
     SectionCard(stringResource(R.string.peer_messages), stringResource(R.string.peer_original)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Action(remoteLabel) { contacts(true) }
@@ -134,20 +139,21 @@ private fun Vps.Collaboration(sync: JsonObject) {
         }
         Menu(R.string.peer_sync) { syncSettings() }
     }
-    if ("issue" in sync) {
+    sync.issue?.let { issue ->
         SectionCard(stringResource(R.string.peer_sync_failed)) {
-            Text(stringResource(sync.number("issue").toInt()), color = MaterialTheme.colorScheme.error)
+            Text(stringResource(issue), color = MaterialTheme.colorScheme.error)
             Action(R.string.vps_recheck) { refresh() }
         }
-    } else SyncResult(sync)
+    }
+    sync.state?.let { SyncResult(it) }
 }
 
 private fun Vps.contacts(remote: Boolean) {
     open(if (remote) remoteLabel else R.string.peer_phone, { people(remote) }) { result ->
-        if (result.jsonArray.isEmpty()) Text(stringResource(R.string.vps_empty))
-        result.jsonArray.forEach { entry ->
-            val contact = entry.jsonObject
-            SectionCard(contact.string("name"), contact.obj("target").string("assistant").takeLast(8)) {
+        if (result.isEmpty()) Text(stringResource(R.string.vps_empty))
+        result.forEach { row ->
+            val contact = row.peer()
+            SectionCard(contact.name, contact.target.assistant.takeLast(8)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Action(R.string.peer_dialog) { dialog(remote, contact) }
                     Action(R.string.peer_work) { work(remote, contact) }
@@ -157,37 +163,29 @@ private fun Vps.contacts(remote: Boolean) {
     }
 }
 
-private suspend fun Vps.jobs(op: String, account: JsonObject? = null, fields: JsonObjectBuilder.() -> Unit = {}) =
-    call("pc_jobs", buildJsonObject {
-        put("op", op)
-        if (account != null) {
-            put("account", account.string("id"))
-            put("pin", account.string("pin"))
-            put("server", account.string("server"))
-        }
-        fields()
-    })
+internal suspend fun Vps.directory() = WireFamilyDirectory.read(guest(WireGuestOperation.List))
+
+private fun WireServerRow.jobServer() = WireJobServer(id, pin, server)
+
+private suspend fun Vps.jobs(input: WirePcJob) = computer(WirePcAction.Jobs(input))
+
+private class JobPage(val links: List<WireJobLink>, val servers: List<WireServerRow>, val senders: List<WireContactRow>)
 
 private fun Vps.jobLinks() {
     open(R.string.pc_jobs, {
-        buildJsonObject {
-            put("links", jobs("list"))
-            put("servers", guest("list").jsonObject.getValue("hosts"))
-            put("senders", people(true))
-        }
-    }) { page ->
-        val list = page.jsonObject
-        val servers = list.rows("servers")
-        val senders = list.rows("senders")
-        var from by remember { mutableStateOf<JsonObject?>(null) }
-        list.rows("links").forEach { link ->
-            val server = servers.firstOrNull { it.string("server") == link.string("server") }
-            val title = link.string("title")
-            val who = senders.firstOrNull { it.obj("target").string("assistant") == link.string("sender") }
-            SectionCard(title, who?.summary() ?: link.string("sender")) {
+        JobPage(jobs(WirePcJob.List).jsonArray.map { WireJobLink.read(it) }, directory().hosts, people(true))
+    }) { list ->
+        val servers = list.servers
+        val senders = list.senders
+        var from by remember { mutableStateOf<WireContactRow?>(null) }
+        list.links.forEach { link ->
+            val server = servers.firstOrNull { it.server == link.server }
+            val title = link.title
+            val who = senders.firstOrNull { it.target.assistant == link.sender }
+            SectionCard(title, who?.summary() ?: link.sender) {
                 Action(R.string.peer_withdraw, server != null) {
                     confirm(R.string.peer_withdraw, R.string.pc_job_drop, title) {
-                        change { jobs("remove", server) { put("id", link.string("id")) } }
+                        change { jobs(WirePcJob.Remove(checkNotNull(server).jobServer(), link.id)) }
                     }
                 }
             }
@@ -195,31 +193,29 @@ private fun Vps.jobLinks() {
         SectionCard(stringResource(R.string.pc_job_send), stringResource(R.string.pc_job_note)) {
             senders.forEach { row -> PeerChoice(row.summary(), from == row, ready) { from = row } }
             val sender = from
-            if (servers.isEmpty()) Text(stringResource(R.string.pc_relay_choose))
-            if (sender != null) servers.forEach { server ->
-                OutlinedButton(enabled = ready, onClick = { linkTo(sender, server) }) { Text(server.string("id")) }
+            val available = servers.withMemberLogin()
+            if (sender != null) available.forEach { server ->
+                OutlinedButton(enabled = ready, onClick = { linkTo(sender, server) }) { Text(server.id) }
             }
         }
     }
 }
 
-private fun Vps.linkTo(sender: JsonObject, server: JsonObject) {
-    open(R.string.pc_job_take, { jobs("contacts", server) }) { result ->
-        var selected by remember { mutableStateOf<JsonObject?>(null) }
-        SectionCard(server.string("id"), stringResource(R.string.pc_job_note)) {
-            result.jsonArray.map { it.jsonObject }.forEach { row ->
+private fun Vps.linkTo(sender: WireContactRow, server: WireServerRow) {
+    open(R.string.pc_job_take, {
+        jobs(WirePcJob.Contacts(server.jobServer())).jsonArray.map { WireContactRow.read(it) }
+    }) { result ->
+        var selected by remember { mutableStateOf<WireContactRow?>(null) }
+        SectionCard(server.id, stringResource(R.string.pc_job_note)) {
+            result.forEach { row ->
                 PeerChoice(row.summary(), selected == row, ready) { selected = row }
             }
             val receiver = selected
             if (receiver != null) Action(R.string.pc_job_allow) {
                 confirm(R.string.pc_job_allow, R.string.pc_job_note, sender.summary() + " → " + receiver.summary()) {
                     change(up = true) {
-                        jobs("link", server) {
-                            put("name", sender.summary())
-                            put("sender", sender.obj("target").string("assistant"))
-                            put("target", receiver.obj("target"))
-                            put("title", receiver.summary())
-                        }
+                        jobs(WirePcJob.Link(server.jobServer(), sender.summary(),
+                            sender.target.assistant, receiver.target, receiver.summary()))
                     }
                 }
             }
@@ -234,7 +230,7 @@ internal fun Vps.Reconnect() {
         owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
             while (true) {
                 delay(if (issue == 0) 12000L else 30000L)
-                if (ready && prompt == null && issue in listOf(0, R.string.vps_busy, R.string.pc_offline, deviceMessage("connection"))) refresh()
+                if (ready && prompt == null && (issue == 0 || recovery == WireHostRecovery.Reconnect)) refresh()
             }
         }
     }
@@ -249,51 +245,52 @@ internal fun PeerChoice(label: String, checked: Boolean, enabled: Boolean, selec
     }
 }
 
-internal fun JsonObject.summary() = string("name") + " · " + obj("target").string("assistant").takeLast(6)
+@Composable
+private fun List<WireServerRow>.withMemberLogin(): List<WireServerRow> {
+    val available = filter { it.member_login }
+    if (isEmpty()) Text(stringResource(R.string.pc_relay_choose))
+    else if (available.isEmpty()) Text(stringResource(R.string.peer_login_required))
+    return available
+}
+
+private data class RelayView(val relayed: Boolean, val configured: Boolean, val saved: Boolean,
+    val live: Boolean, val hosts: List<WireServerRow>)
 
 private fun Vps.remoteConnection() {
     open(R.string.pc_relay, {
         val current = inspectHost()
-        val relay = current["relay"] as? JsonObject
-        val saved = current.on("relay_saved")
-        val live = current.on("relayed") || (relay != null && saved && try {
-            call("pc_check").jsonObject.on("relayed")
+        val relayed = current.seen.relayed == true
+        val live = relayed || (current.relay_configured && current.relay_saved && try {
+            WirePcLinkView.read(computer(WirePcAction.Check)).relayed
         } catch (_: HomeFailure) { false })
-        buildJsonObject {
-            put("current", current)
-            put("live", live)
-            if (relay == null && !saved) put("hosts", guest("list").jsonObject.getValue("hosts"))
-        }
-    }) { value ->
-        val state = value.jsonObject
-        val current = state.getValue("current").jsonObject
-        val relayed = current.on("relayed")
-        val configured = current["relay"] is JsonObject
+        val hosts = if (current.relay_configured || current.relay_saved) emptyList()
+            else directory().hosts
+        RelayView(relayed, current.relay_configured, current.relay_saved, live, hosts)
+    }) { state ->
+        val relayed = state.relayed
+        val configured = state.configured
         SectionCard(stringResource(R.string.pc_relay),
             stringResource(if (relayed) R.string.pc_relay_home else R.string.pc_relay_direct)) {
-            if (configured || current.on("relay_saved")) {
+            if (configured || state.saved) {
                 Text(stringResource(when {
                     !configured -> R.string.pc_relay_finish
-                    state.on("live") -> R.string.pc_relay_live
+                    state.live -> R.string.pc_relay_live
                     else -> R.string.pc_relay_down
                 }))
                 Action(R.string.pc_relay_off, !relayed) {
                     confirm(R.string.pc_relay_off, R.string.pc_relay_stop) {
-                        change { call("pc_relay", buildJsonObject { put("op", "off") }) }
+                        change { computer(WirePcAction.Relay(WirePcRelay.Off)) }
                     }
                 }
             } else {
-                Text(stringResource(R.string.pc_relay_choose))
-                state.rows("hosts").forEach { device ->
-                    val account = device.string("id")
+                val hosts = state.hosts.withMemberLogin()
+                if (hosts.isNotEmpty()) Text(stringResource(R.string.pc_relay_choose))
+                hosts.forEach { device ->
+                    val account = device.id
                     OutlinedButton(enabled = ready && !relayed, modifier = Modifier.fillMaxWidth(), onClick = {
                         confirm(R.string.pc_relay_start, R.string.pc_relay_note, account) {
                             change {
-                                call("pc_relay", buildJsonObject {
-                                    put("op", "on")
-                                    put("account", account)
-                                    put("pin", device.string("pin"))
-                                })
+                                computer(WirePcAction.Relay(WirePcRelay.On(account, device.pin)))
                             }
                         }
                     }) { Text(account) }

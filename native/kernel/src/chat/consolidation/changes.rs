@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
 #[derive(Serialize)]
-struct Change {
+struct MemoryChange {
     id: i64,
     path: String,
     shared: bool,
@@ -19,7 +19,7 @@ struct Change {
 
 #[derive(Serialize)]
 pub struct MemoryChanges {
-    entries: Vec<Change>,
+    entries: Vec<MemoryChange>,
     next: Option<i64>,
     counts: channels::MemoryCounts,
     paused: Vec<i64>,
@@ -28,15 +28,15 @@ pub struct MemoryChanges {
 #[derive(Serialize)]
 pub struct MemoryChangeDetail {
     #[serde(flatten)]
-    change: Change,
+    change: MemoryChange,
     before: Option<String>,
     after: String,
     source: String,
     history: i64,
 }
 
-fn entry(r: &Row<'_>) -> rusqlite::Result<Change> {
-    Ok(Change {
+fn entry(r: &Row<'_>) -> rusqlite::Result<MemoryChange> {
+    Ok(MemoryChange {
         id: r.get(0)?,
         path: r.get(1)?,
         shared: r.get(2)?,

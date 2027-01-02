@@ -151,7 +151,10 @@ impl Network {
             if stop.load(Ordering::Acquire) {
                 return Err(Code::Unavailable);
             }
-            let route = expected.transport(Some(mode), Some(8000));
+            let route = expected
+                .transport(Some(mode), Some(8000))
+                .and_then(|r| r.encode())
+                .map_err(|_| Code::Invalid)?;
             if !self.connected(&route, stop) {
                 continue;
             }
@@ -189,7 +192,11 @@ impl Network {
             self.negotiate(node, epoch, &AtomicBool::new(false))?
                 .is_some()
         } else {
-            self.connected(&node.transport(None, Some(20_000)), &Arc::default())
+            let route = node
+                .transport(None, Some(20_000))
+                .and_then(|r| r.encode())
+                .map_err(|_| Code::Invalid)?;
+            self.connected(&route, &Arc::default())
         };
         passed.then_some(()).ok_or(Code::Unavailable)
     }

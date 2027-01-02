@@ -18,24 +18,30 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.network.DshPage
+import com.henry.dalapp.contract.resident.WireDevice
+import com.henry.dalapp.contract.resident.WireDshCommand
+import com.henry.dalapp.contract.resident.WireDshDeviceReply
+import com.henry.dalapp.contract.resident.WireDshDeviceStatus
 import com.henry.dalapp.network.DshWindows
 import kotlinx.coroutines.*
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
 
 internal const val OPEN_DSH = "com.henry.dalapp.OPEN_DEVICES"
 
-@Serializable
-internal data class WebDevice(val root: String, val name: String)
+internal sealed class DeviceDialog(val entry: WireDevice? = null) {
+    data object Add : DeviceDialog()
+    class Login(val device: WireDevice) : DeviceDialog(device)
+    class Rename(val device: WireDevice) : DeviceDialog(device)
+    class Remove(val device: WireDevice) : DeviceDialog(device)
 
-internal sealed class DeviceDialog(val op: String, val entry: WebDevice? = null) {
-    data object Add : DeviceDialog("add")
-    class Login(device: WebDevice) : DeviceDialog("login", device)
-    class Rename(device: WebDevice) : DeviceDialog("rename", device)
-    class Remove(device: WebDevice) : DeviceDialog("remove", device)
+    fun command(name: String, input: String) = when (this) {
+        Add -> WireDshCommand.Add(name, input)
+        is Login -> WireDshCommand.Login(device.root, input)
+        is Rename -> WireDshCommand.Rename(device.root, name)
+        is Remove -> WireDshCommand.Remove(device.root)
+    }
 }
 
-internal class DshLaunch(val device: WebDevice, private var initial: String?) {
+internal class DshLaunch(val device: WireDevice, private var initial: String?) {
     fun consume() = initial?.also { initial = null } ?: device.root
 }
 
@@ -44,7 +50,7 @@ internal fun DshDevices(resident: AndroidResident, back: () -> Unit, deviceKey: 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val shortcuts = remember { context.getSystemService(ShortcutManager::class.java) }
-    var devices by remember { mutableStateOf<List<WebDevice>?>(null) }
+    var devices by remember { mutableStateOf<List<WireDevice>?>(null) }
     val windows = remember(resident) { DshWindows() }
     val pages = remember(resident) { mutableStateListOf<DshLaunch>() }
     var replace by remember { mutableStateOf<DshLaunch?>(null) }
@@ -59,7 +65,7 @@ internal fun DshDevices(resident: AndroidResident, back: () -> Unit, deviceKey: 
         showList = false
         replace = null
     }
-    fun display(target: WebDevice, initial: String?) {
+    fun display(target: WireDevice, initial: String?) {
         val existing = pages.find { it.device.root == target.root }
         val next = DshLaunch(target, initial)
         when {
@@ -68,57 +74,52 @@ internal fun DshDevices(resident: AndroidResident, back: () -> Unit, deviceKey: 
             else -> activate(next)
         }
     }
-    fun request(op: String, target: WebDevice? = null, name: String = "", input: String = "") {
+    fun request(op: WireDshCommand) {
         if (busy) return
         busy = true
         error = 0
         scope.launch {
             try {
-                val response = resident.dsh(op) {
-                    if (op == "notice") put("device", deviceKey)
-                    target?.let { put("root", it.root) }
-                    put("input", input)
-                    put("name", name)
-                }
-                error = when (response.string("status")) {
-                    "ok" -> 0
-                    "token" -> R.string.web_token_required
-                    "mismatch" -> R.string.web_mismatch
-                    "name" -> R.string.web_name_error
-                    else -> R.string.web_invalid
+                val response = WireDshDeviceReply.read(resident.dsh(op))
+                error = when (response.status) {
+                    WireDshDeviceStatus.Ok -> 0
+                    WireDshDeviceStatus.Token -> R.string.web_token_required
+                    WireDshDeviceStatus.Mismatch -> R.string.web_mismatch
+                    WireDshDeviceStatus.Name -> R.string.web_name_error
                 }
                 if (error != 0) return@launch
-                val rows = Json.decodeFromJsonElement<List<WebDevice>>(response.getValue("devices"))
+                val rows = checkNotNull(response.devices)
                 devices = rows
                 editor = null
                 when (op) {
-                    "list" -> if (rows.isEmpty()) editor = DeviceDialog.Add
-                    "notice" -> {
-                        val selected = response["selected"] as? JsonObject
+                    WireDshCommand.List -> if (rows.isEmpty()) editor = DeviceDialog.Add
+                    is WireDshCommand.Notice -> {
+                        val selected = response.selected
                         if (selected == null) error = R.string.task_notice_device_missing
                         else {
-                            val chosen = Json.decodeFromJsonElement<WebDevice>(selected)
-                            display(chosen, null)
+                            display(selected, null)
                             Toast.makeText(context, R.string.task_notice_choose_session, Toast.LENGTH_LONG).show()
                         }
                     }
-                    "remove" -> pages.removeAll { it.device.root == target?.root }
-                    "open", "login", "add" -> {
-                        val initial = response["initial"]?.jsonPrimitive?.contentOrNull
-                        display(rows.first(), initial)
+                    is WireDshCommand.Remove -> pages.removeAll { it.device.root == op.root }
+                    is WireDshCommand.Open, is WireDshCommand.Login, is WireDshCommand.Add -> {
+                        display(rows.first(), response.initial)
                     }
+                    is WireDshCommand.Rename -> Unit
+                    else -> error("Unexpected device response")
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 error = when {
-                    op == "list" -> R.string.web_load_failed
+                    op == WireDshCommand.List -> R.string.web_load_failed
                     e.bindingCode() == "invalid" -> R.string.web_invalid
                     else -> R.string.web_store_failed
                 }
             } finally { busy = false }
         }
     }
-    LaunchedEffect(resident, deviceKey) { request(if (deviceKey == null) "list" else "notice") }
+    fun load() = request(if (deviceKey == null) WireDshCommand.List else WireDshCommand.Notice(deviceKey))
+    LaunchedEffect(resident, deviceKey) { load() }
     val current = pages.lastOrNull()
     val entries = devices
     if (entries == null) {
@@ -126,7 +127,7 @@ internal fun DshDevices(resident: AndroidResident, back: () -> Unit, deviceKey: 
             if (error == 0) CircularProgressIndicator()
             else Column(Modifier.padding(24.dp)) {
                 Text(stringResource(error))
-                TextButton({ request(if (deviceKey == null) "list" else "notice") }) { Text(stringResource(R.string.web_reload_devices)) }
+                TextButton({ load() }) { Text(stringResource(R.string.web_reload_devices)) }
             }
         }
         return
@@ -156,14 +157,14 @@ internal fun DshDevices(resident: AndroidResident, back: () -> Unit, deviceKey: 
                     .setIntent(Intent(context, MainActivity::class.java).setAction(OPEN_DSH)).build()
                 if (!shortcuts.requestPinShortcut(info, null)) Toast.makeText(context, R.string.web_pin_error, Toast.LENGTH_SHORT).show()
             }) else null,
-            onLocal = back, onOpen = { request("open", it) }, onDialog = ::edit)
+            onLocal = back, onOpen = { request(WireDshCommand.Open(it.root)) }, onDialog = ::edit)
         if (error != 0 && editor == null) LaunchedEffect(error) {
             Toast.makeText(context, error, Toast.LENGTH_LONG).show()
             error = 0
         }
     }
     editor?.let { dialog ->
-        DshEditor(dialog, busy, error, { edit(null) }) { name, input -> request(dialog.op, dialog.entry, name, input) }
+        DshEditor(dialog, busy, error, { edit(null) }) { name, input -> request(dialog.command(name, input)) }
     }
 }
 

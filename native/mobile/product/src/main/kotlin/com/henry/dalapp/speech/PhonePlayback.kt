@@ -93,7 +93,6 @@ internal class PhonePlayback(
         return launchPlayback(id, auto) {
             val selected = if (preview == null) binding.playback(assistant, auto) ?: return@launchPlayback else null
             val provider = chosen ?: checkNotNull(selected).output
-            if (provider == TtsProvider.DISABLED) throw SpeechException(SpeechError.NOT_CONFIGURED)
             val revision = selected?.revision ?: binding.version()
             baseRate = selected?.rate ?: rate
             val limit = if (provider == TtsProvider.SYSTEM) TextToSpeech.getMaxSpeechInputLength() else null

@@ -3,18 +3,87 @@
 use super::*;
 use serde::Deserialize;
 
+/// The editor includes clock-only plans, never valid as an assistant's TaskKind.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalendarKind {
+    Reminder,
+    Work,
+    Check,
+    Release,
+}
+
+impl CalendarKind {
+    fn clock(name: &str) -> Result<Self> {
+        match crate::stored_variant(name)? {
+            kind @ (Self::Reminder | Self::Release) => Ok(kind),
+            _ => Err(Error::Storage),
+        }
+    }
+}
+
+impl From<TaskKind> for CalendarKind {
+    fn from(kind: TaskKind) -> Self {
+        match kind {
+            TaskKind::Work => Self::Work,
+            TaskKind::Check => Self::Check,
+        }
+    }
+}
+
+/// The schedule state, separate from an assistant's admission permissions.
 #[derive(Serialize)]
-#[serde(untagged)]
-enum Calendar {
-    Agent(Plan),
-    Clock(ClockPlan),
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CalendarState {
+    ZoneLost,
+    Paused,
+    Waiting,
+    Due { at: i64 },
+    Ended,
+}
+
+impl CalendarState {
+    fn at(zone_lost: bool, paused: bool, due: Option<i64>, now: i64) -> Self {
+        match (zone_lost, paused, due) {
+            (true, _, _) => Self::ZoneLost,
+            (_, true, _) => Self::Paused,
+            (_, _, Some(at)) if at <= now => Self::Waiting,
+            (_, _, Some(at)) => Self::Due { at },
+            _ => Self::Ended,
+        }
+    }
+}
+
+/// One plan in the owner's task center, whether a phone clock or an assistant runs it.
+#[derive(Serialize)]
+pub struct PlanCard {
+    pub id: i64,
+    pub revision: i64,
+    pub kind: CalendarKind,
+    pub title: String,
+    pub instruction: String,
+    pub cadence: RepeatChoice,
+    pub minutes: Option<i64>,
+    pub timing: Timing,
+    pub notice: TaskNotice,
+    pub due: Option<i64>,
+    pub can_resume: bool,
+    pub state: CalendarState,
+    pub toggle: Option<PlanToggle>,
+    pub can_run: bool,
+    /// Present only when an assistant carries out the plan.
+    pub assistant: Option<AssistantPlan>,
 }
 
 #[derive(Serialize)]
-pub struct PlanCard {
-    #[serde(flatten)]
-    plan: Calendar,
-    can_resume: bool,
+pub struct AssistantPlan {
+    pub target: Target,
+    pub service: String,
+    pub model: String,
+    pub mode: ApprovalMode,
+    pub workspace: Option<crate::resources::TaskSpace>,
+    pub workspace_missing: bool,
+    /// The assistant's settings changed since the owner confirmed this plan.
+    pub needs_confirmation: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -25,13 +94,6 @@ pub struct BeforeTask {
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
-pub enum EntryStatus {
-    Agent(TaskOutcome),
-    Clock(String),
-}
-
-#[derive(Serialize)]
 pub struct TaskEntry {
     pub plan: i64,
     pub run: Option<i64>,
@@ -39,10 +101,12 @@ pub struct TaskEntry {
     pub assistant: Option<String>,
     pub workspace: Option<crate::resources::TaskSpace>,
     pub title: String,
-    pub kind: &'static str,
+    pub kind: CalendarKind,
     pub instruction: String,
     pub started: i64,
-    pub status: EntryStatus,
+    pub status: TaskOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_issue: Option<ReleaseIssue>,
     pub answer: Option<String>,
     pub active: bool,
 }
@@ -86,37 +150,45 @@ fn agent_entry(db: &Connection, row: &rusqlite::Row<'_>) -> Result<TaskEntry> {
         clock: None,
         plan: row.get(1)?,
         title: row.get(2)?,
-        kind: if row.get(3)? { "Check" } else { "Work" },
+        kind: if row.get(3)? { CalendarKind::Check } else { CalendarKind::Work },
         instruction: row.get(4)?,
         started: row.get(5)?,
         assistant: Some(row.get(6)?),
         workspace: workspace(row, 9)?,
-        status: EntryStatus::Agent(outcome),
+        status: outcome,
+        release_issue: None,
         answer: row.get(8)?,
         active: phase.occupies_slot(),
     })
 }
 
 fn clock_entry(row: &rusqlite::Row<'_>) -> Result<TaskEntry> {
-    let kind: String = row.get(3)?;
-    let status: String = row.get(6)?;
+    let kind = CalendarKind::clock(&row.get::<_, String>(3)?)?;
+    let status = crate::stored_variant(&row.get::<_, String>(6)?)?;
+    let result: Option<String> = row.get(7)?;
+    // The database reuses result for the error code, but it is not an answer.
+    let (release_issue, answer) = if kind == CalendarKind::Release && status == TaskOutcome::Failed {
+        (
+            Some(crate::stored_variant(result.as_deref().ok_or(Error::Storage)?)?),
+            None,
+        )
+    } else {
+        (None, result)
+    };
     Ok(TaskEntry {
         clock: Some(row.get(0)?),
         run: None,
         plan: row.get(1)?,
         title: row.get(2)?,
-        kind: match kind.as_str() {
-            "Reminder" => "Reminder",
-            "Release" => "Release",
-            _ => return Err(Error::Storage),
-        },
+        kind,
         instruction: row.get(4)?,
         started: row.get(5)?,
         assistant: None,
         workspace: None,
-        active: status == "Active",
-        status: EntryStatus::Clock(status),
-        answer: row.get(7)?,
+        active: status == TaskOutcome::Active,
+        status,
+        release_issue,
+        answer,
     })
 }
 
@@ -164,6 +236,27 @@ impl Home {
         }
     }
 
+    /// Resolve the route for the exact plan revision the owner acted on.
+    /// The selected write still rechecks the stamp inside its transaction.
+    pub fn calendar_plan(&self, owner: &Credential, stamp: &PlanStamp) -> Result<Option<Plan>> {
+        let state = self.state()?;
+        let db = &state.db;
+        Grant::owner(db, owner)?;
+        let clock: bool = db
+            .query_row(
+                "SELECT local_kind IS NOT NULL FROM ch_plans WHERE id=? AND revision=?",
+                params![stamp.id, stamp.revision],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Stale)?;
+        if clock {
+            Ok(None)
+        } else {
+            load(db, &self.id, stamp.id).map(Some)
+        }
+    }
+
     pub fn calendars(
         &self,
         owner: &Credential,
@@ -183,22 +276,70 @@ impl Home {
         stmt.query_map(params![after, limit as i64], |r| r.get(0))?
             .map(|row| {
                 let id = row?;
-                let plan = if let Some(t) = timer(db, id)? {
-                    Calendar::Clock(t)
+                let resumable = |paused: bool, timing: &Timing| -> Result<bool> {
+                    Ok(paused
+                        && match first_due(timing, zones, now) {
+                            Ok(_) => true,
+                            Err(Error::Invalid) => false,
+                            Err(e) => return Err(e),
+                        })
+                };
+                let toggle = |due: Option<i64>, can_resume: bool| {
+                    if due.is_some() {
+                        Some(PlanToggle::Pause)
+                    } else {
+                        can_resume.then_some(PlanToggle::Resume)
+                    }
+                };
+                Ok(if let Some(t) = timer(db, id)? {
+                    let can_resume = resumable(t.paused, &t.timing)?;
+                    PlanCard {
+                        can_resume,
+                        state: CalendarState::at(t.zone_lost, t.paused, t.due, now),
+                        toggle: toggle(t.due, can_resume),
+                        can_run: true,
+                        id: t.id,
+                        revision: t.revision,
+                        kind: CalendarKind::clock(&t.kind)?,
+                        title: t.title,
+                        instruction: t.instruction,
+                        cadence: RepeatChoice::from(&t.timing.repeat),
+                        minutes: t.timing.repeat.minutes(),
+                        timing: t.timing,
+                        notice: t.notice,
+                        due: t.due,
+                        assistant: None,
+                    }
                 } else {
-                    Calendar::Agent(load(db, &self.id, id)?)
-                };
-                let (paused, timing) = match &plan {
-                    Calendar::Clock(t) => (t.paused, &t.timing),
-                    Calendar::Agent(t) => (t.paused && !t.workspace_missing, &t.timing),
-                };
-                let can_resume = paused
-                    && match timing.next_after(zones, now) {
-                        Ok(next) => next.is_some(),
-                        Err(Error::Invalid) => false,
-                        Err(e) => return Err(e),
-                    };
-                Ok(PlanCard { plan, can_resume })
+                    let t = load(db, &self.id, id)?;
+                    let can_resume = resumable(t.paused && !t.workspace_missing, &t.timing)?;
+                    let can_run = !t.needs_confirmation && !t.workspace_missing;
+                    PlanCard {
+                        can_resume,
+                        state: CalendarState::at(t.zone_lost, t.paused, t.due, now),
+                        toggle: toggle(t.due, can_resume && can_run),
+                        can_run,
+                        id: t.id,
+                        revision: t.revision,
+                        kind: t.kind.into(),
+                        title: t.title,
+                        instruction: t.instruction,
+                        cadence: RepeatChoice::from(&t.timing.repeat),
+                        minutes: t.timing.repeat.minutes(),
+                        timing: t.timing,
+                        notice: t.notice,
+                        due: t.due,
+                        assistant: Some(AssistantPlan {
+                            target: t.target,
+                            service: t.service,
+                            model: t.model,
+                            mode: t.mode,
+                            workspace: t.workspace,
+                            workspace_missing: t.workspace_missing,
+                            needs_confirmation: t.needs_confirmation,
+                        }),
+                    }
+                })
             })
             .collect()
     }

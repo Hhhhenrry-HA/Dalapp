@@ -18,6 +18,8 @@ pub(super) struct Capture<'a> {
     limit: usize,
     incomplete: bool,
     publish: Option<Publish<'a>>,
+    #[cfg(target_os = "linux")]
+    stream: Option<&'a dyn Fn(bool, &[u8])>,
 }
 
 impl<'a> Capture<'a> {
@@ -38,7 +40,20 @@ impl<'a> Capture<'a> {
             limit,
             incomplete: false,
             publish: Some(publish),
+            #[cfg(target_os = "linux")]
+            stream: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn streaming(
+        command: &mut Command,
+        sink: &'a dyn Fn(bool, &[u8]),
+    ) -> io::Result<Self> {
+        let mut capture = Self::new(command, 0, &|_| true)?;
+        capture.publish = None;
+        capture.stream = Some(sink);
+        Ok(capture)
     }
 
     pub fn tick(&mut self) {
@@ -54,15 +69,15 @@ impl<'a> Capture<'a> {
     pub fn finish(mut self) -> Option<Output> {
         // No wait for EOF: even an open writer outside the managed lifetime
         // must not delay the result. Claim complete output only after both EOFs.
-        self.drain(self.limit.saturating_add(1));
+        self.drain(self.limit.saturating_add(1).max(1 << 20));
         (!self.incomplete && self.stdout.is_none() && self.stderr.is_none()).then_some(self.output)
     }
 
     fn drain(&mut self, budget: usize) {
         let mut remaining = self.limit - (self.output.stdout.len() + self.output.stderr.len());
-        for (pipe, kept) in [
-            (&mut self.stdout, &mut self.output.stdout),
-            (&mut self.stderr, &mut self.output.stderr),
+        for (_error, pipe, kept) in [
+            (false, &mut self.stdout, &mut self.output.stdout),
+            (true, &mut self.stderr, &mut self.output.stderr),
         ] {
             let mut buffer = [0; 8192];
             let mut left = budget;
@@ -75,6 +90,11 @@ impl<'a> Capture<'a> {
                     Ok(read) => {
                         left -= read;
                         let bytes = &buffer[..read];
+                        #[cfg(target_os = "linux")]
+                        if let Some(sink) = self.stream {
+                            sink(_error, bytes);
+                            continue;
+                        }
                         if self.publish.is_some_and(|publish| !publish(bytes)) {
                             self.publish = None;
                             self.incomplete = true;

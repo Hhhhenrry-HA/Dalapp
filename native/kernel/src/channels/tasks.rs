@@ -12,8 +12,8 @@ mod clock;
 pub use batches::*;
 pub use board::*;
 pub use calendar::{
-    LAST_DUE, MIN_INTERVAL_MS, Repeat, Timing, Zones, civil_from_days, days_from_civil, month_len,
-    weekday,
+    LAST_DUE, MIN_INTERVAL_MS, Repeat, RepeatChoice, Timing, Zones, civil_from_days, days_from_civil,
+    month_len, weekday,
 };
 pub use clock::*;
 
@@ -89,6 +89,8 @@ pub struct Claim {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum TaskOutcome {
     Active,
+    /// A public release timer has established its first comparison point.
+    Baseline,
     Approval,
     Suspended,
     Completed,
@@ -108,7 +110,112 @@ pub struct TaskLog {
     pub outcome: TaskOutcome,
     pub batches: Vec<TaskBatch>,
     pub answer: Option<String>,
-    pub cursor: Option<Cursor>,
+    pub cursor: Option<crate::channels::Cursor>,
+}
+
+/// Where a plan stands. A plan needing review is reported first even while
+/// paused, since the owner must confirm it before it can run again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PlanState {
+    Review,
+    Paused,
+    Due { at: i64 },
+    Ended,
+}
+
+/// The one schedule change the owner can make from a plan row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanToggle {
+    Pause,
+    Resume,
+}
+
+/// A plan as the task list shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanRow {
+    pub id: i64,
+    pub revision: i64,
+    pub title: String,
+    pub instruction: String,
+    pub service: String,
+    pub model: String,
+    pub workspace: Option<crate::resources::TaskSpace>,
+    pub state: PlanState,
+    pub toggle: Option<PlanToggle>,
+}
+
+impl Plan {
+    pub fn row(&self) -> PlanRow {
+        let state = match (self.needs_confirmation, self.paused, self.due) {
+            (true, _, _) => PlanState::Review,
+            (_, true, _) => PlanState::Paused,
+            (_, _, Some(at)) => PlanState::Due { at },
+            _ => PlanState::Ended,
+        };
+        let toggle = if self.paused {
+            Some(PlanToggle::Resume)
+        } else {
+            self.due.map(|_| PlanToggle::Pause)
+        };
+        PlanRow {
+            id: self.id,
+            revision: self.revision,
+            title: self.title.clone(),
+            instruction: self.instruction.clone(),
+            service: self.service.clone(),
+            model: self.model.clone(),
+            workspace: self.workspace.clone(),
+            state,
+            toggle,
+        }
+    }
+}
+
+/// One tool batch of a run, counted by what is known of each call's effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BatchTally {
+    pub number: i64,
+    pub confirmed: usize,
+    pub failed: usize,
+    pub unknown: usize,
+}
+
+/// One occurrence of a plan as its history shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunRow {
+    pub run: i64,
+    pub outcome: TaskOutcome,
+    pub batches: Vec<BatchTally>,
+    pub answer: Option<String>,
+}
+
+impl TaskLog {
+    pub fn row(&self) -> RunRow {
+        let batches = self
+            .batches
+            .iter()
+            .map(|batch| {
+                let count =
+                    |f: fn(&Effect) -> bool| batch.receipts.iter().filter(|r| f(&r.effect)).count();
+                let confirmed = count(|e| matches!(e, Effect::Confirmed(_)));
+                let failed = count(|e| matches!(e, Effect::Failed(_)));
+                BatchTally {
+                    number: batch.number,
+                    confirmed,
+                    failed,
+                    unknown: batch.calls.len().saturating_sub(confirmed + failed),
+                }
+            })
+            .collect();
+        RunRow {
+            run: self.run,
+            outcome: self.outcome,
+            batches,
+            answer: self.answer.clone().filter(|a| !a.is_empty()),
+        }
+    }
 }
 
 fn load(db: &Connection, home: &str, id: i64) -> Result<Plan> {

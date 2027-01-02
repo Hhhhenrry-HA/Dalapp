@@ -80,6 +80,20 @@ public final class LinuxPackageAssets {
 
     private LinuxPackageAssets() {}
 
+    /** The native SSH bootstrap needs only the small pinned index on cache hits. */
+    static byte[] catalog(Source source, Index index) throws IOException {
+        if (index == null || index.manifest == null || !index.manifest.valid(MAX_MANIFEST))
+            throw new Failure(Code.UNAVAILABLE);
+        byte[] buffer = new byte[(int) index.manifest.size];
+        try (InputStream stream = source.open(MANIFEST)) {
+            if (stream == null) throw new Failure(Code.RESOURCE_IO);
+            new java.io.DataInputStream(stream).readFully(buffer);
+            if (stream.read() != -1 || !hex(sha256().digest(buffer)).equals(index.pin()))
+                throw new Failure(Code.MANIFEST_CONTENT);
+        }
+        return buffer;
+    }
+
     static Receipt verify(Source source, Index index, String trustedPin, String os, String machine) throws Failure {
         if (index == null) throw new Failure(Code.UNAVAILABLE);
         Target target = Target.select(os, machine);

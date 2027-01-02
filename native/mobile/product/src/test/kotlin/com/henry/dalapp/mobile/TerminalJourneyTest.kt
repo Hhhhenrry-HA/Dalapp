@@ -1,5 +1,14 @@
 package com.henry.dalapp.mobile
 
+import com.henry.dalapp.contract.resident.WireDeviceCommand
+import com.henry.dalapp.contract.resident.WireDeviceOverview
+import com.henry.dalapp.contract.resident.WireSshLogin
+import com.henry.dalapp.contract.resident.WireSshOutcome
+import com.henry.dalapp.contract.resident.WireSshSetup
+
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
 import com.henry.dalapp.R
 import com.henry.dalapp.session.UiMessages
 import java.io.IOException
@@ -19,6 +28,7 @@ internal class TerminalJourneyTest : LibraryJourney() {
         val pin = "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 })
         val secret = "offline-fixture"
         val oldSecret = "initial-fixture"
+        val first = "initial.invalid"
         val before = "owner@initial.invalid:23"
         val after = "guest@terminal.invalid:22 · /srv/work"
         val logins = AtomicInteger()
@@ -29,33 +39,36 @@ internal class TerminalJourneyTest : LibraryJourney() {
         sshChannel = {
             object : AndroidSsh {
                 private var pty = false
+                private var host = ""
                 private val replies = ArrayDeque<ByteArray>()
+                fun reply(outcome: WireSshOutcome) = outcome.wire().toString().encodeToByteArray()
                 override fun prepare(settings: ByteArray): Boolean {
                     check(secret !in settings.decodeToString() && oldSecret !in settings.decodeToString())
-                    check(settings.json().jsonObject.getValue("account").jsonObject.string("id") in setOf(before, after))
+                    host = WireSshSetup.read(settings.json()).host
+                    check(host in setOf(first, "terminal.invalid"))
                     return true
                 }
                 override fun connect(settings: ByteArray, command: ByteArray?): ByteArray {
-                    val account = try { settings.json().jsonObject } finally { settings.fill(0) }
-                    if (account.string("pin").isEmpty()) {
-                        check(command == null && account.flag("verify_only") && account.string("password").isEmpty())
-                        return buildJsonObject { put("status", "probe"); put("pin", pin) }.toString().encodeToByteArray()
+                    val login = try { WireSshLogin.read(settings.json()) } finally { settings.fill(0) }
+                    if (login.pin.isEmpty()) {
+                        check(command == null && login.verify_only && login.password.isEmpty())
+                        return reply(WireSshOutcome.Probe(pin))
                     }
-                    check(account.string("pin") == pin)
-                    check(account.string("password") == if (account.string("id") == before) oldSecret else secret)
+                    check(login.pin == pin)
+                    check(login.password == if (host == first) oldSecret else secret)
                     check(command == null)
-                    if (account.flag("verify_only")) {
+                    if (login.verify_only) {
                         logins.incrementAndGet()
-                        return """{"status":"ok"}""".encodeToByteArray()
+                        return reply(WireSshOutcome.Ok)
                     }
-                    check(account.string("id") == after && "/srv/work" in account.string("shell_start"))
+                    check(host != first && "/srv/work" in login.shell_start.orEmpty())
                     pty = true
                     if (pty) {
                         opened.incrementAndGet()
                         replies.add(hello.copyOfRange(0, 2))
                         replies.add(hello.copyOfRange(2, hello.size))
                     }
-                    return """{"status":"connected"}""".encodeToByteArray()
+                    return reply(WireSshOutcome.Connected("ssh-ed25519 fixture"))
                 }
                 override fun write(frame: ByteArray) {
                     check(pty)
@@ -86,6 +99,8 @@ internal class TerminalJourneyTest : LibraryJourney() {
                 fill(2, "22")
                 fill(3, "guest")
                 fill(4, "/srv/work")
+                // Opt out of using the original login before entering a different one.
+                click { it.getOrNull(SemanticsProperties.ToggleableState) == ToggleableState.On }
                 fill(5, secret)
                 button(getString(R.string.ext_ssh_check_host))
                 await { has(after) && has(pin) }
@@ -119,14 +134,14 @@ internal class TerminalJourneyTest : LibraryJourney() {
             }
         }
         home(false).use { h ->
-            val accounts = h.tools("device_mcp") { put("op", "list") }.jsonObject
+            val accounts = h.device(WireDeviceCommand.Overview)
             assertFalse(accounts.toString().contains(secret))
             assertFalse(accounts.toString().contains(oldSecret))
-            val row = accounts.getValue("accounts").jsonArray.single().jsonObject
-            assertEquals(after, row.string("id"))
-            assertEquals("/srv/work", row.string("root"))
-            assertEquals(pin, row.string("pin"))
-            assertTrue(row.getValue("shell").jsonObject.getValue("grant").jsonArray.isEmpty())
+            val row = WireDeviceOverview.read(accounts).accounts.single()
+            assertEquals(after, row.id)
+            assertEquals("/srv/work", row.root)
+            assertEquals(pin, row.pin)
+            assertTrue(row.shell.grant.isEmpty())
             assertEquals(listOf("pwd\n", "\t"), sent.toList())
             assertEquals(2, opened.get())
             assertTrue(calls.isEmpty())

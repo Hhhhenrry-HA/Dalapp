@@ -4,7 +4,8 @@ import android.content.Context
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import com.henry.dalapp.mobile.AndroidResident
-import com.henry.dalapp.mobile.string
+import com.henry.dalapp.contract.resident.WireBrowserCommand as Browser
+import com.henry.dalapp.contract.resident.WireWebResourceHeader
 import com.henry.dalapp.mobile.bindingCode
 import com.henry.dalapp.R
 import java.io.ByteArrayInputStream
@@ -97,30 +98,33 @@ internal class WebResources(
 
     private class Frame(val data: ByteArray) {
         private val buffer = ByteBuffer.wrap(data)
-        val fields = Json.parseToJsonElement(ByteArray(buffer.int).also { buffer.get(it) }.decodeToString()).jsonObject
-        val native = fields["native"]?.jsonPrimitive?.booleanOrNull == true
-        fun response() = WebResourceResponse(
-            fields.string("mime"), fields["encoding"]?.jsonPrimitive?.contentOrNull,
-            fields.getValue("status").jsonPrimitive.int, "Response",
-            fields.getValue("headers").jsonObject.mapValues { it.value.jsonPrimitive.content },
-            ByteArrayInputStream(data, buffer.position(), buffer.remaining()),
-        )
+        val fields: WireWebResourceHeader
+        init {
+            check(buffer.remaining() >= Int.SIZE_BYTES)
+            val length = buffer.int
+            check(length in 1..buffer.remaining())
+            fields = WireWebResourceHeader.read(Json.parseToJsonElement(
+                ByteArray(length).also { buffer.get(it) }.decodeToString()
+            ))
+        }
+        val native get() = fields is WireWebResourceHeader.Native
+        val responseFields get() = fields as WireWebResourceHeader.Response
+        fun response() = responseFields.let { header ->
+            WebResourceResponse(
+                header.mime, header.encoding, header.status, "Response", header.headers,
+                ByteArrayInputStream(data, buffer.position(), buffer.remaining()),
+            )
+        }
     }
 
     private fun fetch(url: String, method: String, main: Boolean, first: Boolean, agent: String?): Frame {
         check(!closed)
         val target = url.toHttpUrl()
-        event(method + " " + target.newBuilder().encodedPath("/").query(null).fragment(null).build())
-        val frame = Frame(resident.webResource(buildJsonObject {
-            put("action", "resource")
-            put("window", window)
-            put("page", page)
-            put("url", url)
-            put("method", method)
-            put("main", main)
-            put("initial", first)
-            if (!agent.isNullOrEmpty()) put("agent", agent)
-        }))
+        event(method + " " + target.newBuilder().username("").password("")
+            .encodedPath("/").query(null).fragment(null).build())
+        val frame = Frame(resident.webResource(Browser.Resource(
+            window.toULong(), page, url, method, main, first, agent?.takeIf { it.isNotEmpty() }
+        )))
         check(!closed)
         return frame
     }
@@ -130,12 +134,7 @@ internal class WebResources(
     fun allowsMainFrame(address: String): Boolean {
         if (offline || closed) return false
         return try {
-            val reply = resident.webResource(buildJsonObject {
-                put("action", "navigation")
-                put("window", window)
-                put("page", page)
-                put("url", address)
-            })
+            val reply = resident.webResource(Browser.Navigation(window.toULong(), page, address))
             Json.parseToJsonElement(reply.decodeToString()).jsonPrimitive.boolean
         } catch (e: Exception) {
             failure.set(e.webIssue())
@@ -143,7 +142,7 @@ internal class WebResources(
         }
     }
 
-    fun prepare(url: String, agent: String): JsonObject {
+    fun prepare(url: String, agent: String): WireWebResourceHeader {
         val frame = fetch(url, "GET", true, true, agent)
         if (!frame.native) initial.set(frame)
         return frame.fields
@@ -161,7 +160,7 @@ internal class WebResources(
             }
             val prepared = if (request.isForMainFrame && method == "GET") initial.getAndSet(null) else null
             if (prepared != null) {
-                check(prepared.fields.string("url").toHttpUrl().newBuilder().fragment(null).build() ==
+                check(prepared.responseFields.url.toHttpUrl().newBuilder().fragment(null).build() ==
                     url.toHttpUrl().newBuilder().fragment(null).build())
                 return prepared.response()
             }

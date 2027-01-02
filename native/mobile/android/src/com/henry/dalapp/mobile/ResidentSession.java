@@ -128,8 +128,8 @@ final class ResidentSession {
     }
 
     byte[] exchange(byte[] request) { return NativeBinding.exchange(current(), request); }
-    byte[] speech(byte[] request, byte[] audio, ServiceConnections.Editable vault, HttpChannel http) {
-        return NativeBinding.speech(current(), request, audio, vault, http);
+    byte[] speech(byte[] request, byte[] audio, ServiceConnections.Editable vault, HttpChannel http, byte[][] failure) {
+        return NativeBinding.speech(current(), request, audio, vault, http, failure);
     }
     byte[] browser(byte[] request, byte[] bytes, ServiceConnections.Editable vault) {
         return NativeBinding.browser(current(), request, bytes, vault);

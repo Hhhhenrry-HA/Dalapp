@@ -2,13 +2,15 @@
 //! (visible text only). An invited device cannot issue a resident envelope.
 mod guest;
 mod listener;
-use super::{field, load_bytes, save};
+mod reply;
+use super::{load_bytes, protocol::PhoneAction, save};
 use dalapp_kernel::{Credential, Error, Result};
 use dalapp_resident::{
-    Envelope, PROTOCOL, Resident, Response,
+    Envelope, Intent, PROTOCOL, Resident, Response,
     desktop_link::{self as wire, Address, hex},
 };
 use jni::{JNIEnv, objects::JObject};
+use reply::{PhoneProblem, PhoneReply, VisitorRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -58,8 +60,13 @@ struct Visitor {
     receipt_origin: Option<i64>,
 }
 impl Visitor {
-    fn summary(&self, id: &str) -> Value {
-        json!({"id":id,"assistant":self.assistant,"peer":self.peer,"send":self.forward.is_some()})
+    fn summary(&self, id: &str) -> VisitorRow {
+        VisitorRow {
+            id: id.to_owned(),
+            assistant: self.assistant.clone(),
+            peer: self.peer.clone(),
+            send: self.forward.is_some(),
+        }
     }
 }
 
@@ -112,8 +119,7 @@ fn resident(handle: i64) -> Result<Arc<Resident>> {
     slot.active.clone().ok_or(Error::Stale)
 }
 
-fn run(host: &Resident, body: Value) -> Result<Value> {
-    let intent = serde_json::from_value(body).map_err(|_| Error::Invalid)?;
+fn run(host: &Resident, intent: Intent) -> Result<Value> {
     match host.accept(Envelope {
         home: Some(host.identity().to_owned()),
         protocol: PROTOCOL,
@@ -124,7 +130,9 @@ fn run(host: &Resident, body: Value) -> Result<Value> {
         Response::Error(dalapp_resident::Code::Busy) => Err(Error::Busy),
         Response::Error(dalapp_resident::Code::Missing) => Err(Error::Missing),
         Response::Error(dalapp_resident::Code::Unconfirmed) => Err(Error::Unconfirmed),
-        Response::Error(_) => Err(Error::Denied),
+        Response::Error(dalapp_resident::Code::Denied) => Err(Error::Denied),
+        Response::Error(dalapp_resident::Code::Invalid) => Err(Error::Invalid),
+        Response::Error(_) => Err(Error::Storage),
     }
 }
 
@@ -139,25 +147,65 @@ impl Links {
         handle: i64,
         home: &str,
         vault: &JObject,
-        req: &Value,
-    ) -> Result<Value> {
-        let method = field(req, "method")?;
+        method: PhoneAction,
+        lan: bool,
+    ) -> Value {
+        let reply = self.execute(env, handle, home, vault, &method, lan).unwrap_or_else(|error| {
+            let problem = match error {
+                Error::Busy => PhoneProblem::Busy,
+                Error::Stale | Error::Missing => PhoneProblem::Stale,
+                Error::Denied => PhoneProblem::Denied,
+                Error::Invalid if matches!(method, PhoneAction::Join { .. }) => PhoneProblem::InvalidInvite,
+                _ if matches!(method, PhoneAction::Send { .. }) => PhoneProblem::NotSent,
+                _ => PhoneProblem::Other,
+            };
+            PhoneReply::failed(problem)
+        });
+        json!(reply)
+    }
+
+    fn execute(
+        &self,
+        env: &mut JNIEnv,
+        handle: i64,
+        home: &str,
+        vault: &JObject,
+        method: &PhoneAction,
+        lan: bool,
+    ) -> Result<PhoneReply> {
+        use PhoneAction::*;
         if matches!(
             method,
-            "open" | "invite" | "join" | "visit" | "send" | "receipt"
-        ) && req["lan"] != true
+            Open { .. } | Invite { .. } | Join { .. } | Visit { .. } | Send { .. } | Receipt { .. }
+        ) && !lan
         {
-            return Ok(json!({"status":"permission","host":"Dalapp"}));
+            return Ok(PhoneReply::Permission {
+                host: "Dalapp".into()
+            });
         }
         if matches!(
             method,
-            "clients" | "join" | "visit" | "send" | "receipt" | "dismiss" | "forget_visit"
+            Clients
+                | Join { .. }
+                | Visit { .. }
+                | Send { .. }
+                | Receipt { .. }
+                | Dismiss { .. }
+                | ForgetVisit { .. }
         ) {
             let _client = self.client.try_lock().map_err(|_| Error::Busy)?;
-            return guest::command(env, vault, home, method, req);
+            let host = resident(handle)?;
+            let vm = env.get_java_vm().map_err(|_| Error::Storage)?;
+            return guest::command(env, vault, home, method, &|| {
+                host.stopping().load(Ordering::Acquire) || super::interrupted(&vm, vault)
+            });
         }
+        let private_ip = match method {
+            Open { ip } | Invite { ip, .. } | Status { ip } => listener::private_ip(ip.as_deref()),
+            _ => None,
+        };
         let mut state = self.host.lock().map_err(|_| Error::Poisoned)?;
-        if method == "close" {
+        if matches!(method, Close) {
             state.stop();
         }
         let slot = key(home);
@@ -169,18 +217,19 @@ impl Links {
         {
             state.offer = None;
         }
-        let mut result = json!({"status":"ok"});
-        if matches!(method, "status" | "invite")
+        let mut lan_changed = false;
+        let mut letter = None;
+        if matches!(method, Status { .. } | Invite { .. })
             && state.active()
-            && state.ip != listener::private_ip(req)
+            && state.ip != private_ip
         {
             state.stop();
-            result["lan_changed"] = json!(true);
+            lan_changed = true;
         }
         match method {
-            "open" if !state.active() => {
-                let Some(ip) = listener::private_ip(req) else {
-                    return Ok(json!({"status":"no_lan"}));
+            Open { .. } if !state.active() => {
+                let Some(ip) = private_ip else {
+                    return Ok(PhoneReply::failed(PhoneProblem::Offline));
                 };
                 state.offer = None;
                 state.live = Some(listener::open(
@@ -194,20 +243,25 @@ impl Links {
                 )?);
                 state.ip = Some(ip);
             }
-            "open" | "status" | "close" => {}
-            "invite" if result["lan_changed"] == true => {}
-            "cancel_invite" => state.offer = None,
-            "invite" if state.active() => {
-                let assistant = field(req, "assistant")?.to_owned();
+            Open { .. } | Status { .. } | Close => {}
+            Invite { .. } if lan_changed => {}
+            CancelInvite => state.offer = None,
+            Invite { assistant, .. } if state.active() => {
+                let assistant = assistant.clone();
                 if !hex(&assistant, 32) {
                     return Err(Error::Invalid);
                 }
                 run(
                     resident(handle)?.as_ref(),
-                    json!({"action":"models","target":{"home":home,"assistant":assistant}}),
+                    Intent::Models {
+                        target: dalapp_kernel::Target {
+                            home: home.into(),
+                            assistant: assistant.clone(),
+                        },
+                    },
                 )?;
-                let Some(ip) = listener::private_ip(req) else {
-                    return Ok(json!({"status":"no_lan"}));
+                let Some(ip) = private_ip else {
+                    return Ok(PhoneReply::failed(PhoneProblem::Offline));
                 };
                 let address = Address {
                     home: home.into(),
@@ -216,16 +270,16 @@ impl Links {
                     pin: listener::pin(&book),
                 };
                 let code = random()?;
-                result["letter"] =
-                    json!(json!({"assistant":assistant,"address":address,"code":code}).to_string());
+                letter = Some(json!(wire::GuestInvite {
+                    assistant: assistant.clone(), address, code: code.clone(),
+                }).to_string());
                 state.offer = Some(Offer {
                     assistant,
                     code,
                     until: Instant::now() + Duration::from_secs(120),
                 });
             }
-            "rights" => {
-                let id = field(req, "id")?;
+            Rights { id, .. } | Revoke { id } => {
                 let host = resident(handle)?;
                 let visitor = book.visitors.get_mut(id).ok_or(Error::Stale)?;
                 let target = dalapp_kernel::Target {
@@ -235,39 +289,46 @@ impl Links {
                 let revoke = |origin: i64| {
                     run(
                         &host,
-                        json!({"action":"revoke_forwarder","target":target,"origin":origin}),
+                        Intent::RevokeForwarder {
+                            target: target.clone(),
+                            origin,
+                        },
                     )
                 };
-                let remove = req["revoke"] == true;
+                let remove = matches!(method, Revoke { .. });
                 let mut issued = None;
-                if remove || req["send"] == false {
+                if remove || matches!(method, Rights { send: false, .. }) {
                     if let Some((origin, _)) = visitor.forward.take() {
                         revoke(origin)?;
                     }
                     if remove {
                         book.visitors.remove(id);
                     }
-                } else if req["send"] == true && visitor.forward.is_none() {
+                } else if visitor.forward.is_none() {
                     let grant = host.issue_forwarder(&target)?;
                     visitor.forward = Some((grant.id, *grant.credential.key_bytes()));
                     issued = Some(grant.id);
                 } else {
                     return Err(Error::Stale);
                 }
-                if let Err(e) = save(env, vault, &slot, &book) {
+                if save(env, vault, &slot, &book).is_err() {
+                    // Never continue serving stale permissions from the vault.
+                    state.stop();
                     if let Some(origin) = issued {
                         revoke(origin)?;
                     }
-                    return Err(e);
+                    return Ok(PhoneReply::failed(PhoneProblem::SaveAccess));
                 }
                 state.generation = state.generation.wrapping_add(1);
             }
             _ => return Err(Error::Invalid),
         }
-        result["active"] = json!(state.active());
-        result["offered"] = json!(state.offer.is_some());
-        result["visitors"] =
-            Value::Array(book.visitors.iter().map(|(id, v)| v.summary(id)).collect());
-        Ok(result)
+        Ok(PhoneReply::Hosting {
+            active: state.active(),
+            offered: state.offer.is_some(),
+            lan_changed,
+            letter,
+            visitors: book.visitors.iter().map(|(id, v)| v.summary(id)).collect(),
+        })
     }
 }

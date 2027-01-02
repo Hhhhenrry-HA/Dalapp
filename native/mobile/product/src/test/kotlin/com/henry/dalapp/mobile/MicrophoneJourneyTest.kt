@@ -7,6 +7,8 @@ import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireDraft
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.speech.AsrProvider
 import com.henry.dalapp.speech.VoiceBinding
@@ -59,10 +61,7 @@ internal class MicrophoneJourneyTest : OriginalScreenJourney() {
                     voice.save(voice.load().copy(input = AsrProvider.OPENAI, inputs = mapOf(AsrProvider.OPENAI to profile)))
                     AssistantModels(resident, UiMessages()).create(name)
                 }
-                h.command("draft") {
-                    put("address", who)
-                    putJsonObject("edit") { put("text", "原稿"); putJsonArray("files") {} }
-                }
+                h.command(Command.Draft(who, WireDraft("原稿", emptyList())))
                 screen(resident) {
                     grantAfterTap(locked = true)
                     await { has(getString(R.string.composer_retry_voice_capture)) }
@@ -77,7 +76,7 @@ internal class MicrophoneJourneyTest : OriginalScreenJourney() {
                 who
             }
             home(false).use { h ->
-                assertEquals("原稿", h.command("draft") { put("address", id) }.jsonObject.string("text"))
+                assertEquals("原稿", h.command(Command.Draft(id)).jsonObject.string("text"))
                 assertTrue(calls.isEmpty())
             }
         } finally {

@@ -1,5 +1,9 @@
 package com.henry.dalapp.network
 
+import com.henry.dalapp.contract.resident.WireDshCommand
+import com.henry.dalapp.contract.resident.WireDshRouteReply
+import com.henry.dalapp.contract.resident.WireWebGateway
+
 import android.annotation.SuppressLint
 import android.net.Uri
 import android.view.ViewGroup
@@ -17,9 +21,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.henry.dalapp.closeWebLayer
 import com.henry.dalapp.DshLaunch
 import com.henry.dalapp.DshFileDownload
 import com.henry.dalapp.R
+import com.henry.dalapp.rememberWebStyle
 import com.henry.dalapp.ui.components.DeliveredFile
 import com.henry.dalapp.ui.components.FileDeliveryDialog
 import com.henry.dalapp.mobile.*
@@ -28,7 +36,6 @@ import com.henry.dalapp.ui.screens.localDevicesAllowed
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
@@ -57,14 +64,14 @@ internal class DshWindows {
         }
     }
 
-    suspend fun display(context: android.content.Context, route: JsonObject,
+    suspend fun display(context: android.content.Context, route: WireWebGateway,
                         show: suspend (AndroidProxy.Lease?) -> Unit) {
-        val id = route.string("id")
+        val id = route.routeId
         gate.withLock {
             if (users == 0) {
                 webWindow.lock()
                 try {
-                    if (route.string("mode") != "system") {
+                    if (route is WireWebGateway.Core) {
                         val job = currentCoroutineContext().job
                         withContext(Dispatchers.IO) { outbound = AndroidProxy.acquire(context, route) { !job.isActive } }
                         applyWebRoute(outbound)
@@ -99,7 +106,13 @@ internal fun DshPage(resident: AndroidResident, launch: DshLaunch, name: String,
     val active by rememberUpdatedState(visible)
     var download by remember { mutableStateOf<Download?>(null) }
     var document by remember { mutableStateOf<WebView?>(null) }
+    val style = rememberWebStyle(root)
+    val currentStyle by rememberUpdatedState(style)
     document?.let { DshNotifications(resident, root, name, it) }
+    LaunchedEffect(style) {
+        val page = document ?: return@LaunchedEffect
+        if (DshFileDownload.trustedDocument(origin, page.url)) page.evaluateJavascript(style, null)
+    }
     LaunchedEffect(visible) { if (!visible) download = null }
     if (visible) download?.let { file ->
         FileDeliveryDialog(file.name, file.load) { download = null }
@@ -124,21 +137,20 @@ internal fun DshPage(resident: AndroidResident, launch: DshLaunch, name: String,
         error = null
         waiting = true
         try {
-            suspend fun resolve() = resident.dsh("route") {
-                put("root", root)
-                put("lan", context.localDevicesAllowed())
-            }
+            suspend fun resolve() = WireDshRouteReply.read(
+                resident.dsh(WireDshCommand.Route(root, context.localDevicesAllowed()))
+            )
             var target = resolve()
-            if (target.string("status") == "permission") {
+            if (target is WireDshRouteReply.Permission) {
                 val reply = CompletableDeferred<Boolean>()
-                permission = target.string("host") to reply
+                permission = target.host to reply
                 val granted = reply.await()
                 permission = null
                 if (!granted) { cancelPage(); return@LaunchedEffect }
                 target = resolve()
             }
-            val route = target.getValue("route").jsonObject
-            windows.display(context, route) { lease ->
+            check(target is WireDshRouteReply.Ok)
+            windows.display(context, target.route) { lease ->
                 var current: WebView? = null
                 try {
                     val page = WebView(context)
@@ -178,6 +190,7 @@ internal fun DshPage(resident: AndroidResident, launch: DshLaunch, name: String,
                                     }
                                 } else if (error == null && DshFileDownload.trustedDocument(origin, v.url)) {
                                     DshFileDownload.observeAnchors(v, origin)
+                                    v.evaluateJavascript(currentStyle, null)
                                     document = v
                                 }
                             }
@@ -278,12 +291,32 @@ internal fun DshPage(resident: AndroidResident, launch: DshLaunch, name: String,
         text = { Text(stringResource(R.string.dsh_route_replace)) },
         confirmButton = { TextButton({ closeOthers(); changedRoute = false; attempt++ }) { Text(stringResource(R.string.web_open)) } },
         dismissButton = { TextButton(cancelPage) { Text(stringResource(R.string.web_cancel)) } })
+    val scope = rememberCoroutineScope()
+    var closingLayer by remember(document) { mutableStateOf(false) }
     BackHandler {
         val page = view
+        val ime = WindowInsetsCompat.Type.ime()
+        if (page != null && ViewCompat.getRootWindowInsets(page)?.isVisible(ime) == true) {
+            ViewCompat.getWindowInsetsController(page)?.hide(ime)
+            return@BackHandler
+        }
+        if (page != null && document === page && error == null && DshFileDownload.trustedDocument(origin, page.url)) {
+            if (closingLayer) return@BackHandler
+            closingLayer = true
+            val timeout = scope.launch { delay(750); closingLayer = false }
+            page.evaluateJavascript(closeWebLayer(root)) { handled ->
+                if (timeout.isActive) {
+                    timeout.cancel()
+                    closingLayer = false
+                    if (handled == "false" && active && document === page) devices()
+                }
+            }
+            return@BackHandler
+        }
         val history = page?.copyBackForwardList()
         val previous = history?.takeIf { it.currentIndex > 0 }?.let { it.getItemAtIndex(it.currentIndex - 1) }
         if (page != null && previous != null && error == null && !previous.url.signedLogin()
-            && !previous.originalUrl.signedLogin() && allowed(previous.url.orEmpty())) page.goBack() else back()
+            && !previous.originalUrl.signedLogin() && allowed(previous.url.orEmpty())) page.goBack() else devices()
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

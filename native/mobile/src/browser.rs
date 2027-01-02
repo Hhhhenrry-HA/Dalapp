@@ -5,8 +5,12 @@ mod control;
 mod fetch;
 mod operation;
 mod profiles;
+mod protocol;
+use operation::{BrowserMode, BrowserNext, BrowserWork};
+use protocol::BrowserCommand;
 mod sites;
 use access::Access;
+use fetch::ResourceRequest;
 
 use super::{Bridge, Code};
 use dalapp_kernel::{
@@ -29,7 +33,7 @@ struct Site {
     assistant: String,
     origin: String,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct SiteClear {
     site: String,
     revision: u64,
@@ -96,7 +100,7 @@ struct Page {
     manual: bool,
     revision: u64,
     access: Option<Access>,
-    mode: String,
+    mode: BrowserMode,
     assistant: String,
     run: i64,
 }
@@ -110,7 +114,7 @@ impl Drop for Page {
 struct Pending {
     access: Option<Access>,
     operation: String,
-    payload: Value,
+    work: BrowserWork,
     claimed: bool,
     closed: bool,
     returned: bool,
@@ -125,20 +129,12 @@ impl Pending {
     }
 
     fn independent(&self) -> bool {
-        if self.payload["consent"] == true {
-            return false;
-        }
-        if self.payload["create"] == true
-            && !matches!(
-                self.payload["mode"].as_str(),
-                Some("static" | "offline" | "public")
-            )
-        {
+        if self.work.consent || (self.work.create && self.work.mode.native()) {
             return false;
         }
         matches!(
-            self.payload["tool"].as_str(),
-            Some("browser_open" | "browser_read" | "browser_capture" | "browser_evaluate")
+            self.work.tool.as_str(),
+            "browser_open" | "browser_read" | "browser_capture" | "browser_evaluate"
         )
     }
 }
@@ -230,7 +226,7 @@ impl Browser {
         desk.pages.retain(|_, page| page.assistant != who);
         desk.profiles.release(|owner, _| owner == who);
         for pending in &mut desk.pending {
-            if pending.payload["assistant"] == who {
+            if pending.work.assistant == who {
                 pending.close();
             }
         }
@@ -247,82 +243,128 @@ impl Browser {
         }
         Ok(())
     }
-    pub(super) fn command(
+    pub(super) fn exchange(
         &self,
         env: &mut JNIEnv,
         vault: &JObject,
-        request: Value,
+        raw: &[u8],
+        bytes: Option<Vec<u8>>,
+    ) -> Bridge<Vec<u8>> {
+        let request: BrowserCommand = serde_json::from_slice(raw).map_err(|_| Code::Invalid)?;
+        if let BrowserCommand::Resource {
+            window,
+            page,
+            url,
+            method,
+            main,
+            initial,
+            agent,
+        } = &request
+        {
+            let access = self.access(*window, page)?;
+            if access.download {
+                return Err(Code::Denied);
+            }
+            return access.fetch(
+                &self.1,
+                &ResourceRequest {
+                    url,
+                    method,
+                    main: *main,
+                    initial: *initial,
+                    agent: agent.as_deref(),
+                },
+            );
+        }
+        let reply = self.command(env, vault, request, bytes)?;
+        serde_json::to_vec(&reply).map_err(|_| Code::Invalid)
+    }
+
+    fn command(
+        &self,
+        env: &mut JNIEnv,
+        vault: &JObject,
+        request: BrowserCommand,
         bytes: Option<Vec<u8>>,
     ) -> Bridge<Value> {
-        let op = request["action"].as_str().ok_or(Code::Invalid)?;
-        if op == "navigation" {
-            let access = self.access(&request)?;
-            return Ok(json!(access.destination(&request, true).is_ok()));
+        use BrowserCommand::*;
+        if let Navigation { window, page, url } = &request {
+            let access = self.access(*window, page)?;
+            return Ok(json!(access.destination(url, true).is_ok()));
         }
-        let (bytes, metadata) = if op == "download" {
+        let download = if let Download {
+            window,
+            page,
+            operation,
+        } = &request
+        {
             if bytes.is_some() {
                 return Err(Code::Invalid);
             }
-            let access = self.access(&request)?;
+            let access = self.access(*window, page)?;
             if !access.download {
                 return Err(Code::Denied);
             }
-            let args = {
+            let url = {
                 let desk = self.0.0.lock().map_err(|_| Code::Storage)?;
                 let pending = desk
                     .pending
                     .iter()
                     .find(|p| {
                         p.claimed
+                            && !p.closed
                             && p.result.is_none()
-                            && request["operation"] == p.operation
-                            && request["page"] == p.payload["page"]
-                            && p.payload["download"] == true
+                            && operation == &p.operation
+                            && p.work.page == *page
+                            && p.work.download
                     })
                     .ok_or(Code::Stale)?;
-                json!({"url":pending.payload["args"]["url"],"method":"GET","main":true,"initial":true})
+                pending.work.url.clone().ok_or(Code::Invalid)?
             };
-            let (data, fields) = access.fetch_with_metadata(&self.1, &args)?;
-            (Some(data), fields)
+            let result = access
+                .fetch_with_metadata(&self.1, &ResourceRequest::download(&url))
+                .and_then(|(bytes, metadata)| {
+                    let metadata = metadata.ok_or(Code::Content)?;
+                    Ok((
+                        bytes,
+                        metadata.filename.ok_or(Code::Content)?,
+                        metadata.mime,
+                    ))
+                });
+            access.ensure_current(&self.1)?;
+            Some(result)
         } else {
-            (bytes, Value::Null)
+            None
         };
         let mut desk = self.0.0.lock().map_err(|_| Code::Storage)?;
-        if op == "retired_profiles" {
-            // Only reconcile a cold snapshot. Never touch profiles in a live
-            // chat or discard anything if the encrypted login cannot be read.
+        if let RetiredProfiles { names } = &request {
+            // Only reconcile a cold snapshot. Never touch profiles in a live chat.
             let current = &desk.login.as_ref().ok_or(Code::Storage)?.profile;
-            let names: Vec<String> =
-                serde_json::from_value(request["names"].clone()).map_err(|_| Code::Invalid)?;
             let retired: Vec<_> = names
-                .into_iter()
+                .iter()
                 .filter(|name| {
-                    desk.window.is_none() && name.starts_with(PROFILE) && name != current
+                    desk.window.is_none() && name.starts_with(PROFILE) && *name != current
                 })
                 .collect();
             return Ok(json!(retired));
         }
-        if matches!(op, "settings" | "profile_cleanup") {
+        if matches!(request, Settings | ProfileCleanup) {
             let login = desk.login.as_ref().ok_or(Code::Storage)?;
-            if op == "profile_cleanup" && login.revision == 0 && login.clearing.is_none() {
+            if matches!(request, ProfileCleanup) && login.revision == 0 && login.clearing.is_none()
+            {
                 return Ok(Value::Null);
             }
             return Ok(json!(login));
         }
-        if op == "site_scope" {
-            let input = request["input"].as_str().ok_or(Code::Invalid)?;
+        if let SiteScope { input } = &request {
             return Ok(json!(sites::scope(env, input)?));
         }
-        if matches!(op, "site_target" | "site_cleared") {
+        if let SiteTarget { profile, wipe } | SiteCleared { profile, wipe } = &request {
             let mut next = desk.login.clone().ok_or(Code::Storage)?;
-            let wipe = next.clearing.as_ref().ok_or(Code::Stale)?;
-            if request["site"] != wipe.site
-                || request["profile"] != next.profile
-                || request["revision"] != wipe.revision
-            {
+            if next.clearing.as_ref() != Some(wipe) || profile != &next.profile {
                 return Err(Code::Stale);
             }
-            if op == "site_target" {
+            if matches!(request, SiteTarget { .. }) {
                 if sites::scope(env, &wipe.site)?.as_ref() != Some(&wipe.site) {
                     return Err(Code::Stale);
                 }
@@ -333,32 +375,34 @@ impl Browser {
             desk.login = Some(next.clone());
             return Ok(json!(next));
         }
-        if matches!(op, "save_login" | "clear" | "erase" | "revoke" | "allow") {
+        if let SaveLogin { revision, .. }
+        | Clear { revision }
+        | Erase { revision, .. }
+        | Revoke { revision, .. } = &request
+        {
             let mut next = desk.login.clone().ok_or(Code::Storage)?;
-            if op != "allow" && request["revision"].as_u64() != Some(next.revision) {
+            if *revision != next.revision {
                 return Err(Code::Stale);
             }
-            let mut persist = op != "allow";
-            match op {
-                "save_login" | "clear" => {
-                    if op == "save_login" {
-                        next.enabled = request["enabled"].as_bool().ok_or(Code::Invalid)?;
+            match request {
+                SaveLogin { .. } | Clear { .. } => {
+                    if let SaveLogin { enabled, .. } = request {
+                        next.enabled = enabled;
                     }
                     next.profile = profile(env, false)?;
                     next.grants.clear();
                     next.clearing = None;
                 }
-                "revoke" => {
-                    let grant = serde_json::from_value(request["grant"].clone())
-                        .map_err(|_| Code::Invalid)?;
+                Revoke { grant, .. } => {
                     if !next.grants.remove(&grant) {
                         return Err(Code::Stale);
                     }
                 }
-                "erase" => {
-                    let input = request["input"].as_str().ok_or(Code::Invalid)?;
-                    let site = sites::scope(env, input)?.ok_or(Code::Invalid)?;
-                    if !next.enabled || next.clearing.is_some() || request["site"] != site {
+                Erase { input, site, .. } => {
+                    if !next.enabled
+                        || next.clearing.is_some()
+                        || sites::scope(env, &input)?.as_ref() != Some(&site)
+                    {
                         return Err(Code::Stale);
                     }
                     sites::forget(&mut next, &site)?;
@@ -367,63 +411,66 @@ impl Browser {
                         revision: next.revision,
                     });
                 }
-                "allow" => {
-                    desk.check(request["window"].as_u64().ok_or(Code::Invalid)?)?;
-                    let pending = desk
-                        .pending
-                        .iter()
-                        .find(|p| p.operation == request["operation"])
-                        .ok_or(Code::Stale)?;
-                    if !pending.claimed
-                        || pending.closed
-                        || pending.result.is_some()
-                        || pending.payload["consent"] != true
-                        || pending.payload["create"] != true
-                        || (request["remember"] == true && pending.payload["rememberable"] != true)
-                    {
-                        return Err(Code::Denied);
-                    }
-                    // Persist the first shared profile even for a single visit,
-                    // without turning a one-time permission into a site grant.
-                    persist = request["remember"] == true
-                        || next.revision == 0 && pending.payload["shared"] == true;
-                    if request["remember"] == true {
-                        next.grants.insert(
-                            serde_json::from_value(pending.payload["site"].clone())
-                                .map_err(|_| Code::Invalid)?,
-                        );
-                    }
-                }
                 _ => unreachable!(),
+            }
+            next.persist(env, vault)?;
+            desk.login = Some(next.clone());
+            desk.clear();
+            self.0.1.notify_all();
+            return Ok(json!(next));
+        }
+        if let Allow {
+            window,
+            operation,
+            remember,
+        } = &request
+        {
+            desk.check(*window)?;
+            let mut next = desk.login.clone().ok_or(Code::Storage)?;
+            let pending = desk
+                .pending
+                .iter()
+                .find(|p| &p.operation == operation)
+                .ok_or(Code::Stale)?;
+            if !pending.claimed
+                || pending.closed
+                || pending.result.is_some()
+                || !pending.work.consent
+                || !pending.work.create
+                || (*remember && !pending.work.rememberable)
+            {
+                return Err(Code::Denied);
+            }
+            // A one-time permission does not grant subsequent visits.
+            let persist = *remember || next.revision == 0 && pending.work.shared;
+            if *remember {
+                next.grants
+                    .insert(pending.work.site.clone().ok_or(Code::Invalid)?);
             }
             if persist {
                 next.persist(env, vault)?;
                 desk.login = Some(next.clone());
             }
-            if op == "allow" {
-                let pending = desk
-                    .pending
-                    .iter_mut()
-                    .find(|p| p.operation == request["operation"])
-                    .ok_or(Code::Stale)?;
-                pending.access.as_mut().ok_or(Code::Stale)?.allow();
-                pending.payload["consent"] = json!(false);
-            } else {
-                desk.clear();
-                self.0.1.notify_all();
-            }
+            let pending = desk
+                .pending
+                .iter_mut()
+                .find(|p| &p.operation == operation)
+                .ok_or(Code::Stale)?;
+            pending.access.as_mut().ok_or(Code::Stale)?.allow();
+            pending.work.consent = false;
             return Ok(json!(next));
         }
-        if op == "attach" {
-            let audience: Audience =
-                serde_json::from_value(request["audience"].clone()).map_err(|_| Code::Invalid)?;
+        if let Attach {
+            audience,
+            assistant,
+        } = request
+        {
             if !matches!(
                 audience,
                 Audience::Private | Audience::Group(_) | Audience::Work(_)
             ) {
                 return Err(Code::Denied);
             }
-            let assistant = request["assistant"].as_str().map(str::to_owned);
             desk.clear();
             desk.serial += 1;
             let token = desk.serial;
@@ -435,67 +482,67 @@ impl Browser {
             self.0.1.notify_all();
             return Ok(json!(token));
         }
-        let token = request["window"].as_u64().ok_or(Code::Invalid)?;
-        if op == "detach" && desk.check(token).is_err() {
-            // Another window has already taken over. Its own sweep owns any
-            // retired partitions; an old callback must not clear the new desk.
-            return Ok(json!([]));
-        }
-        desk.check(token)?;
-        if op == "detach" {
+        if let Detach { window } = request {
+            // Only the current window may retire profiles or cancel work.
+            if desk.check(window).is_err() {
+                return Ok(json!([]));
+            }
             desk.clear();
             self.0.1.notify_all();
             return Ok(json!(desk.profiles.take_retired()));
         }
-        if matches!(op, "take" | "give" | "upload" | "close_task" | "close_page") {
-            let result = desk.gesture(op, &request)?;
+        if let Gesture { window, input } = request {
+            desk.check(window)?;
+            let result = desk.gesture(&input)?;
             self.0.1.notify_all();
             return Ok(result);
         }
-        if op == "next" {
-            if let Some(revisions) = request["revisions"].as_object() {
-                for (id, value) in revisions {
-                    if let Some(page) = desk.pages.get_mut(id) {
-                        page.revision = page.revision.max(value.as_u64().ok_or(Code::Invalid)?);
-                    }
+        if let Next {
+            window,
+            revisions,
+            running,
+        } = request
+        {
+            desk.check(window)?;
+            for (id, value) in &revisions {
+                if let Some(page) = desk.pages.get_mut(id) {
+                    page.revision = page.revision.max(*value);
                 }
             }
-            if request["running"].as_array().is_some_and(|ids| {
-                ids.iter()
-                    .any(|id| !desk.pending.iter().any(|p| p.claimed && *id == p.operation))
-            }) {
-                return Ok(Value::Null);
+            if running
+                .iter()
+                .any(|id| !desk.pending.iter().any(|p| p.claimed && id == &p.operation))
+            {
+                return Ok(json!(BrowserNext::Idle));
             }
             // A claimed create can still be moving into the desk. Reconcile only
             // between groups, never against the intermediate Android tab list.
             if !desk.pending.iter().any(|n| n.claimed) {
-                let tabs = request["tabs"].as_array().ok_or(Code::Invalid)?;
-                desk.pages
-                    .retain(|id, _| tabs.iter().any(|v| v.as_str() == Some(id.as_str())));
-                let closed: Vec<_> = tabs
-                    .iter()
-                    .filter_map(Value::as_str)
+                desk.pages.retain(|id, _| revisions.contains_key(id));
+                let pages: Vec<_> = revisions
+                    .keys()
                     .filter(|id| !desk.pages.contains_key(*id))
+                    .cloned()
                     .collect();
-                if !closed.is_empty() {
-                    return Ok(json!({"closed":closed}));
+                if !pages.is_empty() {
+                    return Ok(json!(BrowserNext::Closed { pages }));
                 }
-                let retired = desk.profiles.take_retired();
-                if !retired.is_empty() {
-                    return Ok(json!({"retired":retired}));
+                let profiles = desk.profiles.take_retired();
+                if !profiles.is_empty() {
+                    return Ok(json!(BrowserNext::Retired { profiles }));
                 }
             }
             let Some(i) = desk.pending.iter().position(|p| !p.claimed && !p.closed) else {
-                return Ok(Value::Null);
+                return Ok(json!(BrowserNext::Idle));
             };
             let next = &desk.pending[i];
             if i > 0
                 && (!next.independent()
                     || desk.pending[..i]
                         .iter()
-                        .any(|p| !p.independent() || p.payload["page"] == next.payload["page"]))
+                        .any(|p| !p.independent() || p.work.page == next.work.page))
             {
-                return Ok(Value::Null);
+                return Ok(json!(BrowserNext::Idle));
             }
             let Desk {
                 pending,
@@ -504,23 +551,18 @@ impl Browser {
                 ..
             } = &mut *desk;
             let next = &mut pending[i];
-            if next.payload["rememberable"] == true {
-                let origin = next.payload["site"]["origin"]
-                    .as_str()
-                    .ok_or(Code::Invalid)?;
+            if next.work.rememberable {
+                let origin = &next.work.site.as_ref().ok_or(Code::Invalid)?.origin;
                 if sites::scope(env, origin)?.is_none() {
                     // An updated suffix list can invalidate an older grant. Do
                     // not release a native WebView under that grant.
-                    next.payload["rememberable"] = json!(false);
-                    next.payload["consent"] = json!(true);
+                    next.work.rememberable = false;
+                    next.work.consent = true;
                     next.access.as_mut().ok_or(Code::Stale)?.require_consent();
                 }
             }
-            if next.payload["create"] == true
-                && next.payload["download"] != true
-                && next.payload["shared"] != true
-            {
-                let name = profiles.for_page(env, &next.payload)?;
+            if next.work.create && !next.work.download && !next.work.shared {
+                let name = profiles.for_page(env, &next.work)?;
                 // A temporary partition can outlive a crash even if the owner
                 // never saved a login. Commit the initial empty settings before
                 // Android can create it, without recording the site or task.
@@ -530,80 +572,107 @@ impl Browser {
                     initial.persist(env, vault)?;
                     *current = initial;
                 }
-                next.payload["profile"] = json!(name);
+                next.work.profile = Some(name);
             }
             next.claimed = true;
-            return Ok(next.payload.clone());
+            return Ok(json!(BrowserNext::Work {
+                work: next.work.clone()
+            }));
         }
+        let (window, operation) = match &request {
+            Current { window, operation }
+            | Download {
+                window, operation, ..
+            }
+            | Finish {
+                window, operation, ..
+            } => (*window, operation),
+            _ => return Err(Code::Invalid),
+        };
+        desk.check(window)?;
         let Desk { pending, pages, .. } = &mut *desk;
         let pending = pending
             .iter_mut()
-            .find(|p| request["operation"] == p.operation)
+            .find(|p| &p.operation == operation)
             .ok_or(Code::Stale)?;
         if !pending.claimed || pending.closed || pending.result.is_some() {
             return Err(Code::Stale);
         }
-        let id = pending.payload["page"].as_str().ok_or(Code::Stale)?;
-        if pending.payload["create"] != true && !pages.contains_key(id) {
+        let id = pending.work.page.as_str();
+        if !pending.work.create && !pages.contains_key(id) {
             return Err(Code::Stale);
         }
-        if op == "current" {
-            return Ok(json!(true));
+        if let Some(download) = download {
+            pending
+                .access
+                .as_ref()
+                .ok_or(Code::Stale)?
+                .ensure_current(&self.1)?;
+            let receipt = pending.operation.clone();
+            match download {
+                Ok((bytes, name, mime)) => {
+                    pending.result = Some(Outcome::Download {
+                        receipt,
+                        bytes,
+                        name,
+                        mime: mime.unwrap_or_else(|| "application/octet-stream".into()),
+                    });
+                }
+                Err(Code::Stale) => return Err(Code::Stale),
+                Err(issue) => {
+                    // No URL, credentials or response body enter the assistant's
+                    // feedback. JNI returns the same error for the user-facing UI.
+                    pending.result = Some(Outcome::ToolError {
+                        receipt,
+                        detail: json!({"stage":"download", "code":issue}),
+                    });
+                    self.0.1.notify_all();
+                    return Err(issue);
+                }
+            }
+            self.0.1.notify_all();
+            return Ok(Value::Null);
         }
-        if !matches!(op, "finish" | "download") {
-            return Err(Code::Invalid);
-        }
-        if request["failed"] != true {
+        let (failed, revision, result) = match request {
+            Current { .. } => return Ok(json!(true)),
+            Finish {
+                failed,
+                revision,
+                result,
+                ..
+            } => (failed, revision, result),
+            _ => return Err(Code::Invalid),
+        };
+        if !failed {
             if pending.handoff() && !pending.returned {
                 return Err(Code::Denied);
             }
-            if let Some(revision) = request["revision"].as_u64() {
+            if let Some(revision) = revision {
                 if let Some(page) = pages.get_mut(id) {
                     page.revision = page.revision.max(revision);
                 }
-                pending.payload["finishedRevision"] = json!(revision);
+                pending.work.finished = Some(revision);
             }
         }
         let receipt = pending.operation.clone();
-        let download = pending.payload["download"] == true;
-        if download && op != "download" && request["failed"] != true {
+        if pending.work.download && !failed {
             return Err(Code::Denied);
         }
-        let capture = pending.payload["tool"] == "browser_capture" || download;
-        let limit = if download {
-            dalapp_kernel::resources::MAX_INPUT_BYTES
-        } else {
-            MAX_FILE_BYTES
-        };
-        pending.result = Some(if request["failed"] == true {
+        let capture = pending.work.tool == "browser_capture";
+        pending.result = Some(if failed {
             Outcome::Failed { receipt }
         } else if let Some(bytes) = bytes {
-            if !capture || bytes.is_empty() || bytes.len() > limit {
+            if !capture || bytes.is_empty() || bytes.len() > MAX_FILE_BYTES {
                 return Err(Code::Invalid);
             }
-            if download {
-                Outcome::Download {
-                    receipt,
-                    bytes,
-                    name: metadata["filename"]
-                        .as_str()
-                        .ok_or(Code::Content)?
-                        .to_owned(),
-                    mime: metadata["mime"]
-                        .as_str()
-                        .unwrap_or("application/octet-stream")
-                        .to_owned(),
-                }
-            } else {
-                Outcome::Bytes { receipt, bytes }
-            }
+            Outcome::Bytes { receipt, bytes }
         } else {
             if capture {
                 return Err(Code::Invalid);
             }
             Outcome::Data {
                 receipt,
-                value: request["result"].clone(),
+                value: result.unwrap_or(Value::Null),
             }
         });
         self.0.1.notify_all();
@@ -619,10 +688,7 @@ impl dalapp_kernel::resources::PublicReader for Browser {
             let access =
                 Access::public(url, network, cancel.clone()).map_err(|_| Dispatch::NotSent)?;
             access
-                .fetch(
-                    network,
-                    &json!({"url":url,"method":"GET","initial":true,"main":true}),
-                )
+                .fetch(network, &ResourceRequest::download(url))
                 .map_err(|_| Dispatch::Unknown)
         })
         .map_err(|_| Error::Content)
@@ -648,9 +714,8 @@ impl ResourceHost for Browser {
     }
     fn anonymous_page(&self, target: &Target, args: &Value) -> bool {
         self.0.0.lock().is_ok_and(|desk| {
-            let mut payload = json!({});
-            operation::site(&desk, &target.assistant, args, &mut payload, false).is_ok()
-                && matches!(payload["mode"].as_str(), Some("public" | "static"))
+            operation::site(&desk, &target.assistant, args, false)
+                .is_ok_and(|grant| !grant.mode.native())
         })
     }
     fn browser_attached(&self, target: &Target, audience: Audience) -> bool {
@@ -678,13 +743,13 @@ impl ResourceHost for Browser {
                 return Ok(Outcome::NotSent);
             }
             window = desk.window.as_ref().ok_or(Error::Denied)?.token;
-            let Ok(payload) = operation::prepare(&mut desk, view) else {
+            let Ok(work) = operation::prepare(&mut desk, view) else {
                 return Ok(Outcome::NotSent);
             };
             desk.pending.push(Pending {
-                access: Access::new(&payload, &self.1)?,
+                access: Access::new(&work, &self.1)?,
                 operation: view.operation.clone(),
-                payload,
+                work,
                 claimed: false,
                 closed: false,
                 returned: false,
@@ -704,10 +769,8 @@ impl ResourceHost for Browser {
                 .iter()
                 .position(|p| p.operation == view.operation)
                 .ok_or(Error::Stale)?;
-            let missing = desk.pending[i].payload["create"] == false
-                && desk.pending[i].payload["page"]
-                    .as_str()
-                    .is_none_or(|id| !desk.pages.contains_key(id));
+            let missing = !desk.pending[i].work.create
+                && !desk.pages.contains_key(&desk.pending[i].work.page);
             if stopped || missing || desk.pending[i].closed {
                 let n = desk.pending.remove(i);
                 // Closing a handoff terminates the request for control. It never
@@ -729,10 +792,7 @@ impl ResourceHost for Browser {
             }
             if desk.pending[i].result.is_some() {
                 let pending = desk.pending.remove(i);
-                let page = pending.payload["page"]
-                    .as_str()
-                    .ok_or(Error::Invalid)?
-                    .to_owned();
+                let page = pending.work.page.clone();
                 let result = pending.result.ok_or(Error::Stale)?;
                 if (view.call.name != "browser_open" || !matches!(&result, Outcome::Data { .. }))
                     && let Some(access) = &pending.access
@@ -746,14 +806,9 @@ impl ResourceHost for Browser {
                                 page,
                                 Page {
                                     manual: false,
-                                    revision: pending.payload["finishedRevision"]
-                                        .as_u64()
-                                        .unwrap_or(0),
+                                    revision: pending.work.finished.unwrap_or(0),
                                     access: pending.access,
-                                    mode: pending.payload["mode"]
-                                        .as_str()
-                                        .ok_or(Error::Invalid)?
-                                        .into(),
+                                    mode: pending.work.mode,
                                     assistant: view.target.assistant.clone(),
                                     run: view.run,
                                 },

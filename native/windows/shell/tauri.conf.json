@@ -8,6 +8,6 @@
   "bundle": {
     "active": false,
     "icon": ["../build/Dalapp.ico"],
-    "windows": { "wix": { "upgradeCode": "DB50B25D-3E32-48CB-9F2C-804D3FE5E960" } }
+    "windows": { "wix": { "upgradeCode": "90EFD634-E8BF-47F6-8DEF-B706F6E86235" } }
   }
 }

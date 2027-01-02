@@ -24,7 +24,8 @@ pub struct ReleaseRead {
     pub project: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReleaseIssue {
     Missing,
     Limited,
@@ -32,19 +33,6 @@ pub enum ReleaseIssue {
     Oversize,
     Malformed,
     Unavailable,
-}
-
-impl ReleaseIssue {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Limited => "limited",
-            Self::Network => "network",
-            Self::Oversize => "oversize",
-            Self::Malformed => "malformed",
-            Self::Unavailable => "unavailable",
-        }
-    }
 }
 
 pub(super) fn interrupt(db: &Connection) -> Result<()> {
@@ -145,7 +133,7 @@ fn claim(
     Ok(db.last_insert_rowid())
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ClockChange {
     Pause,
@@ -263,9 +251,9 @@ impl Home {
         let (status, value) = match out {
             Ok(tag) if valid_event(tag) => {
                 let status = match prior.as_deref() {
-                    None => "Baseline",
-                    Some(prev) if prev == tag => "Repeated",
-                    Some(_) => "Matched",
+                    None => TaskOutcome::Baseline,
+                    Some(prev) if prev == tag => TaskOutcome::Repeated,
+                    Some(_) => TaskOutcome::Matched,
                 };
                 tx.execute(
                     "UPDATE ch_plans SET baseline=? WHERE id=?",
@@ -273,12 +261,12 @@ impl Home {
                 )?;
                 (status, tag.to_owned())
             }
-            Ok(_) => ("Failed", ReleaseIssue::Malformed.code().to_owned()),
-            Err(issue) => ("Failed", issue.code().to_owned()),
+            Ok(_) => (TaskOutcome::Failed, crate::stored_name(ReleaseIssue::Malformed)?),
+            Err(issue) => (TaskOutcome::Failed, crate::stored_name(issue)?),
         };
         tx.execute(
             "UPDATE ch_clock_runs SET outcome=?,result=? WHERE id=?",
-            params![status, value, id],
+            params![crate::stored_name(status)?, value, id],
         )?;
         tx.commit()?;
         Ok(())

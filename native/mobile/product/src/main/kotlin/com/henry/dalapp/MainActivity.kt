@@ -1,5 +1,7 @@
 package com.henry.dalapp
 
+import com.henry.dalapp.contract.resident.*
+
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -34,7 +36,6 @@ import com.henry.dalapp.feature.settings.SpeechSettingsScreen
 import com.henry.dalapp.speech.AudioPage
 import com.henry.dalapp.speech.LocalAudio
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 
 class MainActivity : ComponentActivity() {
     private val app get() = application as DalappApplication
@@ -68,16 +69,14 @@ class MainActivity : ComponentActivity() {
         else setIntent(android.content.Intent(this, MainActivity::class.java))
         setContent {
             val entry = incoming.head
-            UpgradeGate(app) {
-                UpdateNotice(app.updates)
-                Dalapp(app.resident, entry = entry) { if (entry != null) incoming.finish(entry) }
-            }
+            UpdateNotice(app.updates)
+            Dalapp(app.resident, entry = entry) { if (entry != null) incoming.finish(entry) }
         }
     }
 }
 
 @Composable
-internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: PhoneEntry? = null,
+internal fun Dalapp(resident: AndroidResident, task: WireTaskLink? = null, entry: PhoneEntry? = null,
                     opened: () -> Unit = {}) = PhoneTheme(resident) { display, changeDisplay ->
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -194,7 +193,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
                 request.target == null -> chooser = request
                 else -> submit {
                     try {
-                        val destinations = resident.read { Json.decodeFromJsonElement<List<InboxRow>>(command("inbox")) }
+                        val destinations = resident.read { InboxRow.local(command(Command.Inbox)) }
                         val row = destinations.singleOrNull { it.key == request.target } ?: throw HomeFailure("missing")
                         enter(request, row, emptyList())
                     } catch (e: CancellationException) { throw e }
@@ -235,7 +234,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
             settings = resident.settings()
             if (route == Route.Me || route == Route.CompactionSettings) profiles = models.directory(null).first
             do {
-                rows = resident.read { Json.decodeFromJsonElement<List<InboxRow>>(command("inbox")) }
+                rows = resident.read { InboxRow.local(command(Command.Inbox)) }
                 failed = false
                 connecting = false
                 if (root) delay(1400)
@@ -277,7 +276,7 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
                         val editor = remember { drafts.getOrPut(chat.address) { EditorDraft(chat.address, resident, scope, route.id) } }
                         ChatScreen(
                             chat, names[route.id].orEmpty(), names, editor, { actions.viewed(route.id, it) },
-                            back, { navigate(Route.Chat(it.owner, it)) }, { navigate(Route.Contact(route.id)) },
+                            back, { navigate(Route.Chat(it.assistant, it)) }, { navigate(Route.Contact(route.id)) },
                             { navigate(Route.Presets(route.id)) }, { navigate(Route.CompactionSettings) },
                             { navigate(Route.Tasks(route.id)) }, { navigate(Route.Workspace(route.id, route)) },
                             { navigate(Route.Skills(route)) }, { navigate(Route.Speech) },
@@ -320,12 +319,8 @@ internal fun Dalapp(resident: AndroidResident, task: JsonObject? = null, entry: 
                                 submit {
                                     try {
                                         val refreshed = resident.change {
-                                            val result = command("delete_contact") {
-                                                put("target", target(row.key))
-                                                put("name", row.name)
-                                                put("history", row.history_epoch)
-                                            }.jsonObject
-                                            !result.flag("documents_revoked") || context.notifyWorkspaceRoots(revoked = true)
+                                            val result = WireContactRemoved.read(command(Command.DeleteContact(recipient(row.key), row.name, row.history_epoch)))
+                                            !result.documents_revoked || context.notifyWorkspaceRoots(revoked = true)
                                         }
                                         if (!refreshed) warn(R.string.workspace_roots_refresh_failed)
                                         drafts.values.removeAll { draft ->

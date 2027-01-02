@@ -10,6 +10,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,11 +19,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireWorkspaceNaming
+import com.henry.dalapp.contract.resident.WireWorkspaceNamePreview
+import com.henry.dalapp.contract.resident.WireEntryKey
+import com.henry.dalapp.contract.resident.WireFolderEntry
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonObject
 
 @Composable
 internal fun WorkspaceError(issue: Int, close: () -> Unit) {
@@ -40,12 +44,47 @@ internal enum class FileAction(val title: Int, val label: Int, val failure: Int)
     Move(R.string.workspace_move, R.string.workspace_move_path, R.string.workspace_move_failed)
 }
 
-internal data class FileForm(val action: FileAction, val entry: WorkspaceEntry? = null)
+internal data class FileForm(val action: FileAction, val entry: WireFolderEntry? = null)
+
+internal class CheckedName(val result: WireWorkspaceNamePreview?, val retry: (() -> Unit)?) {
+    val value get() = result?.value
+    val invalid get() = result?.invalid == true
+
+    @Composable
+    fun Feedback(moving: Boolean = false) {
+        if (retry != null) {
+            Text(stringResource(R.string.ws_name_check_failed), color = MaterialTheme.colorScheme.error)
+            TextButton(retry) { Text(stringResource(R.string.workspace_retry)) }
+        } else if (invalid) {
+            Text(stringResource(if (moving) R.string.ws_path_invalid else R.string.ws_name_invalid),
+                color = MaterialTheme.colorScheme.error)
+        }
+    }
+}
+
+// Do not leave a previous valid name enabled while the new text is being checked.
+@Composable
+internal fun WorkspaceNames.checkedName(naming: WireWorkspaceNaming, raw: String): CheckedName {
+    var result by remember(this, naming, raw) { mutableStateOf<WireWorkspaceNamePreview?>(null) }
+    var failed by remember(this, naming, raw) { mutableStateOf(false) }
+    LaunchedEffect(this, naming, raw, failed) {
+        if (failed) return@LaunchedEffect
+        kotlinx.coroutines.delay(100)
+        try {
+            result = preview(naming, raw)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    return CheckedName(result, if (failed) ({ failed = false }) else null)
+}
 
 @Composable
 internal fun WorkspaceForm(
     form: FileForm,
-    directory: JsonObject,
+    directory: WireEntryKey,
     binding: WorkspaceBinding,
     close: () -> Unit,
     saved: () -> Unit,
@@ -63,7 +102,12 @@ internal fun WorkspaceForm(
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val nameOk = name.isNotBlank() && (action == FileAction.Move || '/' !in name && '\\' !in name)
+    val naming = when (action) {
+        FileAction.File, FileAction.Folder -> WireWorkspaceNaming.Child(directory.path)
+        FileAction.Rename -> WireWorkspaceNaming.Rename(checkNotNull(form.entry).path)
+        FileAction.Move -> WireWorkspaceNaming.Move(checkNotNull(form.entry).path)
+    }
+    val checked = binding.names.checkedName(naming, name)
     AlertDialog(
         onDismissRequest = { if (!busy) close() },
         title = { Text(stringResource(action.title)) },
@@ -75,17 +119,15 @@ internal fun WorkspaceForm(
                     enabled = !busy,
                     label = { Text(stringResource(action.label)) },
                     supportingText = {
-                        when {
-                            !nameOk && name.isNotEmpty() -> Text(stringResource(R.string.ws_name_invalid))
-                            form.entry == null -> Text(stringResource(
-                                R.string.ws_create_at, directory.string("path").ifEmpty { stringResource(R.string.ws_root) }
-                            ))
-                        }
+                        if (form.entry == null) Text(stringResource(
+                            R.string.ws_create_at, directory.path.ifEmpty { stringResource(R.string.ws_root) }
+                        ))
                     },
-                    isError = failed || !nameOk && name.isNotEmpty(),
+                    isError = failed || checked.invalid,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                checked.Feedback(moving = action == FileAction.Move)
                 if (action == FileAction.File) OutlinedTextField(
                     value = body,
                     onValueChange = { body = it; failed = false },
@@ -100,16 +142,17 @@ internal fun WorkspaceForm(
         },
         confirmButton = {
             Button(
-                enabled = nameOk && !busy && (form.entry == null || name != original),
+                enabled = checked.value != null && !busy,
                 onClick = {
+                    val destination = checkNotNull(checked.value)
                     busy = true
                     scope.launch {
                         try {
                             when (action) {
-                                FileAction.File -> binding.create(directory, name, body)
-                                FileAction.Folder -> binding.folder(directory, name)
+                                FileAction.File -> binding.create(directory, destination, body)
+                                FileAction.Folder -> binding.folder(directory, destination)
                                 FileAction.Rename, FileAction.Move ->
-                                    binding.relocate(checkNotNull(form.entry), name, action == FileAction.Rename)
+                                    binding.relocate(checkNotNull(form.entry), destination, action == FileAction.Rename)
                             }
                             saved()
                         } catch (e: CancellationException) {
@@ -130,7 +173,7 @@ internal fun WorkspaceForm(
 }
 
 @Composable
-internal fun WorkspaceDelete(target: WorkspaceEntry, close: () -> Unit, pending: () -> Unit) {
+internal fun WorkspaceDelete(target: WireFolderEntry, close: () -> Unit, pending: () -> Unit) {
     AlertDialog(
         onDismissRequest = close,
         title = { Text(stringResource(R.string.ws_delete_confirm)) },

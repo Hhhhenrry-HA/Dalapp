@@ -3,11 +3,11 @@
 use super::{Resources, Workspace, access, files};
 use crate::{Error, Result, Target, unique};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DocumentAction {
     Choices,
@@ -17,6 +17,39 @@ pub enum DocumentAction {
     Stat { id: String },
     Children { id: String },
     Child { parent: String, id: String },
+}
+
+/// A folder or file another app may open through the system picker.
+#[derive(Serialize)]
+pub struct SharedDocument {
+    pub id: String,
+    pub name: String,
+    pub directory: bool,
+    pub size: u32,
+}
+
+#[derive(Serialize)]
+pub struct SharedChildren {
+    pub entries: Vec<SharedDocument>,
+    pub truncated: bool,
+}
+
+/// An assistant's own workspace the owner may expose to other apps.
+#[derive(Serialize)]
+pub struct DocumentChoice {
+    pub space: Workspace,
+    pub friend: String,
+    pub name: String,
+}
+
+/// The one workspace currently exposed. `token` names this exposure only.
+#[derive(Serialize)]
+pub struct DocumentShare {
+    pub space: Workspace,
+    pub token: String,
+    pub friend: String,
+    pub name: String,
+    pub root: SharedDocument,
 }
 
 struct Tree {
@@ -60,7 +93,7 @@ impl Resources<'_> {
         }
     }
 
-    fn document_choices(&self, db: &Connection) -> Result<Value> {
+    fn document_choices(&self, db: &Connection) -> Result<Vec<DocumentChoice>> {
         let mut stmt = db.prepare("SELECT id,name FROM active_contacts ORDER BY name,id")?;
         let mut choices = Vec::new();
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -71,17 +104,16 @@ impl Resources<'_> {
             };
             for p in access::projects(db, &target)? {
                 if p.item.owner.as_deref() == Some(target.assistant.as_str()) {
-                    let space = Workspace {
-                        target: target.clone(),
-                        project: p.item.id,
-                        revision: p.item.revision,
-                        epoch: p.epoch,
-                    };
-                    choices.push(json!({"space":space,"friend":friend,"name":p.item.name}));
+                    let choice = p.choice(&target);
+                    choices.push(DocumentChoice {
+                        space: choice.space,
+                        friend: friend.clone(),
+                        name: choice.name,
+                    });
                 }
             }
         }
-        Ok(Value::Array(choices))
+        Ok(choices)
     }
 
     fn document_state(&self) -> Result<std::sync::MutexGuard<'_, crate::home::Inner>> {
@@ -111,11 +143,11 @@ impl Resources<'_> {
         match op {
             Stat { id } => {
                 let tree = self.readable_tree(db, device)?;
-                Ok(tree.resolve(db, &id)?.describe(&tree))
+                Ok(json!(tree.resolve(db, &id)?.describe(&tree)))
             }
             Children { id } => {
                 let tree = self.readable_tree(db, device)?;
-                tree.children(db, &tree.resolve(db, &id)?)
+                Ok(json!(tree.children(db, &tree.resolve(db, &id)?)?))
             }
             Child { parent, id } => {
                 let tree = self.readable_tree(db, device)?;
@@ -131,10 +163,12 @@ impl Resources<'_> {
                                 .is_some_and(|suffix| suffix.starts_with('/')))
                 ))
             }
-            Choices => self.document_choices(db),
+            Choices => Ok(json!(self.document_choices(db)?)),
             Current => self
                 .current_tree(db, device)?
-                .map_or(Ok(Value::Null), |tree| tree.describe(db)),
+                .map(|tree| tree.describe(db))
+                .transpose()
+                .map(|share| json!(share)),
             Grant { space } => {
                 if self.current_tree(db, device)?.is_some() {
                     return Err(Error::Conflict);
@@ -145,7 +179,7 @@ impl Resources<'_> {
                 device.execute("INSERT INTO document_access(singleton,token,home,address,project,revision,epoch)
                     VALUES(1,?,?,?,?,?,?)",params![tree.token,space.target.home,space.target.assistant,
                         space.project,space.revision,space.epoch])?;
-                Ok(description)
+                Ok(json!(description))
             }
             Revoke { token } => {
                 if device.execute("DELETE FROM document_access WHERE token=?", [token])? == 0 {
@@ -201,7 +235,7 @@ impl Entry {
         })
     }
 
-    fn describe(&self, tree: &Tree) -> Value {
+    fn describe(&self, tree: &Tree) -> SharedDocument {
         let (id, name) = if self.path.is_empty() {
             (format!("{}:root", tree.token), tree.name.as_str())
         } else {
@@ -211,7 +245,12 @@ impl Entry {
                 self.path.rsplit('/').next().unwrap_or_default(),
             )
         };
-        json!({"id":id,"name":name,"directory":self.directory,"size":self.size})
+        SharedDocument {
+            id,
+            name: name.to_owned(),
+            directory: self.directory,
+            size: self.size,
+        }
     }
 }
 
@@ -225,16 +264,19 @@ impl Tree {
         }
     }
 
-    fn describe(&self, db: &Connection) -> Result<Value> {
+    fn describe(&self, db: &Connection) -> Result<DocumentShare> {
         let friend: String = db.query_row(
             "SELECT name FROM active_contacts WHERE id=?",
             [&self.space.target.assistant],
             |r| r.get(0),
         )?;
-        Ok(
-            json!({"space":self.space,"token":self.token,"friend":friend,"name":self.name,
-            "root":self.root().describe(self)}),
-        )
+        Ok(DocumentShare {
+            space: self.space.clone(),
+            token: self.token.clone(),
+            friend,
+            name: self.name.clone(),
+            root: self.root().describe(self),
+        })
     }
 
     fn resolve(&self, db: &Connection, id: &str) -> Result<Entry> {
@@ -261,7 +303,7 @@ impl Tree {
             .ok_or(Error::Missing)
     }
 
-    fn children(&self, db: &Connection, parent: &Entry) -> Result<Value> {
+    fn children(&self, db: &Connection, parent: &Entry) -> Result<SharedChildren> {
         if !parent.directory {
             return Err(Error::Missing);
         }
@@ -289,7 +331,7 @@ impl Tree {
                 entries.push(entry.describe(self));
             }
         }
-        Ok(json!({"entries":entries,"truncated":truncated}))
+        Ok(SharedChildren { entries, truncated })
     }
 
     fn read(&self, db: &Connection, id: &str, offset: u64, size: usize) -> Result<Vec<u8>> {

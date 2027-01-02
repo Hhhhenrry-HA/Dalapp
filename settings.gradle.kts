@@ -12,6 +12,11 @@ pluginManagement {
     }
 }
 
+val hostedVerification = providers.gradleProperty("verifyAndroid").orNull == "true" &&
+    providers.environmentVariable("GITHUB_ACTIONS").orNull == "true" &&
+    providers.environmentVariable("RUNNER_ENVIRONMENT").orNull == "github-hosted"
+check(gradle.startParameter.isOffline || hostedVerification) { "Use the provisioned Gradle cache in offline mode." }
+
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
@@ -21,20 +26,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "dalapp"
-include(":core:model")
-include(":core:llm")
-include(":core:runtime")
-include(":core:environment")
-include(":core:host")
-include(":server")
-include(":desktop")
-include(":core:data")
-include(":core:designsystem")
-include(":feature:chat")
-include(":feature:providers")
-include(":feature:memory")
-include(":feature:extensions")
-include(":feature:environment")
-include(":feature:settings")
-include(":dsh-client")
-include(":app")
+include(":app", ":design")
+project(":app").projectDir = file("native/mobile/product")
+project(":design").projectDir = project(":app").projectDir.resolve("design")

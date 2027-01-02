@@ -358,7 +358,7 @@ fn coding_history_window() -> Result<()> {
     metrics.timed("messages", || h.inbox(&key))?;
     let first = metrics.timed("private", || h.timeline(&key, &t, "", None, PAGE))?;
     let jobs = metrics.timed("jobs", || h.work_list(&key, &t, None, PAGE))?;
-    let thread = jobs[0].id;
+    let thread = jobs.items[0].id;
     let job = metrics.timed("work", || h.work_page(&key, &t, thread, None, PAGE))?;
     let public = metrics.timed("group", || h.group_page(&key, &group, None, "", PAGE))?;
     metrics.timed("group activity", || h.group_activity(&key, group.id))?;

@@ -1,18 +1,28 @@
 package com.henry.dalapp.mobile
 
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.WireFileImage
+import com.henry.dalapp.contract.resident.WireToolPreview
+import com.henry.dalapp.contract.resident.WireTrialDrawingHeader
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.jsonArray
 
-internal fun JsonObject.drawing(name: String, length: Long) = MessageAttachment(
-    name = name.substringAfterLast('/').substringBeforeLast('.') + "." + string("extension"),
-    mimeType = string("mime"),
+internal fun WireFileImage.drawing(name: String, length: Long) = MessageAttachment(
+    name = name.substringAfterLast('/').substringBeforeLast('.') + "." + extension,
+    mimeType = mime,
     sizeBytes = length,
     kind = AttachmentKind.IMAGE,
-    imageIssue = get("imageIssue")?.let { Json.decodeFromJsonElement<ImageDeliveryIssue>(it) },
+    imageIssue = image_issue?.let {
+        ImageDeliveryIssue(
+            requestedFormat = it.requested_format?.let(ImageFileFormat::valueOf),
+            missingTransparency = it.missing_transparency == true,
+            missingAnimation = it.missing_animation == true,
+            unavailable = it.unavailable ?: 0,
+        )
+    },
 )
 
 internal class TrialDrawing(val attachment: MessageAttachment, val file: File) {
@@ -21,7 +31,7 @@ internal class TrialDrawing(val attachment: MessageAttachment, val file: File) {
     }
 }
 
-internal suspend fun AndroidResident.trial(request: JsonObject, cache: File): List<TrialDrawing> {
+internal suspend fun AndroidResident.trial(request: WireToolPreview, cache: File): List<TrialDrawing> {
     val reply = previewTool(request)
     var pending = emptyList<TrialDrawing>()
     try {
@@ -38,10 +48,11 @@ private fun ByteArray.trialDrawings(cache: File): List<TrialDrawing> {
     val result = mutableListOf<TrialDrawing>()
     try {
         for ((i, item) in header.withIndex()) {
-            val info = item.jsonObject
-            val size = info.getValue("size").jsonPrimitive.int
+            val info = WireTrialDrawingHeader.read(item)
+            val size = info.size
             require(size in 1..wire.remaining())
-            val attachment = info.drawing("Dalapp-${i+1}", size.toLong())
+            val attachment = WireFileImage(info.mime, info.extension, info.image_issue)
+                .drawing("Dalapp-${i+1}", size.toLong())
             val file = File.createTempFile("draw-", null, cache)
             result.add(TrialDrawing(attachment.copy(localPath = file.path), file))
             file.outputStream().use { it.write(this, wire.position(), size) }

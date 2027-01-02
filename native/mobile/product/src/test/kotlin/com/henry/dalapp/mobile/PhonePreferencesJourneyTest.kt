@@ -4,6 +4,13 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.*
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireAttachment
+import com.henry.dalapp.contract.resident.WireAudience
+import com.henry.dalapp.contract.resident.WirePart
+import com.henry.dalapp.contract.resident.WireContactVoice
+import com.henry.dalapp.contract.resident.WireDraft
+import com.henry.dalapp.contract.resident.WireProfile
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.speech.*
 import com.henry.dalapp.storage.*
@@ -13,7 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
-import java.util.UUID
+import com.henry.dalapp.contract.resident.WireAttachmentInput
 
 internal class PhonePreferencesJourneyTest : OriginalScreenJourney() {
     private fun ComponentActivity.settings(entry: Int) {
@@ -44,26 +51,19 @@ internal class PhonePreferencesJourneyTest : OriginalScreenJourney() {
             screen(resident) {
                 settings(R.string.settings_delivery)
                 button(getString(R.string.delivery_enable))
-                await { h.command("reply_settings").jsonObject.flag("enabled") }
+                await { h.command(Command.ReplySettings).jsonObject.flag("enabled") }
             }
             id
         }
         home(false).use { h ->
             val resident = AndroidResident { h }
-            val key = UUID.randomUUID().toString()
+            val input = WireAttachmentInput.read(h.command(Command.PrepareAttachment("稿件.md")))
+            val key = input.id
             val prefix = "字".repeat(1500)
             h.incoming(key).writeBytes((prefix + "尾部材料".repeat(1100)).encodeToByteArray())
-            val file = h.command("inspect_attachment") {
-                put("id",key); put("name","稿件.md"); put("mime","application/octet-stream")
-            }
-            assertEquals("TEXT_DOCUMENT",file.jsonObject.string("kind"))
-            h.command("draft") {
-                put("address",who)
-                putJsonObject("edit") {
-                    put("text","对照材料")
-                    putJsonArray("files") { add(file) }
-                }
-            }
+            val file = WireAttachment.read(h.command(Command.InspectAttachment(input)))
+            assertEquals("TEXT_DOCUMENT", file.kind)
+            h.command(Command.Draft(who, WireDraft("对照材料", listOf(file))))
             respond = { upload ->
                 val messages = Json.parseToJsonElement(upload.body).jsonObject.getValue("messages").jsonArray
                 val last = messages.last().jsonObject
@@ -108,8 +108,8 @@ internal class PhonePreferencesJourneyTest : OriginalScreenJourney() {
             }
         }
         home(false).use { h ->
-            assertEquals(other, h.command("inbox").jsonArray.single().jsonObject.string("name"))
-            assertTrue(runCatching { h.command("draft") { put("address",who) } }.exceptionOrNull() is HomeFailure)
+            assertEquals(other, h.command(Command.Inbox).jsonArray.single().jsonObject.string("name"))
+            assertTrue(runCatching { h.command(Command.Draft(who)) }.exceptionOrNull() is HomeFailure)
             assertEquals(2,calls.size)
         }
     }
@@ -162,16 +162,12 @@ internal class SpeechJourneyTest : OriginalScreenJourney() {
                 val models = AssistantModels(resident, UiMessages())
                 val speaker = models.create("朗读员")
                 val second = models.create("记事员")
-                fun select(provider: String, voice: String) {
-                    val profile = h.command("profile") { put("target", h.target(speaker)) }.jsonObject
-                    h.command("set_profile") {
-                        put("target", h.target(speaker))
-                        put("profile", JsonObject(profile + ("voice" to buildJsonObject {
-                            put("provider", provider); put("voiceId", voice)
-                        })))
-                    }
+                fun select(provider: TtsProvider, voice: String) {
+                    val target = h.recipient(speaker)
+                    val profile = WireProfile.read(h.command(Command.Profile(target)))
+                    h.command(Command.SetProfile(target, profile.copy(voice = WireContactVoice(provider, voice))))
                 }
-                select("OPENAI", "coral")
+                select(TtsProvider.OPENAI, "coral")
                 suspend fun speak(id: String) {
                     val current = checkNotNull(binding.playback(id, true))
                     binding.synthesize("同一句话", current.revision, null, current.output, id, current.speaker)
@@ -201,10 +197,10 @@ internal class SpeechJourneyTest : OriginalScreenJourney() {
                 }
                 try {
                     assertTrue(began.await(10, java.util.concurrent.TimeUnit.SECONDS))
-                    select("OPENAI", "ash")
+                    select(TtsProvider.OPENAI, "ash")
                 } finally { finish.countDown() }
                 assertTrue(pending.await() is SpeechException)
-                select("FISH_AUDIO", "fish-private")
+                select(TtsProvider.FISH_AUDIO, "fish-private")
                 assertEquals(SpeechError.WRONG_VOICE, (runCatching { speak(speaker) }.exceptionOrNull() as SpeechException).error)
                 assertEquals(listOf("coral", "alloy"), voices)
                 assertTrue(runCatching { binding.save(saved.copy(voices = mapOf(saved.output to
@@ -240,7 +236,7 @@ internal class VoiceFileJourneyTest : OriginalScreenJourney() {
                 val profile = VoiceFields(baseUrl = "https://voice.invalid", apiKey = "sample", voiceId = "ash")
                 contact to voice.save(voice.load().copy(output = TtsProvider.OPENAI, voices = mapOf(TtsProvider.OPENAI to profile))).revision
             }
-            val project = h.command("project") { put("target",h.target(who)); put("name","播音") }.jsonObject.getValue("id")
+            val project = h.command(Command.Project(h.recipient(who), "播音")).jsonObject.getValue("id")
             respond = { upload ->
                 val body = Json.parseToJsonElement(upload.body).jsonObject
                 bodyStream = null
@@ -292,9 +288,9 @@ internal class VoiceFileJourneyTest : OriginalScreenJourney() {
             runBlocking {
                 val ref = TurnRef(id, resident.chat.page(id).latest!!)
                 val receipt = resident.released(ref)
-                val file = receipt.getValue("parts").jsonArray.single().jsonObject.getValue("file").jsonObject
-                assertEquals(spoken, receipt.getValue("transcripts").jsonObject.string(file.string("id")))
-                assertTrue(VoiceBinding(resident).segments("", null, id, SpeechDelivery(ref.run, receipt.getValue("audience"))).isEmpty())
+                val file = (receipt.parts.single() as WirePart.File).value
+                assertEquals(spoken, checkNotNull(receipt.transcripts)[file.id])
+                assertTrue(VoiceBinding(resident).segments("", null, id, SpeechDelivery(ref.run, receipt.audience)).isEmpty())
                 assertArrayEquals(raw, resident.fileBytes(ref,file,receipt,0))
             }
             assertEquals(1,calls.count { it.url == url })

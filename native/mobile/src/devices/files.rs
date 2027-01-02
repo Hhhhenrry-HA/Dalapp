@@ -1,8 +1,60 @@
 //! Owner-only file access. No assistant grant or executable command is created.
 mod sftp;
-use super::{Account, Editor, Settings, field, fingerprint};
+use super::{Account, Editor, Settings, fingerprint};
 use dalapp_kernel::{Error, Result};
-use serde_json::{Value, json};
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RemoteFileProblem {
+    Connection,
+    Changed,
+    Login,
+    Key,
+    NoSftp,
+    Unavailable,
+    RootMissing,
+    WriteUnsupported,
+    Invalid,
+    NotText,
+    NotRegular,
+    ReadOnly,
+    Access,
+    Large,
+    Exists,
+    Missing,
+    Conflict,
+    Unconfirmed,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RemoteFileEntry {
+    name: String,
+    path: String,
+    directory: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum RemoteFileReply {
+    Permission {
+        host: String,
+    },
+    Listing {
+        entries: Vec<RemoteFileEntry>,
+        after: Option<String>,
+        up: Option<String>,
+    },
+    Document {
+        path: String,
+        text: String,
+        nonce: u64,
+    },
+    DirectoryCreated,
+    Failed {
+        problem: RemoteFileProblem,
+    },
+}
 
 const LIMIT: usize = 128 * 1024;
 
@@ -60,12 +112,7 @@ pub(super) fn root(input: &str) -> Option<String> {
     (root.len() <= 4095).then_some(root)
 }
 
-fn expected<'a>(
-    editor: &'a Editor,
-    account: &Account,
-    path: &str,
-    nonce: &Value,
-) -> Result<&'a str> {
+fn expected<'a>(editor: &'a Editor, account: &Account, path: &str, nonce: u64) -> Result<&'a str> {
     let document = editor
         .document
         .as_ref()
@@ -73,7 +120,7 @@ fn expected<'a>(
             file.account == account.id()
                 && file.pin == account.pin
                 && file.path == path
-                && nonce.as_u64() == Some(file.nonce)
+                && nonce == file.nonce
         })
         .ok_or(Error::Stale)?;
     Ok(&document.version)
@@ -83,103 +130,112 @@ pub(super) fn request(
     settings: &Settings<'_, '_, '_>,
     editor: &mut Editor,
     account: &Account,
-    req: &Value,
-) -> Result<Value> {
-    let op = field(req, "method")?;
-    let folder = field(req, "path")?;
-    let selected;
-    let path = if matches!(op, "mkdir" | "create") {
-        let name = field(req, "name")?;
-        if !valid_name(name) {
-            return Err(Error::Invalid);
-        }
-        selected = join(folder, name);
-        selected.as_str()
-    } else {
-        folder
-    };
-    let parts = components(path, op == "list")?;
-    let mut plan = json!({"method":op});
-    match op {
-        "list" => {
-            if let Some(after) = req.get("after") {
-                let after = after
-                    .as_str()
-                    .filter(|s| valid_name(s))
-                    .ok_or(Error::Invalid)?;
-                plan["after"] = json!(after);
-            }
-        }
-        "read" | "mkdir" => (),
-        "save" | "create" => {
-            if op == "save" {
-                plan["expected"] = json!(expected(editor, account, path, &req["nonce"])?);
-            }
-            let text = field(req, "text")?;
-            if text.len() > LIMIT {
-                return Ok(json!({"status":"large"}));
-            }
-            if text.contains('\0') {
+    input: super::protocol::RemoteFileAction,
+) -> Result<RemoteFileReply> {
+    use super::protocol::RemoteFileAction::*;
+    use sftp::{Operation, Outcome};
+    let (path, operation) = match &input {
+        List { path, after } => {
+            if after.as_deref().is_some_and(|name| !valid_name(name)) {
                 return Err(Error::Invalid);
             }
-            plan["text"] = json!(text);
+            (
+                path.clone(),
+                Operation::List {
+                    after: after.as_deref().unwrap_or_default(),
+                },
+            )
         }
-        _ => return Err(Error::Invalid),
+        Read { path } => (path.clone(), Operation::Read),
+        Mkdir { path, name } => {
+            if !valid_name(name) {
+                return Err(Error::Invalid);
+            }
+            (join(path, name), Operation::Mkdir)
+        }
+        Create { path, name, text } => {
+            if !valid_name(name) {
+                return Err(Error::Invalid);
+            }
+            (
+                join(path, name),
+                Operation::Write {
+                    text,
+                    expected: None,
+                },
+            )
+        }
+        Save { path, nonce, text } => (
+            path.clone(),
+            Operation::Write {
+                text,
+                expected: Some(expected(editor, account, path, *nonce)?),
+            },
+        ),
+    };
+    let parts = components(&path, matches!(operation, Operation::List { .. }))?;
+    if let Operation::Write { text, .. } = &operation {
+        if text.len() > LIMIT {
+            return Ok(RemoteFileReply::Failed {
+                problem: RemoteFileProblem::Large,
+            });
+        }
+        if text.contains('\0') {
+            return Err(Error::Invalid);
+        }
     }
     // No transparent retries: the server may already have committed.
-    let mut reply = sftp::request(settings, account, &parts, &plan)?;
-    if reply["status"] != "ok" {
-        return Ok(reply);
-    }
-    if op == "list" {
-        let entries = reply["entries"].as_array_mut().ok_or(Error::Content)?;
-        let mut previous = req["after"].as_str().unwrap_or_default().to_owned();
-        for entry in entries.iter_mut() {
-            let name = field(entry, "name")?;
-            if !valid_name(name) || name <= previous.as_str() || !entry["directory"].is_boolean() {
+    Ok(match sftp::request(settings, account, &parts, operation)? {
+        Outcome::Failed(problem) => RemoteFileReply::Failed { problem },
+        Outcome::Listing { entries, more } => {
+            // The SFTP listing already orders, filters and bounds entries.
+            let after = if more {
+                Some(entries.last().ok_or(Error::Content)?.0.clone())
+            } else {
+                None
+            };
+            let entries = entries
+                .into_iter()
+                .map(|(name, directory)| RemoteFileEntry {
+                    path: join(&path, &name),
+                    name,
+                    directory,
+                })
+                .collect();
+            let up = (!path.is_empty()).then(|| {
+                path.rsplit_once('/')
+                    .map_or("", |(parent, _)| parent)
+                    .to_owned()
+            });
+            editor.document = None;
+            RemoteFileReply::Listing { entries, after, up }
+        }
+        Outcome::DirectoryCreated => RemoteFileReply::DirectoryCreated,
+        Outcome::Document { text, version } => {
+            if text.len() > LIMIT || text.contains('\0') {
                 return Err(Error::Content);
             }
-            previous = name.to_owned();
-            entry["path"] = json!(join(folder, &previous));
+            if version
+                .split_once(':')
+                .is_none_or(|(digest, _)| digest != fingerprint(&text))
+            {
+                return Err(Error::Unconfirmed);
+            }
+            editor.nonce += 1;
+            editor.document = Some(Opened {
+                nonce: editor.nonce,
+                account: account.id(),
+                pin: account.pin.clone(),
+                path: path.clone(),
+                version,
+            });
+            RemoteFileReply::Document {
+                path,
+                text,
+                nonce: editor.nonce,
+            }
         }
-        let empty = entries.is_empty();
-        if !reply["more"].is_boolean() || (reply["more"] == true && empty) {
-            return Err(Error::Content);
-        }
-        if reply["more"] == true {
-            reply["after"] = json!(previous);
-        }
-        if !folder.is_empty() {
-            reply["up"] = json!(folder.rsplit_once('/').map_or("", |(parent, _)| parent));
-        }
-        editor.document = None;
-        return Ok(reply);
-    }
-    if op == "mkdir" {
-        return Ok(reply);
-    }
-    let text = field(if op == "read" { &reply } else { req }, "text")?;
-    if text.len() > LIMIT || text.contains('\0') {
-        return Err(Error::Content);
-    }
-    let version = field(&reply, "version")?;
-    if version
-        .split_once(':')
-        .is_none_or(|(digest, _)| digest != fingerprint(text))
-    {
-        return Err(Error::Unconfirmed);
-    }
-    editor.nonce += 1;
-    editor.document = Some(Opened {
-        nonce: editor.nonce,
-        account: account.id(),
-        pin: account.pin.clone(),
-        path: path.to_owned(),
-        version: version.to_owned(),
-    });
-    reply["nonce"] = json!(editor.nonce);
-    reply["path"] = json!(path);
-    Ok(reply)
+    })
 }
 
 fn join(folder: &str, name: &str) -> String {
@@ -235,16 +291,13 @@ mod tests {
             }),
             ..Editor::default()
         };
-        assert_eq!(
-            expected(&editor, &account, path, &json!(9)).unwrap(),
-            "seen"
-        );
-        assert!(expected(&editor, &account, path, &json!(8)).is_err());
-        assert!(expected(&editor, &account, "other", &json!(9)).is_err());
+        assert_eq!(expected(&editor, &account, path, 9).unwrap(), "seen");
+        assert!(expected(&editor, &account, path, 8).is_err());
+        assert!(expected(&editor, &account, "other", 9).is_err());
         account.root = "/elsewhere".into();
-        assert!(expected(&editor, &account, path, &json!(9)).is_err());
+        assert!(expected(&editor, &account, path, 9).is_err());
         account.root.clear();
         account.pin = "second".into();
-        assert!(expected(&editor, &account, path, &json!(9)).is_err());
+        assert!(expected(&editor, &account, path, 9).is_err());
     }
 }

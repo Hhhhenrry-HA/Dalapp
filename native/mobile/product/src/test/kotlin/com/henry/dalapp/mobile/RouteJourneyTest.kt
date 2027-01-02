@@ -3,6 +3,8 @@ package com.henry.dalapp.mobile
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireNetworkAction as Action
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.session.UiMessages
 import kotlinx.coroutines.runBlocking
@@ -30,19 +32,13 @@ internal class RouteJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.network_add_confirm))
                 await { has(label) }
             }
-            val state = h.network(buildJsonObject { put("action", "read") })
+            val state = h.network(WireNetworkRequest(0uL, false, Action.Read))
             val node = state.getValue("nodes").jsonArray.single().jsonObject.string("id")
-            val selected = h.network(buildJsonObject {
-                put("action","select"); put("revision",state.number("revision")); put("id",node)
-            })
-            val enabled = h.network(buildJsonObject {
-                put("action","enable"); put("revision",selected.number("revision")); put("value",true)
-            })
+            val selected = h.network(WireNetworkRequest(state.number("revision").toULong(), false, Action.Select(node)))
+            val enabled = h.network(WireNetworkRequest(selected.number("revision").toULong(), false, Action.Enable(true)))
             failWrite = true
             assertThrows(NativeBinding.Failure::class.java) {
-                h.network(buildJsonObject {
-                    put("action","enable"); put("revision",enabled.number("revision")); put("value",false)
-                })
+                h.network(WireNetworkRequest(enabled.number("revision").toULong(), false, Action.Enable(false)))
             }
             failWrite = false
         }
@@ -51,10 +47,8 @@ internal class RouteJourneyTest : OriginalScreenJourney() {
             h.discover(cfg)
             val first = Json.parseToJsonElement(routes.single()!!).jsonObject
             assertEquals(address, first.getValue("config").jsonObject.string("server"))
-            val state = h.network(buildJsonObject { put("action","read") })
-            h.network(buildJsonObject {
-                put("action","domestic"); put("revision",state.number("revision")); put("value",true)
-            })
+            val state = h.network(WireNetworkRequest(0uL, false, Action.Read))
+            h.network(WireNetworkRequest(state.number("revision").toULong(), false, Action.Domestic(true)))
             // A classified destination can use only the approved DNS answers;
             // a wrong question must stop before any application request leaves.
             val target = "https://www.qq.com/v1"
@@ -76,14 +70,14 @@ internal class RouteJourneyTest : OriginalScreenJourney() {
                 .getValue("addresses").jsonArray.single().jsonPrimitive.content)
             assertEquals("direct", Json.parseToJsonElement(routes.last()!!).jsonObject.string("mode"))
             respond = { """{"data":[{"b64_json":"invalid"}]}""" }
+            fun selection() = WireChannelSelection.read(h.tools(WireToolCommand.Channels(WireKind.Image)))
+            h.tools(WireToolCommand.SelectChannel(WireChannelChange(WireKind.Image, selection(), "images", "Images")))
+            val channel = WireChannelState.read(h.tools(WireToolCommand.Channels(WireKind.Image)))
+            val profile = (checkNotNull(channel.current).config as WireToolFields.Image).profile
+            val edit = WireChannelEdit("Images", endpoint, "sample", false, emptyList(), profile = profile.copy(model = "paint"))
+            val draft = WireDrawingDraft(selection(), edit)
             assertThrows(NativeBinding.Failure::class.java) {
-                h.previewTool(buildJsonObject {
-                    put("prompt","远山")
-                    putJsonObject("config") {
-                        put("type","image"); put("endpoint",endpoint); put("credential","sample")
-                        putJsonObject("profile") { put("engine","images"); put("model","paint") }
-                    }
-                })
+                h.previewTool(WireToolPreview.Image(draft, "远山"))
             }
             assertEquals(routes.first(), routes.last())
             assertEquals(1, calls.count { it.url.endsWith("/images/generations") })
@@ -96,29 +90,26 @@ internal class RouteJourneyTest : OriginalScreenJourney() {
         val cfg = ProviderProfile(name = "清单", baseUrl = endpoint, apiKey = "sample")
         val beforeRecovery = calls.size
         home(false).use { h ->
-            val blocked = h.network(buildJsonObject { put("action", "read") })
+            val blocked = h.network(WireNetworkRequest(0uL, false, Action.Read))
             assertEquals("broken", blocked.string("status"))
             assertThrows(NativeBinding.Failure::class.java) { h.discover(cfg) }
             assertEquals(beforeRecovery, calls.size)
             resources["!network"] = saved.copyOf()
             assertThrows(NativeBinding.Failure::class.java) {
-                h.network(buildJsonObject { put("action", "reset"); put("revision", blocked.number("revision")) })
+                h.network(WireNetworkRequest(blocked.number("revision").toULong(), false, Action.Reset))
             }
             assertArrayEquals(saved, resources.getValue("!network"))
             h.discover(cfg)
             assertEquals(address, Json.parseToJsonElement(routes.last()!!).jsonObject
                 .getValue("config").jsonObject.string("server"))
 
-            val current = h.network(buildJsonObject { put("action", "read") })
-            h.network(buildJsonObject {
-                put("action", "delete")
-                put("revision", current.number("revision"))
-                put("id", current.getValue("sources").jsonArray.single().jsonObject.string("id"))
-            })
+            val current = h.network(WireNetworkRequest(0uL, false, Action.Read))
+            val source = current.getValue("sources").jsonArray.single().jsonObject.string("id")
+            h.network(WireNetworkRequest(current.number("revision").toULong(), false, Action.Delete(source)))
         }
         // Dropping the active source must keep traffic blocked across restart.
         home(false).use { h ->
-            val page = h.network(buildJsonObject { put("action", "read") })
+            val page = h.network(WireNetworkRequest(0uL, false, Action.Read))
             assertTrue(page.flag("enabled"))
             assertEquals("choose", page.string("status"))
             assertFalse(page.flag("canTest"))

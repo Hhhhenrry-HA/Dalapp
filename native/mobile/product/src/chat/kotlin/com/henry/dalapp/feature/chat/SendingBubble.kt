@@ -14,8 +14,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
-import com.henry.dalapp.storage.Delivery
-import com.henry.dalapp.storage.Letter
+import com.henry.dalapp.agent.AgentMessage
+import com.henry.dalapp.agent.MessageRole
+import com.henry.dalapp.contract.resident.WireLetter
+import com.henry.dalapp.contract.resident.WirePendingState
+import com.henry.dalapp.storage.attachment
 import com.henry.dalapp.storage.SentLetter
 
 internal fun LazyListScope.outgoingRows(
@@ -31,20 +34,25 @@ internal fun LazyListScope.outgoingRows(
     }
     tray.preview?.takeIf { tray[it.message.id] == null && it.message.id !in alreadyVisible }?.let { letter ->
         item(tray.key(letter.message.id)) {
-            SendingBubble(letter, Delivery.CHECKING, actions, {}, {})
+            SendingBubble(letter, WirePendingState.Checking, actions, {}, {})
         }
     }
 }
 
 @Composable
 private fun SendingBubble(
-    letter: Letter,
-    delivery: Delivery,
+    letter: WireLetter,
+    delivery: WirePendingState,
     actions: MessageActions,
     retry: () -> Unit,
     discard: () -> Unit,
 ) {
-    val msg = letter.message
+    val msg = remember(letter.message) {
+        with(letter.message) {
+            AgentMessage(id = id, role = MessageRole.USER, content = content,
+                attachments = attachments.map { it.attachment() }, createdAt = created_at)
+        }
+    }
     var menu by remember(msg.id) { mutableStateOf(false) }
     ConversationIdentity(
         own = true,
@@ -56,11 +64,11 @@ private fun SendingBubble(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
             when (delivery) {
-                Delivery.FAILED -> IconButton(onClick = { menu = true }) {
+                WirePendingState.Failed -> IconButton(onClick = { menu = true }) {
                     Icon(Icons.Rounded.Error, stringResource(R.string.mail_failed), tint = MaterialTheme.colorScheme.error)
                 }
 
-                Delivery.CHECKING -> {
+                WirePendingState.Checking -> {
                     val status = stringResource(if (letter.later) R.string.input_queued else R.string.mail_sending)
                     if (letter.later) Text(status, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(end = 6.dp))
                     CircularProgressIndicator(Modifier.size(15.dp).semantics { contentDescription = status }, strokeWidth = 2.dp)
@@ -72,7 +80,7 @@ private fun SendingBubble(
             }
         }
     }
-    if (menu && delivery == Delivery.FAILED) AlertDialog(
+    if (menu && delivery == WirePendingState.Failed) AlertDialog(
         onDismissRequest = { menu = false },
         title = { Text(stringResource(R.string.mail_failed)) },
         text = {

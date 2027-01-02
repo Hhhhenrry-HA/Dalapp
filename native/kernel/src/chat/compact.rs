@@ -18,6 +18,19 @@ pub struct CompactionChoice {
     pub record: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum SummaryRejection {
+    Empty,
+    NoSavings,
+    Budget,
+}
+
+impl rusqlite::types::FromSql for SummaryRejection {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        crate::stored_variant(value.as_str()?).map_err(|_| rusqlite::types::FromSqlError::InvalidType)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SummaryTarget {
     pub service: String,
@@ -449,19 +462,19 @@ impl<'a> Writer<'a> {
             for attempt in 0..2 {
                 let (op, candidate) = self.write(home, active, &request, &key)?;
                 let rejection = if candidate.trim().is_empty() {
-                    "Empty"
+                    SummaryRejection::Empty
                 } else if final_chunk {
                     let shown = marker(&candidate)?;
                     let size = context::cost(&shown)?;
                     if size > active.chosen.model.input_bytes() {
-                        "Budget"
+                        SummaryRejection::Budget
                     } else if size >= old_size {
-                        "NoSavings"
+                        SummaryRejection::NoSavings
                     } else {
                         return Ok(Some((candidate, shown)));
                     }
                 } else if candidate.len() >= n + note.as_ref().map_or(0, String::len) {
-                    "NoSavings"
+                    SummaryRejection::NoSavings
                 } else {
                     let mut next = request.clone();
                     next.messages
@@ -474,14 +487,14 @@ impl<'a> Writer<'a> {
                         accepted = Some(candidate);
                         break;
                     }
-                    "Budget"
+                    SummaryRejection::Budget
                 };
                 if attempt == 1 {
                     let state = home.state()?;
                     if state.db.execute(
                         "UPDATE chat_operations SET summary_rejection=? WHERE id=? AND run=?
                          AND summary_key=? AND outcome='confirmed'",
-                        params![rejection, op, active.run, key],
+                        params![crate::stored_name(rejection)?, op, active.run, key],
                     )? != 1
                     {
                         return Err(Error::Stale);

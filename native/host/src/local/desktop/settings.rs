@@ -7,6 +7,7 @@ use crate::{
     resources::{self, ResourceSetting, ResourceSpec},
 };
 use dalapp_kernel::{Target, resources::Kind};
+use dalapp_resident::management::settings::{ResourceRemoval, ResourceRevision, ServiceRevision};
 use std::collections::BTreeMap;
 
 pub(super) struct Settings {
@@ -15,45 +16,25 @@ pub(super) struct Settings {
 }
 
 impl Settings {
-    // The local owner and their paired phone see the exact saved script.
-    // Resolve only kernel-supplied ids, never an id from the client.
-    pub(super) fn use_case(&self, host: &Resident, grant: &Grant, data: &Value) -> Result<Value> {
-        let mut result = web::actions::use_case(host, grant, data)?;
-        if data["op"] == "approvals" {
-            for row in result.as_array_mut().ok_or(Error::Format)? {
-                let detail = &mut row["detail"];
-                let Some(command) = detail["resources"]
-                    .as_array()
-                    .and_then(|items| items.iter().find(|i| i["kind"] == "command"))
-                else {
-                    continue;
-                };
-                let saved = resources::command_info(
-                    &self.root,
-                    field(command, "id")?,
-                    command["revision"].as_i64().ok_or(Error::Format)?,
-                    field(command, "name")?,
-                );
-                match saved {
-                    Ok(info) => detail["command"] = info,
-                    Err(Error::Missing | Error::Stale) => detail["unavailable"] = json!(true),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(result)
+    pub(super) fn use_case(
+        &self,
+        host: &Resident,
+        grant: &Grant,
+        data: WebRequest,
+    ) -> Result<Value> {
+        web::actions::owner_case(host, grant, data, &self.root, false)
     }
     pub(super) fn commands(&self, host: &Resident, assistant: &str) -> Result<Value> {
         host.tool_settings(host.identity(), |res, _| {
             let mut rows = Vec::new();
             for item in res.service_items()? {
                 if item.kind == Kind::Command && item.owner.as_deref() == Some(assistant) {
-                    rows.push(resources::command_info(
+                    rows.push(json!(resources::command_info(
                         &self.root,
                         &item.id,
                         item.revision,
                         &item.name,
-                    )?);
+                    )?));
                 }
             }
             Ok(Value::Array(rows))
@@ -124,7 +105,10 @@ impl Settings {
             },
         };
         let item = resources::save_live(&self.root, host, binding, &mut self.commands.clone())?;
-        Ok(json!({"id":item.id,"revision":item.revision}))
+        Ok(json!(ResourceRevision {
+            id: item.id,
+            revision: item.revision
+        }))
     }
     pub(super) fn forget(
         &self,
@@ -142,21 +126,33 @@ impl Settings {
             &self.commands,
         )
     }
-    pub(super) fn apply(&self, host: &Resident, method: &str, mut data: Value) -> Result<Value> {
+    pub(super) fn apply(&self, host: &Resident, method: &str, data: Value) -> Result<Value> {
+        let (value, runtime) = self.apply_committed(host, method, data)?;
+        runtime?;
+        self.cleanup(host, method)?;
+        Ok(value)
+    }
+
+    pub(super) fn apply_committed(
+        &self,
+        host: &Resident,
+        method: &str,
+        mut data: Value,
+    ) -> Result<(Value, Result<()>)> {
         if !data.is_object() {
             return Err(Error::Invalid);
         }
         data["home"] = json!(host.identity());
-        let revision = |d: &Value| d["revision"].as_i64().ok_or(Error::Invalid);
-        match method {
+        let runtime = match method {
             "configure-service" => connections::publish(
                 &self.root,
                 host,
                 serde_json::from_value(data).map_err(|_| Error::Invalid)?,
             )?,
             "remove-service" => {
-                host.remove_service(host.identity(), field(&data, "service")?, revision(&data)?)?;
-                connections::cleanup(&self.root, host)?;
+                let removal: ServiceRevision =
+                    serde_json::from_value(data).map_err(|_| Error::Invalid)?;
+                host.remove_service_committed(host.identity(), &removal.service, removal.revision)?
             }
             "configure-resource" => {
                 let binding: ResourceSetting =
@@ -164,20 +160,35 @@ impl Settings {
                 if !matches!(binding.spec, ResourceSpec::Tool(_)) || binding.kind == Kind::Command {
                     return Err(Error::Denied);
                 }
-                let item =
-                    resources::save_live(&self.root, host, binding, &mut self.commands.clone())?;
-                return Ok(json!({"id":item.id,"revision":item.revision}));
+                let (item, runtime) = resources::save_live_tool(&self.root, host, binding)?;
+                return Ok((
+                    json!(ResourceRevision {
+                        id: item.id,
+                        revision: item.revision
+                    }),
+                    runtime,
+                ));
             }
-            "remove-resource" => resources::remove_live(
-                &self.root,
-                host,
-                field(&data, "id")?,
-                revision(&data)?,
-                None,
-                &self.commands,
-            )?,
+            "remove-resource" => {
+                let removal: ResourceRemoval =
+                    serde_json::from_value(data).map_err(|_| Error::Invalid)?;
+                resources::remove_live_committed(
+                    host,
+                    &removal.id,
+                    removal.revision,
+                    &self.commands,
+                )?
+            }
             _ => return Err(Error::Denied),
+        };
+        Ok((Value::Null, runtime))
+    }
+
+    pub(super) fn cleanup(&self, host: &Resident, method: &str) -> Result<()> {
+        match method {
+            "configure-service" | "remove-service" => connections::cleanup(&self.root, host),
+            "configure-resource" | "remove-resource" => resources::cleanup_live(&self.root, host),
+            _ => Err(Error::Denied),
         }
-        Ok(Value::Null)
     }
 }

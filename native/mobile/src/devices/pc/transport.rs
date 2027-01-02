@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn exchange(
+pub(super) fn deliver(
     device: &mut Device,
     frame: &Value,
     cancel: &dyn Fn() -> bool,
-) -> Result<Value> {
-    client::exchange(&mut device.address, &device.grant.home, frame, cancel)
+) -> Result<Delivery> {
+    client::deliver(&mut device.address, &device.grant.home, frame, cancel)
 }
 
 struct Forward<'a> {
@@ -62,7 +62,7 @@ pub(super) fn through(
     address: &Address,
     frame: &Value,
     cancel: &dyn Fn() -> bool,
-) -> Result<Value> {
+) -> Result<Delivery> {
     let name = ServerName::try_from(protocol::NAME).map_err(|_| Error::Invalid)?;
     let tls = ClientConnection::new(client_config(address)?, name).map_err(|_| Error::Invalid)?;
     let io = Forward {
@@ -73,9 +73,9 @@ pub(super) fn through(
     };
     let mut stream = StreamOwned::new(tls, io);
     if protocol::receive(&mut stream, 512)? != protocol::hello(&address.home) {
-        return Ok(fail("PC_IDENTITY"));
+        return Ok(Delivery::Before(fail("PC_IDENTITY")));
     }
+    if cancel() { return Err(Error::Stale); }
     stream.sock.deadline = Instant::now() + Duration::from_secs(16);
-    protocol::send(&mut stream, frame, protocol::REQUEST).map_err(|_| Error::Unconfirmed)?;
-    protocol::receive(&mut stream, protocol::RESPONSE).map_err(|_| Error::Unconfirmed)
+    client::submit(&mut stream, frame)
 }

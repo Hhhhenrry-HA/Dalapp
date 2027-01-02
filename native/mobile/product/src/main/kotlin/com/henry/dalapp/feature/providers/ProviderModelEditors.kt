@@ -41,8 +41,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.henry.dalapp.agent.DEFAULT_MODEL_CONTEXT_LENGTH
-import com.henry.dalapp.agent.DEFAULT_MODEL_MAX_OUTPUT_TOKENS
+import com.henry.dalapp.mobile.edited
+import com.henry.dalapp.mobile.modelIdentity
 import com.henry.dalapp.agent.ProviderModel
 import com.henry.dalapp.agent.ReasoningLevel
 import com.henry.dalapp.ui.components.DalappSwitchRow
@@ -174,15 +174,14 @@ internal fun ManualModelEditor(existingIds: Set<String>, onBack: () -> Unit, onA
     val addition = rememberAddition()
     var id by remember { mutableStateOf("") }
     var alias by remember { mutableStateOf("") }
-    val cleanId = id.trim()
-    val duplicate = cleanId in existingIds
+    val identity = remember(id, existingIds) { modelIdentity(id, existingIds) }
 
     ModelEditorPage(R.string.providers_add_manual, onBack, dirty = id.isNotBlank() || alias.isNotBlank(), onLeave = addition::cancel) {
-        ModelIdentityFields(id, { id = it }, alias, { alias = it }, duplicate, enabled = !addition.busy)
+        ModelIdentityFields(id, { id = it }, alias, { alias = it }, identity.duplicate, enabled = !addition.busy)
         if (addition.failed) ProviderStatus(R.string.providers_add_failed, error = true)
         Button(
-            onClick = { addition.submit { onAdd(cleanId, alias) } },
-            enabled = !addition.busy && cleanId.isNotEmpty() && !duplicate,
+            onClick = { addition.submit { onAdd(identity.model, alias) } },
+            enabled = !addition.busy && identity.valid,
             modifier = providerActionModifier,
         ) {
             Text(stringResource(R.string.providers_add_model))
@@ -197,8 +196,8 @@ internal fun ModelMetadataEditor(initial: ProviderModel, existingIds: Set<String
     var contextText by remember(initial.id) { mutableStateOf(initial.contextLength.toString()) }
     var outputText by remember(initial.id) { mutableStateOf(initial.maxOutputTokens.toString()) }
     var temperatureText by remember(initial.id) { mutableStateOf(initial.temperature?.toString().orEmpty()) }
-    val cleanId = model.modelId.trim()
-    val duplicate = cleanId in existingIds
+    val identity = remember(model.modelId, existingIds) { modelIdentity(model.modelId, existingIds) }
+    var invalid by remember(initial.id) { mutableStateOf(false) }
 
     val dirty = model != initial || contextText != initial.contextLength.toString() ||
         outputText != initial.maxOutputTokens.toString() || temperatureText != initial.temperature?.toString().orEmpty()
@@ -208,7 +207,7 @@ internal fun ModelMetadataEditor(initial: ProviderModel, existingIds: Set<String
             onIdChange = { model = model.copy(modelId = it) },
             alias = model.displayName,
             onAliasChange = { model = model.copy(displayName = it) },
-            duplicate = duplicate,
+            duplicate = identity.duplicate,
         )
         ModelNumberField(R.string.providers_context, contextText, { contextText = it.filter(Char::isDigit) })
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -248,17 +247,16 @@ internal fun ModelMetadataEditor(initial: ProviderModel, existingIds: Set<String
                 }
             }
         }
+        if (invalid) ProviderStatus(R.string.providers_save_failed, error = true)
         Button(
             onClick = {
-                onSave(model.copy(
-                    modelId = cleanId,
-                    contextLength = contextText.toIntOrNull()?.coerceAtLeast(4_096) ?: DEFAULT_MODEL_CONTEXT_LENGTH,
-                    maxOutputTokens = outputText.toIntOrNull()?.coerceAtLeast(256) ?: DEFAULT_MODEL_MAX_OUTPUT_TOKENS,
-                    temperature = temperatureText.trim().toDoubleOrNull(),
-                    reasoningLevel = if (model.supportsReasoning) model.reasoningLevel else ReasoningLevel.OFF,
-                ).withAlias(model.displayName))
+                try {
+                    onSave(model.edited(contextText, outputText, temperatureText))
+                } catch (_: IllegalStateException) {
+                    invalid = true
+                }
             },
-            enabled = cleanId.isNotEmpty() && !duplicate,
+            enabled = identity.valid,
             modifier = providerActionModifier,
         ) { Text(stringResource(R.string.providers_confirm)) }
     }
@@ -345,5 +343,3 @@ private fun ModelNumberField(label: Int, value: String, onChange: (String) -> Un
 private fun CapabilityRow(title: Int, help: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
     DalappSwitchRow(title = stringResource(title), subtitle = stringResource(help), checked = checked, onCheckedChange = onChange)
 }
-
-internal fun ProviderModel.withAlias(alias: String) = copy(displayName = alias.trim().ifEmpty { modelId })

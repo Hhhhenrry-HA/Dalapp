@@ -4,6 +4,8 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireToolCommand
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.*
 import kotlinx.coroutines.*
@@ -62,13 +64,10 @@ internal class GroupJourneyTest : OriginalScreenJourney() {
             for (id in ids) assertNull(runBlocking { resident.chat.page(id).latest })
             assertEquals(selected.map { it.modelId }.sorted(), calls.map { Json.parseToJsonElement(it.body).jsonObject.string("model") }.sorted())
             assertTrue(calls.all { it.body.contains(silent) && it.body.contains(ask) && it.body.contains(notice) })
-            h.command("groups") {
-                put("after", 0)
-                put("limit", 10)
-            }.jsonArray.single().jsonObject.number("id")
+            h.command(Command.Groups(after = 0, limit = 10)).jsonArray.single().jsonObject.number("id")
         }
         home(false).use { h ->
-            assertEquals(JsonNull, h.command("draft") { put("address", "group:$room") })
+            assertEquals(JsonNull, h.command(Command.Draft("group:$room")))
             val resident = AndroidResident { h }
             // Searching a public post must not queue it again or start a
             // private conversation, even after the process reopened.
@@ -92,23 +91,17 @@ internal class GroupJourneyTest : OriginalScreenJourney() {
                         .mapNotNull { it.config.getOrNull(SemanticsActions.OnClick)?.action }.lastOrNull()?.invoke() == true
                 }
                 await {
-                    h.command("posts") {
-                        put("room", room)
-                        put("limit", 10)
-                    }.jsonArray.all { it.jsonObject.flag("profile") }
+                    h.command(Command.Posts(room, limit = 10)).jsonArray.all { it.jsonObject.flag("profile") }
                 }
             }
         }
         home(false).use { h ->
-            val group = h.command("group") { put("room", room) }.jsonObject
+            val group = h.command(Command.Group(room)).jsonObject
             assertEquals(notice, group.string("announcement"))
-            assertEquals(draft, h.command("draft") { put("address", "group:$room") }.jsonObject.string("text"))
+            assertEquals(draft, h.command(Command.Draft("group:$room")).jsonObject.string("text"))
             assertEquals(peers.size, group.getValue("members").jsonArray.size)
             assertTrue(
-                h.command("posts") {
-                    put("room", room)
-                    put("limit", 10)
-                }.jsonArray.all { it.jsonObject.flag("profile") }
+                h.command(Command.Posts(room, limit = 10)).jsonArray.all { it.jsonObject.flag("profile") }
             )
         }
         assertEquals(peers.size, calls.size)
@@ -140,18 +133,12 @@ internal class GroupDeliveryJourneyTest : OriginalScreenJourney() {
                 id
             }
             val other = runBlocking { models.create("旁听成员") }
-            val room = h.command("create_group") {
-                put("title", title)
-                put("moderated", false)
-                putJsonArray("members") { add(h.target(id)); add(h.target(other)) }
-            }.jsonObject
-            h.command("post") {
-                put("room", room.number("id"))
-                put("revision", room.number("revision"))
-                put("request", "prior")
-                put("body", "蓝色条纹".repeat(2000))
-                putJsonArray("mentions") {}
-            }
+            val room = h.command(Command.CreateGroup(
+                title, members = listOf(h.recipient(id), h.recipient(other)), moderated = false,
+            )).jsonObject
+            h.command(Command.Post(
+                room.number("id"), room.number("revision"), "prior", "蓝色条纹".repeat(2000), emptyList(),
+            ))
             screen(resident) {
                 button(getString(R.string.home_me))
                 button(getString(R.string.assistant_drawer_settings))
@@ -166,9 +153,9 @@ internal class GroupDeliveryJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.ext_save))
                 await { has(getString(R.string.ext_authorized, 1)) }
             }
-            val saved = h.tools("list").jsonArray.single().jsonObject
+            val saved = h.tools(WireToolCommand.Inventory()).jsonArray.single().jsonObject
             assertEquals(id, saved.getValue("grant").jsonArray.single().jsonPrimitive.content)
-            Triple(room, runBlocking { resident.workspaceProjects(id).single().id }, saved.getValue("item").jsonObject.string("id"))
+            Triple(room, runBlocking { resident.workspaceProjects(id).single().space.project }, saved.getValue("item").jsonObject.string("id"))
         }
         respond = { upload ->
             val body = Json.parseToJsonElement(upload.body).jsonObject
@@ -200,7 +187,7 @@ internal class GroupDeliveryJourneyTest : OriginalScreenJourney() {
             }
         }
         val room = group.number("id")
-        fun PhoneHome.posts() = command("posts") { put("room", room); put("limit", 10) }.jsonArray.map { it.jsonObject }
+        fun PhoneHome.posts() = command(Command.Posts(room, limit = 10)).jsonArray.map { it.jsonObject }
         home(false).use { h ->
             screen(AndroidResident { h }) {
                 button(title)
@@ -239,13 +226,9 @@ internal class GroupDeliveryJourneyTest : OriginalScreenJourney() {
         home(false).use { h ->
             val post = h.posts().single { it.flag("has_parts") }
             assertTrue(post.string("body").isEmpty() && post.getValue("mentions").jsonArray.isEmpty())
-            val activity = h.command("group_activity") { put("room", room) }.jsonObject
+            val activity = h.command(Command.GroupActivity(room)).jsonObject
             assertTrue(activity.getValue("recoverable").jsonArray.isEmpty())
-            val usage = h.command("group_usage") {
-                put("room", room)
-                put("revision", group.number("revision"))
-                put("details", true)
-            }.jsonObject
+            val usage = h.command(Command.GroupUsage(room, group.number("revision"), details = true)).jsonObject
             assertEquals(1, usage.getValue("members").jsonArray.count { it.jsonObject["summary"] == JsonPrimitive(summary) })
         }
         assertEquals(count, calls.size)
@@ -279,11 +262,7 @@ internal class GroupRelayJourneyTest : OriginalScreenJourney() {
                     id
                 }
             }
-            val group = h.command("create_group") {
-                put("title", title)
-                put("moderated", false)
-                putJsonArray("members") { peers.forEach { add(h.target(it)) } }
-            }.jsonObject
+            val group = h.command(Command.CreateGroup(title, members = peers.map(h::recipient), moderated = false)).jsonObject
             val id = group.number("id")
             fun reply(text: String) = frame(buildJsonObject { put("content", text) }, "stop")
             respond = { upload ->
@@ -338,12 +317,8 @@ internal class GroupRelayJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.group_context_summary))
                 await { has(summary) }
             }
-            val group = h.command("group") { put("room", room) }.jsonObject
-            val data = h.command("group_usage") {
-                put("room", room)
-                put("revision", group.number("revision"))
-                put("details", true)
-            }.jsonObject
+            val group = h.command(Command.Group(room)).jsonObject
+            val data = h.command(Command.GroupUsage(room, group.number("revision"), details = true)).jsonObject
             assertEquals(1, data.getValue("members").jsonArray.count { it.jsonObject["summary"] == JsonPrimitive(summary) })
         }
         assertEquals(listOf(lead.modelId, lead.modelId, peer.modelId, writer.modelId),

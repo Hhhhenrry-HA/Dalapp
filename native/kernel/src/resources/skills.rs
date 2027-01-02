@@ -1,4 +1,4 @@
-//! The phone owns one library. The resource is the only copy of the name,
+//! Each home owns one library. The resource is the only copy of the name,
 //! instructions and revision; the identifier is editable display metadata.
 use super::{Kind, Resources, access};
 use crate::{Error, Grant, Result, Target};
@@ -24,7 +24,7 @@ pub struct SkillDraft {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Skill {
     pub source: SkillSource,
     #[serde(flatten)]
@@ -259,56 +259,78 @@ impl Resources<'_> {
     pub fn import_skill(&self, filename: &str, raw: &str) -> Result<SkillDraft> {
         let state = self.home.state()?;
         Grant::owner(&state.db, self.owner)?;
-        if raw.len() > MAX_SKILL_BYTES || raw.contains('\0') {
-            return Err(Error::Invalid);
-        }
-        let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
-        let stem = if stem.eq_ignore_ascii_case("skill") {
-            ""
-        } else {
-            stem
-        };
-        let text = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-        let mut draft = SkillDraft {
-            id: String::new(),
-            name: stem.into(),
-            description: String::new(),
-            body: text.trim().into(),
-            enabled: true,
-        };
-        if let Some((header, body)) = text
-            .strip_prefix("---\n")
-            .and_then(|s| s.split_once("\n---\n"))
-        {
-            for line in header.lines() {
-                let Some((key, value)) = line.split_once(':') else {
-                    continue;
-                };
-                let value = value.trim();
-                let value = if value.starts_with('"') && value.ends_with('"') {
-                    serde_json::from_str::<String>(value).unwrap_or_else(|_| value.into())
-                } else {
-                    value
-                        .strip_prefix('\'')
-                        .and_then(|v| v.strip_suffix('\''))
-                        .unwrap_or(value)
-                        .to_owned()
-                };
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "name" if !value.trim().is_empty() => draft.name = value,
-                    "description" => draft.description = value,
-                    "enabled" => draft.enabled = value.eq_ignore_ascii_case("true"),
-                    _ => (),
-                }
-            }
-            draft.body = body.trim().into();
-        } else if let Some(title) = text.lines().map(str::trim).find(|s| s.starts_with('#')) {
-            let name = title.trim_start_matches('#').trim();
-            if !name.is_empty() {
-                draft.name = name.into();
-            }
-        }
-        draft.id = suggest(&state.db, if stem.is_empty() { &draft.name } else { stem })?;
-        Ok(draft)
+        parse_markdown(&state.db, filename, raw)
     }
+}
+
+/// Only invoked when creating a product home. Reopening and restoring preserve
+/// the owner's edits, disabled skills and deletions, including an empty library.
+pub(crate) fn install_starters(db: &Connection) -> Result<()> {
+    macro_rules! starter {
+        ($name:literal) => {
+            parse_markdown(db, $name, include_str!(concat!("skills/", $name)))?
+        };
+    }
+    for draft in [
+        starter!("generate-skill.md"),
+        starter!("deploy-dsh.md"),
+        starter!("office.md"),
+    ] {
+        store(db, None, &draft)?;
+    }
+    Ok(())
+}
+
+fn parse_markdown(db: &Connection, filename: &str, raw: &str) -> Result<SkillDraft> {
+    if raw.len() > MAX_SKILL_BYTES || raw.contains('\0') {
+        return Err(Error::Invalid);
+    }
+    let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    let stem = if stem.eq_ignore_ascii_case("skill") {
+        ""
+    } else {
+        stem
+    };
+    let text = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut draft = SkillDraft {
+        id: String::new(),
+        name: stem.into(),
+        description: String::new(),
+        body: text.trim().into(),
+        enabled: true,
+    };
+    if let Some((header, body)) = text
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+    {
+        for line in header.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            let value = if value.starts_with('"') && value.ends_with('"') {
+                serde_json::from_str::<String>(value).unwrap_or_else(|_| value.into())
+            } else {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|v| v.strip_suffix('\''))
+                    .unwrap_or(value)
+                    .to_owned()
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "name" if !value.trim().is_empty() => draft.name = value,
+                "description" => draft.description = value,
+                "enabled" => draft.enabled = value.eq_ignore_ascii_case("true"),
+                _ => (),
+            }
+        }
+        draft.body = body.trim().into();
+    } else if let Some(title) = text.lines().map(str::trim).find(|s| s.starts_with('#')) {
+        let name = title.trim_start_matches('#').trim();
+        if !name.is_empty() {
+            draft.name = name.into();
+        }
+    }
+    draft.id = suggest(db, if stem.is_empty() { &draft.name } else { stem })?;
+    Ok(draft)
 }

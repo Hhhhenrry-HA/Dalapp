@@ -1,9 +1,18 @@
 package com.henry.dalapp.mobile
 
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.PROTOCOL
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireImportTarget
+import com.henry.dalapp.contract.resident.WireOutcome
+import com.henry.dalapp.contract.resident.WirePhase
+import com.henry.dalapp.contract.resident.WireRunView
+import com.henry.dalapp.contract.resident.WireReasoningEffort
 import com.henry.dalapp.storage.CompressionPreference
-import com.henry.dalapp.storage.Delivery
-import com.henry.dalapp.storage.Letter
+import com.henry.dalapp.contract.resident.WireApprovalMode
+import com.henry.dalapp.contract.resident.WireLetter
+import com.henry.dalapp.contract.resident.WirePendingState
+import com.henry.dalapp.contract.resident.WireUserMessage
 import com.henry.dalapp.storage.MailIntent
 import com.henry.dalapp.storage.PrivateChat
 import com.henry.dalapp.storage.TurnRef
@@ -37,7 +46,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
         return string("content").substringAfterLast('\n')
     }
 
-    private suspend fun PrivateChat.finished(ref: TurnRef, phase: String = "Answered") = withTimeout(10000) {
+    private suspend fun PrivateChat.finished(ref: TurnRef, phase: WirePhase = WirePhase.Answered) = withTimeout(10000) {
         val end = frames(ref).last()
         assertEquals(phase, end.phase)
         assertFalse(end.active)
@@ -46,7 +55,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
         assertNull(end.review)
     }
 
-    private suspend fun PhoneHome.ask(who: String, question: String): JsonObject {
+    private suspend fun PhoneHome.ask(who: String, question: String): WireRunView {
         val chat = AndroidResident { this }.chat
         val stamp = chat.page(who).stamp
         val request = java.util.UUID.randomUUID().toString()
@@ -55,7 +64,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
         return withTimeout(6_000) {
             chat.finished(TurnRef(who, run))
             val current = chat.status(who, run)
-            assertEquals("Answered", current.string("phase"))
+            assertEquals(WirePhase.Answered, current.phase)
             val page = chat.page(who)
             assertEquals(request, page.turns.single().lines.first().id)
             assertEquals(run, page.turns.single().version)
@@ -66,17 +75,12 @@ internal class ProviderJourneyTest : ResidentFixture() {
     }
 
     private fun PhoneHome.sampleFile(owner: String, text: String): JsonObject {
-        val project = command("project") { put("target", target(owner)); put("name", "样稿") }.jsonObject.getValue("id")
-        val choice = command("prepare_import") {
-            put("target", target(owner))
-            put("project", project)
-            put("name", "样稿.txt")
-            put("base", JsonNull)
-        }
-        val version = command("new_upload") {
-            put("choice", choice)
-            putJsonArray("bytes") { text.encodeToByteArray().forEach { add(it.toInt() and 255) } }
-        }.jsonObject.getValue("id")
+        val target = recipient(owner)
+        val project = command(Command.Project(target, "样稿")).jsonObject.string("id")
+        val choice = command(Command.PrepareImport(target, project, "样稿.txt"))
+        val version = command(Command.NewUpload(
+            WireImportTarget.read(choice), text.encodeToByteArray().map { it.toInt() and 255 },
+        )).jsonObject.getValue("id")
         return buildJsonObject { put("project", project); put("version", version) }
     }
 
@@ -138,12 +142,12 @@ internal class ProviderJourneyTest : ResidentFixture() {
             }
             val chat = bridge.chat
             val stamp = chat.page(owner).stamp
-            val envelope = Letter(AgentMessage(id = "master", role = MessageRole.USER, content = secret),
-                main.id, stamp.selection, ApprovalMode.ASK)
+            val envelope = WireLetter(WireUserMessage("master", secret, emptyList(), System.currentTimeMillis()),
+                stamp.selection, main.id, WireApprovalMode.Ask, later = false)
             val fresh = MailIntent.Send(owner, envelope)
             assertTrue(runCatching { chat.post(stamp.copy(policy = stamp.policy + 1), null, null, fresh, choices) }.exceptionOrNull() is HomeFailure)
             val failed = bridge.mail.pending(owner).single()
-            assertEquals(Delivery.FAILED, failed.state)
+            assertEquals(WirePendingState.Failed, failed.state)
             assertEquals(envelope, failed.letter)
             val wrong = MailIntent.Retry(failed.copy(revision = failed.revision + 1))
             assertTrue(runCatching { chat.post(stamp, null, null, wrong, choices) }.exceptionOrNull() is HomeFailure)
@@ -153,7 +157,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             chat.finished(TurnRef(owner, admitted))
             assertTrue(runCatching { chat.post(stamp, null, null, retry, choices) }.exceptionOrNull() is HomeFailure)
             assertEquals("汇总：$finding", chat.page(owner).turns.single().lines.last().content)
-            val job = chat.works(owner).single()
+            val job = chat.works(owner).items.single()
             val page = chat.work(owner, job.id)
             val lines = page.turns.single().lines
             assertEquals(goal, lines.first().content)
@@ -167,10 +171,10 @@ internal class ProviderJourneyTest : ResidentFixture() {
             val chat = phone.chat
             // No resending when Android lost the acknowledgement after the actual commit.
             assertTrue(phone.mail.pending(who).isEmpty())
-            val page = chat.work(who, chat.works(who).single().id)
+            val page = chat.work(who, chat.works(who).items.single().id)
             assertEquals(before, calls.size)
-            val letter = Letter(AgentMessage(id = "addition", role = MessageRole.USER, content = correction),
-                main.id, page.selection, ApprovalMode.ASK)
+            val letter = WireLetter(WireUserMessage("addition", correction, emptyList(), System.currentTimeMillis()),
+                page.selection, main.id, WireApprovalMode.Ask, later = false)
             val checking = MailIntent.Send(page.work.address, letter)
             val stamp = chat.page(who).stamp
             assertTrue(runCatching { chat.post(stamp, null, null, checking, choices) }.exceptionOrNull() is HomeFailure)
@@ -190,7 +194,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             assertEquals(goal, older.turns.single().lines.first().content)
             assertEquals(1, chat.page(who).turns.size)
             chat.remove(after.work)
-            assertTrue(chat.works(who).isEmpty())
+            assertTrue(chat.works(who).items.isEmpty())
         }
         val (folds, regular) = calls.partition { it.url.startsWith("https://fold.invalid") }
         assertTrue(folds.size > 1)
@@ -247,13 +251,13 @@ internal class ProviderJourneyTest : ResidentFixture() {
             try {
                 withTimeout(10000) { entered.await() }
                 val frame = chat.frames(ref).first()
-                val letter = Letter(AgentMessage(role = MessageRole.USER, content = next),
-                    model.id, stamp.selection, ApprovalMode.ASK, during = run.toString(), later = true)
+                val letter = WireLetter(WireUserMessage(java.util.UUID.randomUUID().toString(), next, emptyList(), System.currentTimeMillis()),
+                    stamp.selection, model.id, WireApprovalMode.Ask, during = run.toString(), later = true)
                 val mail = phone.mail
                 val queued = MailIntent.Send(id, letter)
                 assertEquals(run, chat.post(stamp, null, frame, queued, settings))
                 assertTrue(runCatching { chat.post(stamp, null, frame, queued, settings) }.exceptionOrNull() is HomeFailure)
-                assertEquals(Delivery.CHECKING, mail.pending(id).single().state)
+                assertEquals(WirePendingState.Checking, mail.pending(id).single().state)
                 assertTrue(runCatching { chat.post(stamp, null, null, queued, settings) }.exceptionOrNull() is HomeFailure)
                 chat.stop(id, run)
             } finally {
@@ -261,7 +265,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             }
             // The previous request did reach the provider. Disconnecting
             // cannot determine its charge, unlike the unsent queued letter.
-            chat.finished(ref, "Unconfirmed")
+            chat.finished(ref, WirePhase.Unconfirmed)
             id
         }
         respond = null
@@ -271,7 +275,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             val mail = phone.mail
             val failed = mail.pending(who).single()
             val stamp = chat.page(who).stamp
-            assertEquals(Delivery.FAILED, failed.state)
+            assertEquals(WirePendingState.Failed, failed.state)
             assertEquals(next, failed.letter.message.content)
             assertEquals(1, calls.size)
             val retry = MailIntent.Retry(failed)
@@ -279,12 +283,12 @@ internal class ProviderJourneyTest : ResidentFixture() {
                 assertTrue(runCatching { chat.post(stamp, null, null, retry, settings) }.exceptionOrNull() is HomeFailure)
             }
             val waiting = mail.pending(who).single()
-            assertEquals(Delivery.FAILED, waiting.state)
+            assertEquals(WirePendingState.Failed, waiting.state)
             assertEquals(next, waiting.letter.message.content)
             val previous = chat.lookup(who, "weather")
-            val operation = chat.status(who, previous).getValue("operations").jsonArray.single().jsonObject
-            assertEquals("Unknown", operation.string("outcome"))
-            chat.reconcile(who, previous, operation.string("id"), "sample weather receipt") { true }
+            val operation = chat.status(who, previous).operations.single()
+            assertEquals(WireOutcome.Unknown, operation.outcome)
+            chat.reconcile(who, previous, operation.id, "sample weather receipt") { true }
             assertEquals(1, calls.size)
             val run = chat.post(chat.page(who).stamp, null, null, MailIntent.Retry(waiting), settings)
             chat.finished(TurnRef(who, run))
@@ -339,7 +343,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             }
             h.ask(who, question)
             val chat = phone.chat
-            val worker = chat.works(who).single()
+            val worker = chat.works(who).items.single()
             assertEquals(result, chat.work(who, worker.id).turns.single().lines.last().content)
             val lines = chat.page(who).turns.single().lines
             val collected = lines.flatMap { it.toolCalls }.single { it.name == "wait_agent" }
@@ -381,7 +385,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
                 val run = chat.send(chat.page(owner).stamp, id, question, choices)
                 chat.finished(TurnRef(owner, run))
             }
-            assertEquals("收到", chat.page(owner).checkpoint?.string("text"))
+            assertEquals("收到", chat.page(owner).checkpoint?.text)
             owner
         }
         val before = calls.size
@@ -399,7 +403,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
         home(false).use { h ->
             val chat = AndroidResident { h }.chat
             val page = chat.page(who)
-            assertEquals("收到", page.checkpoint?.string("text"))
+            assertEquals("收到", page.checkpoint?.text)
             assertEquals(first, page.turns.last().lines.first().content)
             assertEquals(next, page.turns.first().lines.first().content)
             assertEquals(before, calls.size)
@@ -408,7 +412,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             chat.finished(TurnRef(who, chat.send(page.stamp, "newest", latest, off)))
             val seen = chat.page(who)
             val run = chat.compact(seen.stamp, "manual", off)
-            chat.finished(TurnRef(who, run), "Compacted")
+            chat.finished(TurnRef(who, run), WirePhase.Compacted)
             assertEquals(run, chat.compact(seen.stamp, "manual", off))
             assertEquals(before + 2, calls.size)
             val writer = calls.last()
@@ -421,8 +425,8 @@ internal class ProviderJourneyTest : ResidentFixture() {
         home(false).use { h ->
             val chat = AndroidResident { h }.chat
             val page = chat.page(who)
-            assertEquals(page.turns[1].seq, page.checkpoint?.number("through"))
-            assertEquals("Compacted", chat.status(who, chat.lookup(who, "manual")).string("phase"))
+            assertEquals(page.turns[1].seq, page.checkpoint?.through)
+            assertEquals(WirePhase.Compacted, chat.status(who, chat.lookup(who, "manual")).phase)
             assertEquals(before + 2, calls.size)
         }
     }
@@ -457,27 +461,27 @@ internal class ProviderJourneyTest : ResidentFixture() {
             val savedFirst = only.profiles.single()
             assertNull(only.activePresetId)
             assertNull(vm.uiState(a).first().activePresetId)
-            val noChat = runCatching {
-                h.command("choose_preset") {
-                    put("scope", "default")
-                    put("expected", 0)
-                    put("service", first.id)
-                    put("service_revision", 1)
-                    put("model", shared.modelId)
-                }
-            }.exceptionOrNull()
-            assertTrue(noChat is HomeFailure && noChat.code == "invalid")
+            // A normal client cannot construct this invalid command. Send a malformed
+            // copy over the same JNI session to verify rejection at the Rust boundary.
+            val select = Command.ChoosePreset(h.recipient(a), 0, first.id, 1, shared.modelId)
+            val noChat = buildJsonObject {
+                put("protocol", PROTOCOL)
+                put("home", select.target.home)
+                put("intent", JsonObject((select.wire() - "target") + ("scope" to JsonPrimitive("default"))))
+            }
+            val session = PhoneHome::class.java.declaredFields.single { it.type == ResidentSession::class.java }
+                .apply { isAccessible = true }.get(h) as ResidentSession
+            val rejected = Json.parseToJsonElement(session.exchange(noChat.toString().encodeToByteArray()).decodeToString())
+            assertEquals("invalid", rejected.jsonObject.string("error"))
+            assertFalse("ok" in rejected.jsonObject)
+            assertNull(vm.uiState(a).first().activePresetId)
             vm.selectPreset(savedFirst, shared, a, 0)
             b = models.create("小林")
             assertEquals(shared.id, vm.uiState(a).first().activePresetId)
             assertNull(vm.uiState(b).first().activePresetId)
             vm.selectPreset(savedFirst, shared, b, 0)
             val before = vm.uiState(a).first().selectionRevision
-            h.command("choose_effort") {
-                put("target", h.target(b))
-                put("expected", h.selection(b).revision)
-                put("effort", "xhigh")
-            }
+            h.command(Command.ChooseEffort(h.recipient(b), h.selection(b).revision, WireReasoningEffort.Xhigh))
             assertEquals(ReasoningLevel.AUTO, h.selection(a).effort)
             assertEquals(ReasoningLevel.XHIGH, h.selection(b).effort)
             assertEquals(before, h.selection(a).revision)
@@ -502,8 +506,8 @@ internal class ProviderJourneyTest : ResidentFixture() {
             assertTrue(failed is NativeBinding.Failure && failed.code == "storage")
             failWrite = false
             val receipt = h.ask(a, question)
-            assertEquals(second.id, receipt.string("service"))
-            assertEquals(other.modelId, receipt.string("model"))
+            assertEquals(second.id, receipt.service)
+            assertEquals(other.modelId, receipt.model)
             val sent = calls.single()
             assertEquals("https://second.invalid/v1/chat/completions", sent.url)
             assertTrue(sent.headers.contains("Bearer fixture"))
@@ -544,7 +548,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             val back = vm.uiState().first().profiles.single { it.id == second.id }
             vm.selectPreset(back, back.models.single(), a, h.selection(a).revision)
             vm.deleteProfile(back)
-            assertEquals(first.id, h.ask(b, "仅回复这条私聊").string("service"))
+            assertEquals(first.id, h.ask(b, "仅回复这条私聊").service)
             val outbound = calls.last()
             assertEquals("https://first.invalid/v1/chat/completions", outbound.url)
             // This generic provider supports up to high, not xhigh.
@@ -553,7 +557,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             val page = chat.page(b)
             val original = page.turns.single()
             val edited = chat.prepare(page.stamp, checkNotNull(original.version), "edit-on-phone", "就在上海查", CompressionPreference())
-            assertEquals("Prepared", chat.status(b, edited).string("phase"))
+            assertEquals(WirePhase.Prepared, chat.status(b, edited).phase)
             assertTrue(runCatching { resident.deletePrivateHistory(b, page.stamp.history) }.isFailure)
             assertTrue(runCatching { chat.locate(page.stamp, original.seq) }.isFailure)
             val saved = chat.page(b, search = "沪")
@@ -569,7 +573,7 @@ internal class ProviderJourneyTest : ResidentFixture() {
             val chat = resident.chat
             val saved = chat.page(b, search = "上海")
             val run = checkNotNull(saved.turns.single().version)
-            assertEquals("Interrupted", saved.turns.single().phase)
+            assertEquals(WirePhase.Interrupted, saved.turns.single().phase)
             assertTrue(runCatching { chat.start(b, run) }.isFailure)
             assertTrue(chat.page(b, search = "仅回复").turns.isEmpty())
             assertEquals(2, calls.size)

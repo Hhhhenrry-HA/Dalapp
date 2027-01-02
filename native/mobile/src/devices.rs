@@ -1,13 +1,16 @@
 //! Owner-only Android device settings. MCP requires a fresh test; a shell
 //! requires an explicit account grant. Secrets stay out of tool definitions.
+mod asset;
 pub(super) mod dsh;
 mod files;
+mod owner;
 mod pc;
 mod peers;
 mod phone_link;
+mod protocol;
+mod reply;
 mod ssh;
 mod terminal;
-pub(super) mod upgrade37;
 mod vps;
 use crate::{
     Bridge,
@@ -22,8 +25,14 @@ use dalapp_kernel::{
         ServiceEdit,
     },
 };
-use dalapp_resident::{Code, Mcp, McpExchange, mcp_sources};
+use dalapp_resident::{Code, Mcp, McpExchange, McpSource, mcp_sources};
 use jni::{JNIEnv, objects::JObject};
+pub(crate) use protocol::DeviceCommand;
+use protocol::ShellStamp;
+use reply::{
+    AccountReply, AccountRow, CallOutcome, DeviceOverview, DeviceService, Endpoint, InstalledPlan,
+    McpCall, McpInstallProblem, McpInstallReply, McpManageReply, SshOutcome, TerminalOpenReply,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ssh::Pipe;
@@ -72,13 +81,10 @@ pub(super) fn reset_grants(resources: &Resources<'_>, items: &[Item]) -> Result<
 
 // The profile key identifies a saved login even when several keys share the
 // same endpoint. The number only disambiguates its human-readable scope.
-// Keep the first scope unchanged so 39 grants, terminals and routes still bind.
 #[derive(Clone, Serialize, Deserialize)]
 struct Profile {
     key: String,
     number: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    handover: Option<upgrade37::Roster>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -163,21 +169,12 @@ impl Account {
     fn profile_key(&self) -> Option<&str> {
         self.profile.as_ref().map(|p| p.key.as_str())
     }
-    fn assign_profile(
-        &mut self,
-        accounts: &Accounts,
-        previous: Option<&str>,
-        origin: Option<String>,
-    ) -> Result<()> {
+    fn assign_profile(&mut self, accounts: &Accounts, previous: Option<&str>) -> Result<()> {
         self.profile = match previous {
             Some(id) => accounts.get(id).ok_or(Error::Stale)?.profile.clone(),
             None => Some(Profile {
-                key: match origin {
-                    Some(id) => id,
-                    None => peers::id()?,
-                },
+                key: peers::id()?,
                 number: 1,
-                handover: None,
             }),
         };
         let id = self.id();
@@ -195,7 +192,6 @@ impl Account {
                     self.profile = Some(Profile {
                         key: peers::id()?,
                         number,
-                        handover: None,
                     })
                 }
             }
@@ -209,16 +205,30 @@ impl Account {
                     .profile_key()
                     .is_some_and(|key| plan["profile"] == fingerprint(key)))
     }
-    fn public(&self) -> Value {
-        json!({"id":self.id(),"name":self.name,"ready":self.verified(&self.id()),"stored":self.has_secret(),"pin":self.pin,"host":self.host,"port":self.port,"user":self.user})
-    }
-    fn destination(&self) -> Value {
-        let mut row = self.public();
-        row["server"] = json!(self.management.as_ref().map(|grant| &grant.home));
-        if let Some(roster) = self.profile.as_ref().and_then(|p| p.handover.as_ref()) {
-            row["handover"] = json!(roster.people);
+    fn endpoint(&self) -> Endpoint {
+        let id = self.id();
+        Endpoint {
+            ready: self.verified(&id),
+            id,
+            name: self.name.clone(),
+            stored: self.has_secret(),
+            pin: self.pin.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
         }
-        row
+    }
+    /// `None` unless the login holds a paired management grant.
+    fn destination(&self) -> Option<reply::ServerRow> {
+        let server = self.management.as_ref().filter(|g| !g.home.is_empty())?;
+        Some(reply::ServerRow {
+            endpoint: self.endpoint(),
+            server: server.home.clone(),
+            member_login: self.member_login(),
+        })
+    }
+    fn member_login(&self) -> bool {
+        self.user != "root"
     }
     fn has_secret(&self) -> bool {
         !self.key.is_empty() || !self.password.is_empty()
@@ -266,6 +276,8 @@ struct Editor {
     shell_epoch: u64,
     probe: Option<Account>,
     editing: Option<String>,
+    /// Decided by the last probe; a login may only reuse what it confirmed.
+    reuse: bool,
     plan: Option<Value>,
     document: Option<files::Opened>,
 }
@@ -282,7 +294,7 @@ struct State {
     terminal: Mutex<Option<terminal::Terminal>>,
     active: RwLock<BTreeMap<String, Arc<Active>>>,
     shells: RwLock<BTreeMap<String, (Item, Account)>>,
-    log: Mutex<BTreeMap<String, Vec<Value>>>,
+    log: Mutex<BTreeMap<String, Vec<McpCall>>>,
     notifications: Mutex<BTreeMap<String, dsh::Watch>>,
 }
 impl Devices {
@@ -398,12 +410,20 @@ impl ResourceHost for Devices {
     fn known_mcp(&self, item: &Item) -> Result<Option<McpCost>> {
         Ok(self.lookup(item).map(|active| active.cost))
     }
-    fn mcp_destination(&self, item: &Item) -> Option<Value> {
-        let current = self.lookup(item)?;
+    fn mcp_destination(
+        &self,
+        item: &Item,
+    ) -> Result<Option<dalapp_kernel::resources::ReviewedDevice>> {
+        let Some(current) = self.lookup(item) else {
+            return Ok(None);
+        };
         let plan = &current.plan;
-        Some(
-            json!({"account":current.account.id(),"package":plan["package"],"version":plan["version"],"entry":plan["entry"]}),
-        )
+        Ok(Some(dalapp_kernel::resources::ReviewedDevice {
+            account: current.account.id(),
+            package: field(plan, "package")?.to_owned(),
+            version: field(plan, "version")?.to_owned(),
+            entry: field(plan, "entry")?.to_owned(),
+        }))
     }
     fn discover(&self, item: &Item, cancel: &dyn Fn() -> bool) -> Result<Vec<McpTool>> {
         if cancel() {
@@ -429,29 +449,44 @@ impl ResourceHost for Devices {
         };
         let cancel = || control.cancelled() || !self.available(item);
         let result = match Pipe::open(&self.0.network, &active.account, &active.plan, &cancel) {
-            Ok((pipe, status)) if status["status"] == "ok" && !cancel() => {
+            Ok((Some(pipe), status)) if status["status"] == "ok" && !cancel() => {
                 client(pipe).invoke_checked(operation, item, request, control, Some(tool))
             }
             _ => Ok(Outcome::NotSent),
         };
         let outcome = match &result {
-            Ok(Outcome::Data { .. }) => "ok",
-            Ok(Outcome::NotSent) => "unsent",
-            Ok(_) => "failed",
-            Err(_) => "unknown",
+            Ok(Outcome::Data { .. }) => CallOutcome::Ok,
+            Ok(Outcome::NotSent) => CallOutcome::Unsent,
+            Ok(_) => CallOutcome::Failed,
+            Err(_) => CallOutcome::Unknown,
         };
         let mut log = self.0.log.lock().unwrap_or_else(|e| e.into_inner());
         let lines = log.entry(item.id.clone()).or_default();
         if lines.len() >= 64 {
             lines.remove(0);
         }
-        lines.push(json!({"tool":tool.name,"outcome":outcome}));
+        lines.push(McpCall {
+            tool: tool.name.clone(),
+            outcome,
+        });
         result
     }
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key].as_str().ok_or(Error::Invalid)
+}
+
+/// The part of a stored installation record the owner's page shows.
+fn installed_plan(plan: &Value) -> Result<InstalledPlan> {
+    Ok(InstalledPlan {
+        account: field(plan, "account")?.to_owned(),
+        package: field(plan, "package")?.to_owned(),
+        version: field(plan, "version")?.to_owned(),
+        entry: field(plan, "entry")?.to_owned(),
+        arguments: serde_json::from_value(plan["arguments"].clone()).map_err(|_| Error::Invalid)?,
+        pin: field(plan, "pin")?.to_owned(),
+    })
 }
 fn local<T>(handle: i64, home: &str, apply: impl FnOnce(&Resources<'_>) -> Result<T>) -> Result<T> {
     let slot = crate::slot().map_err(|_| Error::Storage)?;
@@ -479,11 +514,65 @@ fn shell_login<'a>(home: &str, accounts: &'a Accounts, item: &Item) -> Option<&'
         .filter(|account| account.verified(&item.name) && account.matches_shell(home, item))
 }
 
-fn local_permission(host: &str) -> Option<Value> {
+/// The saved login that an edit keeps: same endpoint and user, and no other host key.
+fn same_login<'a>(previous: Option<&'a Account>, account: &Account) -> Option<&'a Account> {
+    previous.filter(|a| {
+        a.login_id() == account.login_id() && (a.pin.is_empty() || a.pin == account.pin)
+    })
+}
+
+fn permission_host(host: &str) -> Option<String> {
     let name = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     (name.parse().is_ok_and(crate::network::dns::lan)
         || name.to_ascii_lowercase().ends_with(".local"))
-    .then(|| json!({"status":"permission","host":name}))
+    .then(|| name.to_owned())
+}
+
+fn local_permission(host: &str) -> Option<Value> {
+    permission_host(host).map(|host| json!(AccountReply::Permission { host }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PackageOk {
+    Ok,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PackageReply {
+    Accepted { status: PackageOk },
+    Refused { status: McpInstallProblem },
+}
+
+#[derive(Deserialize)]
+struct PackageInspection {
+    version: String,
+    node: String,
+    npm: String,
+    engine: String,
+    entries: Vec<String>,
+    integrity: String,
+}
+
+fn package_problem(raw: &Value) -> Result<Option<McpInstallProblem>> {
+    // Bootstrap refuses before receiving a package request. Do not decode its
+    // envelope as the helper's flat `status` and lose the reason in `Failed`.
+    if raw["status"] == "error" {
+        return Ok(Some(match raw["code"].as_str() {
+            Some("PACKAGE") => McpInstallProblem::Package,
+            Some("PLATFORM") => McpInstallProblem::Platform,
+            Some("UPLOAD") => McpInstallProblem::Upload,
+            Some("EXEC") => McpInstallProblem::Exec,
+            _ => return Err(Error::Content),
+        }));
+    }
+    match PackageReply::deserialize(raw).map_err(|_| Error::Content)? {
+        PackageReply::Accepted {
+            status: PackageOk::Ok,
+        } => Ok(None),
+        PackageReply::Refused { status: problem } => Ok(Some(problem)),
+    }
 }
 
 fn installed_account<'a>(accounts: &'a Accounts, plan: &Value) -> Option<&'a Account> {
@@ -492,12 +581,27 @@ fn installed_account<'a>(accounts: &'a Accounts, plan: &Value) -> Option<&'a Acc
         .filter(|a| plan["pin"] == a.pin && a.matches_plan(plan) && a.verified(&a.id()))
 }
 
+// runInterruptible interrupts the thread that entered JNI. Poll that same
+// thread during connection setup, frame transfers and receipt reads.
+fn interrupted(vm: &jni::JavaVM, vault: &JObject) -> bool {
+    vm.attach_current_thread().ok().and_then(|mut env| {
+        env.call_method(vault, "cancelled", "()Z", &[]).and_then(|v| v.z()).ok()
+    }).unwrap_or(true)
+}
+
 fn save(env: &mut JNIEnv, vault: &JObject, key: &str, data: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(data).map_err(|_| Error::Storage)?;
     if bytes.len() > 1 << 20 {
         return Err(Error::Budget);
     }
-    stage(env, vault, key, &bytes)
+    if let Err(error) = stage(env, vault, key, &bytes) {
+        // Android can fail while verifying an already replaced AtomicFile.
+        // Accept only the exact durable value; never issue the write again.
+        if load_bytes(env, vault, key)?.as_deref() != Some(bytes.as_slice()) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn installation(env: &mut JNIEnv, vault: &JObject, id: &str) -> Result<Value> {
@@ -514,7 +618,9 @@ pub(super) fn request(
     handle: i64,
     home: &str,
     vault: &JObject,
-    req: &Value,
+    command: DeviceCommand,
+    lan: bool,
+    manifest: Option<&str>,
 ) -> Bridge<Value> {
     let devices = {
         let slot = crate::slot()?;
@@ -523,25 +629,50 @@ pub(super) fn request(
         }
         slot.devices.clone().ok_or(Code::Denied)?
     };
-    if req["op"] == "phone_link" {
-        return devices
-            .0
-            .phones
-            .command(env, handle, home, vault, req)
+    if let DeviceCommand::PhoneLink { input } = command {
+        return Ok(devices.0.phones.command(env, handle, home, vault, input, lan));
+    }
+    if let DeviceCommand::Terminal { visit, input } = command {
+        return terminal::exchange(&devices, &visit, input)
+            .map(|reply| json!(reply))
             .map_err(Code::from);
     }
-    if req["op"] == "terminal" {
-        return terminal::exchange(&devices, req).map_err(Code::from);
-    }
-    if req["op"] == "friends" {
+    if let DeviceCommand::Friends { input } = command {
         let _guard = devices.0.letters.lock().map_err(|_| Code::Storage)?;
         let accounts = load_accounts(env, vault, &accounts_key(home)).map_err(Code::from)?;
-        return peers::letters::local(env, vault, &accounts, req).map_err(Code::from);
+        return peers::letters::local(env, vault, &accounts, input).map_err(Code::from);
     }
-    let mut editor = devices.0.editor.try_lock().map_err(|_| Code::Busy)?;
+    if let DeviceCommand::Collaborate { data: op @ peers::contract::PeerOperation::RoomPlan { .. }, .. } = command {
+        let key = accounts_key(home);
+        let accounts = load_accounts(env, vault, &key).map_err(Code::from)?;
+        let mut snapshot = Settings { env, handle, home, vault, accounts, key, devices: &devices };
+        return peers::preview(&mut snapshot, op).map_err(Code::from);
+    }
+    let terminal_open = matches!(
+        command,
+        DeviceCommand::LocalTerminal { .. } | DeviceCommand::TerminalOpen { .. }
+    );
+    let mut editor = match devices.0.editor.try_lock() {
+        Ok(editor) => editor,
+        Err(_) if terminal_open => {
+            return Ok(json!(
+                if matches!(command, DeviceCommand::LocalTerminal { .. }) {
+                    TerminalOpenReply::LocalBusy
+                } else {
+                    TerminalOpenReply::Busy
+                }
+            ));
+        }
+        Err(_) if matches!(command, DeviceCommand::Host { .. } | DeviceCommand::Computer { .. } | DeviceCommand::Collaborate { .. }) => {
+            return owner::response(Err(Error::Busy), None, owner::ReplyContext::General).map_err(Code::from);
+        }
+        Err(_) => return Err(Code::Busy),
+    };
     #[cfg(any(target_os = "android", target_os = "linux"))]
-    if req["op"] == "terminal_open" && req["assistant"].is_string() {
-        return terminal::phone(&devices, handle, home, req).map_err(Code::from);
+    if let DeviceCommand::LocalTerminal { visit, assistant } = command {
+        return terminal::phone(&devices, handle, home, &visit, assistant)
+            .map(|reply| json!(reply))
+            .map_err(Code::from);
     }
     let key = accounts_key(home);
     let accounts = load_accounts(env, vault, &key).map_err(Code::from)?;
@@ -554,7 +685,7 @@ pub(super) fn request(
         key,
         devices: &devices,
     }
-    .command(&mut editor, req)
+    .command(&mut editor, command, lan, manifest)
     .map_err(Code::from)
 }
 
@@ -572,15 +703,23 @@ impl Settings<'_, '_, '_> {
     fn send(&self, account: &Account, value: &Value) -> Result<Value> {
         Pipe::open(&self.devices.0.network, account, value, &|| false).map(|(_, reply)| reply)
     }
-    fn targets(&self, req: &Value) -> Result<Vec<Target>> {
-        Ok(serde_json::from_value::<Vec<String>>(req["grant"].clone())
-            .map_err(|_| Error::Invalid)?
-            .into_iter()
+    fn account(&self, id: &str, pin: &str) -> Result<&Account> {
+        Self::verified_account(&self.accounts, id, pin)
+    }
+    fn verified_account<'a>(accounts: &'a Accounts, id: &str, pin: &str) -> Result<&'a Account> {
+        accounts
+            .get(id)
+            .filter(|a| a.pin == pin && a.verified(id))
+            .ok_or(Error::Stale)
+    }
+    fn targets(&self, grant: &[String]) -> Vec<Target> {
+        grant
+            .iter()
             .map(|assistant| Target {
                 home: self.home.to_owned(),
-                assistant,
+                assistant: assistant.clone(),
             })
-            .collect())
+            .collect()
     }
     fn shell_state<'i>(
         &self,
@@ -588,7 +727,7 @@ impl Settings<'_, '_, '_> {
         items: &'i [Item],
         account: &Account,
         epoch: u64,
-    ) -> Result<(Option<&'i Item>, Value)> {
+    ) -> Result<(Option<&'i Item>, ShellStamp)> {
         let current = items
             .iter()
             .find(|item| account.matches_shell(self.home, item));
@@ -598,25 +737,33 @@ impl Settings<'_, '_, '_> {
         };
         Ok((
             current,
-            json!({
-                "session":self.handle, "epoch":epoch, "scope":account.shell_key(self.home),
-                "id":current.map(|item| &item.id),
-                "revision":current.map(|item| item.revision), "grant":grants,
-            }),
+            ShellStamp {
+                session: self.handle,
+                epoch,
+                scope: account.shell_key(self.home),
+                id: current.map(|item| item.id.clone()),
+                revision: current.map(|item| item.revision),
+                grant: grants,
+            },
         ))
     }
-    fn grant_shell(&self, editor: &mut Editor, req: &Value) -> Result<Value> {
-        let id = field(req, "account")?;
-        let Some(account) = installed_account(&self.accounts, req).filter(|a| a.verified(id))
-        else {
-            return Ok(json!({"status":"stale"}));
+    fn grant_shell(
+        &self,
+        editor: &mut Editor,
+        id: &str,
+        pin: &str,
+        expected: ShellStamp,
+        grant: &[String],
+    ) -> Result<Value> {
+        let Ok(account) = self.account(id, pin) else {
+            return Ok(json!(AccountReply::Stale));
         };
-        let grants = self.targets(req)?;
+        let grants = self.targets(grant);
         local(self.handle, self.home, |res| {
             let items = res.service_items()?;
             let (current, seen) = self.shell_state(res, &items, account, editor.shell_epoch)?;
-            if req["seen"] != seen {
-                return Ok(json!({"status":"stale"}));
+            if expected != seen {
+                return Ok(json!(AccountReply::Stale));
             }
             if grants.is_empty() {
                 if let Some(item) = current {
@@ -637,7 +784,7 @@ impl Settings<'_, '_, '_> {
                 self.devices.bind_shell(item, account)?;
             }
             editor.shell_epoch += 1;
-            Ok(json!({"status":"ok"}))
+            Ok(json!(AccountReply::Ok))
         })
     }
     fn list(&mut self, editor: &Editor) -> Result<Value> {
@@ -648,21 +795,25 @@ impl Settings<'_, '_, '_> {
             devices.resume_shells(self.home, res, &items, &self.accounts)?;
             let mut accounts = Vec::with_capacity(self.accounts.len());
             for account in self.accounts.values() {
-                let mut row = account.public();
-                row["root"] = json!(account.root);
-                row["invalid_root"] = json!(files::root(&account.root).is_none());
-                row["paired"] = json!(account.management.is_some());
-                row["shell"] = self
-                    .shell_state(res, &items, account, editor.shell_epoch)?
-                    .1;
-                accounts.push(row);
+                accounts.push(AccountRow {
+                    endpoint: account.endpoint(),
+                    root: account.root.clone(),
+                    invalid_root: files::root(&account.root).is_none(),
+                    paired: account
+                        .management
+                        .as_ref()
+                        .is_some_and(|g| !g.home.is_empty()),
+                    shell: self
+                        .shell_state(res, &items, account, editor.shell_epoch)?
+                        .1,
+                });
             }
             let mut rows = Vec::new();
             for item in items.into_iter().filter(managed) {
                 let active = devices.lookup(&item);
                 let tools = active
                     .as_ref()
-                    .map(|a| a.tools.iter().map(|t| &t.name).collect::<Vec<_>>());
+                    .map(|a| a.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
                 let plan = match installation(self.env, self.vault, &item.id) {
                     Ok(value) => Some(value),
                     Err(Error::Missing) => None,
@@ -683,140 +834,223 @@ impl Settings<'_, '_, '_> {
                     ToolStatus::access(&grants)
                 };
                 let log = devices.0.log.lock().map_err(|_| Error::Poisoned)?;
-                rows.push(json!({"item":item,"plan":plan,"tools":tools,"grant":grants,"log":log.get(&item.id),
-                    "authorized":grants.len(),"status":status,"available":available,"running":running,"needs_check":check}));
+                let log = log.get(&item.id).cloned().unwrap_or_default();
+                let plan = plan.as_ref().map(installed_plan).transpose()?;
+                rows.push(DeviceService {
+                    item,
+                    plan,
+                    tools,
+                    authorized: grants.len(),
+                    grant: grants,
+                    log,
+                    status,
+                    available,
+                    running,
+                    needs_check: check,
+                });
             }
-            Ok(json!({"accounts":accounts,"services":rows}))
+            Ok(json!(DeviceOverview {
+                accounts,
+                services: rows
+            }))
         })
     }
-    fn command(&mut self, editor: &mut Editor, req: &Value) -> Result<Value> {
-        let op = field(req, "op")?;
-        if op == "list" {
-            return self.list(editor);
-        }
-        if op == "vps_directory" {
-            return Ok(
-                json!({"accounts": self.accounts.values().map(Account::destination).collect::<Vec<_>>() }),
-            );
-        }
-        if op == "restore_rosters" {
-            return upgrade37::restore_rosters(self, req);
-        }
-        if op == "vps" {
-            if req["method"] == "collaborate" || req["windows"] == true {
-                return peers::request(self, editor, req);
+    fn command(
+        &mut self,
+        editor: &mut Editor,
+        op: DeviceCommand,
+        lan: bool,
+        manifest: Option<&str>,
+    ) -> Result<Value> {
+        use DeviceCommand::*;
+        match op {
+            Overview => return self.list(editor),
+            Host { route, input } if !route.windows => {
+                let context = input.reply_context();
+                return owner::response(vps::request(self, route, input, lan, manifest), None, context);
             }
-            return vps::request(self, req);
-        }
-        if op == "ssh_grant" {
-            return self.grant_shell(editor, req);
+            Collaborate { .. } | Computer { .. } | Host { .. } => {
+                return peers::request(self, editor, op, lan);
+            }
+            SshGrant {
+                account,
+                pin,
+                seen,
+                grant,
+            } => return self.grant_shell(editor, &account, &pin, seen, &grant),
+            _ => {}
         }
         if matches!(
             op,
-            "probe"
-                | "inspect"
-                | "verify"
-                | "install"
-                | "login"
-                | "start"
-                | "uninstall"
-                | "files"
-                | "terminal_open"
-                | "test_account"
+            Probe { .. }
+                | Inspect { .. }
+                | Verify { .. }
+                | Install { .. }
+                | Login { .. }
+                | Start { .. }
+                | Uninstall { .. }
+                | Files { .. }
+                | TerminalOpen { .. }
+                | TestAccount { .. }
         ) {
             if self.devices.0.network.channel().is_err() {
-                return Ok(json!({"status":"unavailable"}));
+                return Ok(match op {
+                    TerminalOpen { .. } => json!(TerminalOpenReply::Unavailable),
+                    Inspect { .. } | Install { .. } => json!(McpInstallReply::Failed {
+                        problem: McpInstallProblem::Unavailable
+                    }),
+                    Verify { .. } | Start { .. } | Uninstall { .. } => {
+                        json!(McpManageReply::Failed {
+                            problem: McpInstallProblem::Unavailable
+                        })
+                    }
+                    Files { .. } => json!(files::RemoteFileReply::Failed {
+                        problem: files::RemoteFileProblem::Unavailable
+                    }),
+                    _ => json!(AccountReply::Unavailable),
+                });
             }
-            if req["lan"] != true {
-                let record;
-                let host = match op {
-                    "probe" => field(req, "host")?,
-                    "login" => &editor.probe.as_ref().ok_or(Error::Stale)?.host,
-                    _ => {
-                        let plan = match op {
-                            "inspect" | "files" | "test_account" | "terminal_open" => req,
-                            "install" => editor.plan.as_ref().ok_or(Error::Stale)?,
-                            _ => {
-                                let id = field(req, "id")?;
-                                record = installation(self.env, self.vault, id)?;
-                                &record
-                            }
-                        };
-                        &self
-                            .accounts
-                            .get(field(plan, "account")?)
+            if !lan {
+                let host = match &op {
+                    Probe { host, .. } => host,
+                    Login { .. } => &editor.probe.as_ref().ok_or(Error::Stale)?.host,
+                    Inspect { account, pin, .. }
+                    | Files { account, pin, .. }
+                    | TestAccount { account, pin } => &self.account(account, pin)?.host,
+                    TerminalOpen { account, pin, .. } => match self.account(account, pin) {
+                        Ok(account) => &account.host,
+                        Err(_) => return Ok(json!(TerminalOpenReply::Stale)),
+                    },
+                    Install { .. } => {
+                        &installed_account(
+                            &self.accounts,
+                            editor.plan.as_ref().ok_or(Error::Stale)?,
+                        )
+                        .ok_or(Error::Stale)?
+                        .host
+                    }
+                    Verify { id, .. } | Start { id, .. } | Uninstall { id, .. } => {
+                        &installed_account(&self.accounts, &installation(self.env, self.vault, id)?)
                             .ok_or(Error::Stale)?
                             .host
                     }
+                    _ => return Err(Error::Invalid),
                 };
-                if let Some(permission) = local_permission(host) {
-                    return Ok(permission);
+                if let Some(host) = permission_host(host) {
+                    return Ok(match op {
+                        TerminalOpen { .. } => json!(TerminalOpenReply::Permission { host }),
+                        Inspect { .. } | Install { .. } => {
+                            json!(McpInstallReply::Permission { host })
+                        }
+                        Verify { .. } | Start { .. } | Uninstall { .. } => {
+                            json!(McpManageReply::Permission { host })
+                        }
+                        Files { .. } => json!(files::RemoteFileReply::Permission { host }),
+                        _ => json!(AccountReply::Permission { host }),
+                    });
                 }
             }
         }
-        if op == "terminal_open" {
-            let id = field(req, "account")?;
-            let account = installed_account(&self.accounts, req)
-                .filter(|a| a.verified(id))
-                .ok_or(Error::Stale)?;
-            return terminal::open(self.devices, account, req);
-        }
-        if op == "files" || op == "test_account" {
-            let account = installed_account(&self.accounts, req).ok_or(Error::Stale)?;
-            return if op == "files" {
-                files::request(self, editor, account, req)
-            } else {
-                Pipe::authenticate(&self.devices.0.network, account)
+        if let TerminalOpen {
+            visit,
+            account,
+            pin,
+        } = op
+        {
+            let Ok(account) = self.account(&account, &pin) else {
+                return Ok(json!(TerminalOpenReply::Stale));
             };
+            return terminal::open(self.devices, account, &visit).map(|reply| json!(reply));
         }
-        if op == "probe" {
+        if let Files {
+            input,
+            account,
+            pin,
+        } = op
+        {
+            let account = self.account(&account, &pin)?;
+            return files::request(self, editor, account, input).map(|reply| json!(reply));
+        }
+        if let TestAccount { account, pin } = op {
+            let account = self.account(&account, &pin)?;
+            let outcome = Pipe::authenticate(&self.devices.0.network, account)?;
+            return Ok(json!(AccountReply::checked(outcome)?));
+        }
+        if let Probe {
+            name,
+            host,
+            port,
+            user,
+            root,
+            previous,
+            previous_pin,
+            keep,
+        } = op
+        {
             let mut account = Account::new(
-                req["name"].as_str().unwrap_or_default(),
-                field(req, "host")?,
-                field(req, "port")?.parse().map_err(|_| Error::Invalid)?,
-                field(req, "user")?,
+                &name,
+                &host,
+                port.parse().map_err(|_| Error::Invalid)?,
+                &user,
             )?;
             editor.probe = None;
             editor.editing = None;
+            editor.reuse = false;
             editor.plan = None;
-            let Some(root) = files::root(req["root"].as_str().unwrap_or_default()) else {
-                return Ok(json!({"status":"invalid_root"}));
+            let Some(root) = files::root(&root) else {
+                return Ok(json!(AccountReply::InvalidRoot));
             };
             account.root = root;
-            let edit = req["previous"].as_str();
+            let edit = previous.as_deref();
             if let Some(prior) = edit {
                 let previous = self.accounts.get(prior).ok_or(Error::Stale)?;
-                if req["previous_pin"] != previous.pin {
+                if previous_pin.as_ref() != Some(&previous.pin) {
                     return Err(Error::Stale);
                 }
             }
-            account.assign_profile(&self.accounts, edit, None)?;
+            account.assign_profile(&self.accounts, edit)?;
             let id = account.id();
-            let reply = Pipe::authenticate(&self.devices.0.network, &account)?;
-            if reply["status"] != "probe" {
-                return Ok(reply);
-            }
-            account.pin = field(&reply, "pin")?.to_owned();
+            account.pin = match Pipe::authenticate(&self.devices.0.network, &account)? {
+                SshOutcome::Probe { pin } => pin,
+                SshOutcome::Connection => return Ok(json!(AccountReply::Connection)),
+                _ => return Err(Error::Content),
+            };
             if self.accounts.values().any(|a| {
                 a.host == account.host
                     && a.port == account.port
                     && !a.pin.is_empty()
                     && a.pin != account.pin
             }) {
-                return Ok(json!({"status":"changed"}));
+                return Ok(json!(AccountReply::Changed));
             }
             editor.nonce += 1;
             let old = edit.and_then(|prior| self.accounts.get(prior));
-            let moved = old.is_some_and(|v| v.login_id() != account.login_id());
-            let result = json!({"status":"probe","nonce":editor.nonce,"account":account.public(),
-                "replace":old.is_some(),"moved":moved,"scope_changed":edit.is_some_and(|key|key!=id),
-                "paired":old.is_some_and(|v|v.management.is_some())});
+            let same = same_login(old, &account);
+            let reuse = keep && same.is_some_and(Account::has_secret);
+            let rename_only =
+                edit == Some(id.as_str()) && reuse && same.is_some_and(|a| a.pin == account.pin);
+            let result = json!(AccountReply::Probe {
+                nonce: editor.nonce,
+                account: account.endpoint(),
+                reuse,
+                resets: old.is_some() && !rename_only,
+                unpairs: same.is_none()
+                    && old
+                        .and_then(|v| v.management.as_ref())
+                        .is_some_and(|g| !g.home.is_empty()),
+            });
             editor.editing = edit.map(str::to_owned);
+            editor.reuse = reuse;
             editor.probe = Some(account);
             return Ok(result);
         }
-        if op == "login" {
-            if req["nonce"] != editor.nonce {
+        if let Login {
+            nonce,
+            password,
+            key,
+        } = op
+        {
+            if nonce != editor.nonce {
                 return Err(Error::Stale);
             }
             let mut account = editor.probe.clone().ok_or(Error::Stale)?;
@@ -832,37 +1066,31 @@ impl Settings<'_, '_, '_> {
             {
                 return Err(Error::Stale);
             }
-            let same_login = previous.filter(|a| {
-                a.login_id() == account.login_id() && (a.pin.is_empty() || a.pin == account.pin)
-            });
-            if req["reuse"] == true {
+            let same_login = same_login(previous, &account);
+            let reuse = editor.reuse;
+            if reuse {
                 let previous = same_login.ok_or(Error::Stale)?;
                 account.key.clone_from(&previous.key);
                 account.password.clone_from(&previous.password);
             } else {
-                account.key = field(req, "key")?.trim().to_owned();
-                account.password = field(req, "password")?.to_owned();
+                account.key = key.ok_or(Error::Invalid)?.trim().to_owned();
+                account.password = password.ok_or(Error::Invalid)?;
             }
             if account.key.is_empty() && account.password.is_empty()
                 || account.key.len() > 256 * 1024
             {
                 return Err(Error::Invalid);
             }
-            let reply = Pipe::authenticate(&self.devices.0.network, &account)?;
-            if reply["status"] != "ok" {
-                return Ok(reply);
+            let checked =
+                AccountReply::checked(Pipe::authenticate(&self.devices.0.network, &account)?)?;
+            if !matches!(checked, AccountReply::Ok) {
+                return Ok(json!(checked));
             }
             // A root is a separate shell and file scope. A VPS pairing is
             // tied to the verified login and may never follow a new host.
             account.management = same_login.and_then(|a| a.management.clone());
-            if same_login.is_none()
-                && let Some(profile) = &mut account.profile
-            {
-                profile.handover = None;
-            }
-            let rename_only = previous_id == id
-                && req["reuse"] == true
-                && same_login.is_some_and(|a| a.pin == account.pin);
+            let rename_only =
+                previous_id == id && reuse && same_login.is_some_and(|a| a.pin == account.pin);
             let retired = previous.filter(|_| same_login.is_none()).cloned();
             let active = &self.devices.0.active;
             local(self.handle, self.home, |res| {
@@ -904,12 +1132,15 @@ impl Settings<'_, '_, '_> {
             editor.probe = None;
             editor.plan = None;
             editor.document = None;
-            return Ok(json!({"status":"ok","account":id}));
+            return Ok(json!(AccountReply::Saved { account: id }));
         }
-        if op == "forget_account" {
-            let id = field(req, "account")?;
+        if let ForgetAccount {
+            account: ref id,
+            pin,
+        } = op
+        {
             let account = self.accounts.remove(id).ok_or(Error::Stale)?;
-            if req["pin"] != account.pin {
+            if pin != account.pin {
                 return Err(Error::Stale);
             }
             local(self.handle, self.home, |res| {
@@ -933,61 +1164,93 @@ impl Settings<'_, '_, '_> {
             editor.plan = None;
             editor.probe = None;
             editor.document = None;
-            return Ok(json!({"status":"ok"}));
+            return Ok(json!(AccountReply::Ok));
         }
-        if op == "inspect" {
+        if let Inspect {
+            account: id,
+            pin,
+            package,
+            version,
+            args,
+            installed,
+        } = op
+        {
             editor.probe = None;
             editor.plan = None;
-            let id = field(req, "account")?;
-            let account = self
-                .accounts
-                .get(id)
-                .filter(|a| a.verified(id))
-                .ok_or(Error::Stale)?;
-            if req["pin"] != account.pin {
-                return Err(Error::Stale);
-            }
-            let mut args: Vec<String> =
-                serde_json::from_str(field(req, "args")?).map_err(|_| Error::Invalid)?;
-            args.insert(
-                0,
-                format!("{}@{}", field(req, "package")?, field(req, "version")?),
-            );
+            let account = Self::verified_account(&self.accounts, &id, &pin)?;
+            let mut args: Vec<String> = serde_json::from_str(&args).map_err(|_| Error::Invalid)?;
+            args.insert(0, format!("{package}@{version}"));
             let source = json!({"command":"npx","args":args});
-            let mut plan = mcp_sources(&source.to_string())?.remove(0);
-            if !plan["package"].is_string() {
+            let McpSource::Package {
+                name,
+                package,
+                version,
+                arguments,
+            } = mcp_sources(&source.to_string())?.remove(0)
+            else {
                 return Err(Error::Invalid);
-            }
-            plan["op"] = json!("inspect");
+            };
+            let current = if let Some(installed) = installed {
+                local(self.handle, self.home, |res| {
+                    if managed(&res.item(&installed)?) {
+                        Ok(())
+                    } else {
+                        Err(Error::Stale)
+                    }
+                })?;
+                let saved = installation(self.env, self.vault, &installed)?;
+                if installed_account(&self.accounts, &saved).is_none_or(|a| a.id() != id)
+                    || saved["package"] != package
+                {
+                    return Err(Error::Stale);
+                }
+                Some(field(&saved, "version")?.to_owned())
+            } else {
+                None
+            };
+            // The host helper and local installation record keep their existing format.
+            let requested = version;
+            let mut plan = json!({"name":name,"package":package,"version":requested,
+                "arguments":arguments,"op":"inspect"});
             let details = self.send(account, &plan)?;
-            if details["status"] != "ok" {
-                return Ok(details);
+            if let Some(problem) = package_problem(&details)? {
+                return Ok(json!(McpInstallReply::Failed { problem }));
             }
-            let version = field(&details, "version")?;
-            let checked = mcp_sources(&format!("{}@{version}", field(&plan, "package")?))?;
+            let PackageInspection {
+                version,
+                node,
+                npm,
+                engine,
+                entries,
+                integrity,
+            } = PackageInspection::deserialize(&details).map_err(|_| Error::Content)?;
+            let checked = mcp_sources(&format!("{package}@{version}"))?;
             if version == "latest"
-                || checked[0]["version"] != version
-                || (plan["version"] != "latest" && plan["version"] != version)
+                || !matches!(checked.as_slice(), [McpSource::Package { version: v, .. }] if *v == version)
+                || (requested != "latest" && requested != version)
             {
                 return Err(Error::Invalid);
             }
-            let entries = details["entries"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .ok_or(Error::Content)?;
-            if entries.iter().any(|v| {
-                v.as_str().is_none_or(|s| {
+            if entries.is_empty()
+                || entries.iter().any(|s| {
                     s.is_empty()
                         || s.len() > 128
                         || !s
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                 })
-            }) {
+            {
                 return Err(Error::Content);
             }
+            if current.as_deref() == Some(version.as_str()) {
+                return Ok(json!(McpInstallReply::Current));
+            }
+            let default_entry = match entries.as_slice() {
+                [entry] => Some(entry.clone()),
+                _ => None,
+            };
             plan["version"] = json!(version);
-            plan["integrity"] = details["integrity"].clone();
+            plan["integrity"] = json!(integrity);
             plan["account"] = json!(id);
             if let Some(key) = account.profile_key() {
                 plan["profile"] = json!(fingerprint(key));
@@ -995,17 +1258,22 @@ impl Settings<'_, '_, '_> {
             plan["pin"] = json!(account.pin);
             plan["entries"] = json!(entries);
             editor.nonce += 1;
-            let response =
-                json!({"status":"ok","nonce":editor.nonce,"plan":plan,"details":details});
             editor.plan = Some(plan);
-            return Ok(response);
+            return Ok(json!(McpInstallReply::Inspected {
+                nonce: editor.nonce,
+                version,
+                node,
+                npm,
+                engine,
+                entries,
+                default_entry,
+            }));
         }
-        if op == "install" {
-            if req["nonce"] != editor.nonce {
+        if let Install { nonce, entry } = op {
+            if nonce != editor.nonce {
                 return Err(Error::Stale);
             }
             let mut plan = editor.plan.take().ok_or(Error::Stale)?;
-            let entry = field(req, "entry")?;
             if !plan["entries"]
                 .as_array()
                 .ok_or(Error::Invalid)?
@@ -1039,21 +1307,34 @@ impl Settings<'_, '_, '_> {
                 )
             })?;
             plan["op"] = json!("install");
-            return self.send(account, &plan);
+            let reply = match package_problem(&self.send(account, &plan)?)? {
+                None => McpInstallReply::Ok,
+                Some(problem) => McpInstallReply::Failed { problem },
+            };
+            return Ok(json!(reply));
         }
-        self.manage(req, op)
+        self.manage(op).map(|reply| json!(reply))
     }
-    fn manage(&mut self, req: &Value, op: &str) -> Result<Value> {
-        let id = field(req, "id")?;
+    fn manage(&mut self, op: DeviceCommand) -> Result<McpManageReply> {
+        use DeviceCommand::*;
+        let (id, expected) = match &op {
+            Verify { id, revision }
+            | Start { id, revision }
+            | Stop { id, revision }
+            | Grant { id, revision, .. }
+            | Uninstall { id, revision }
+            | Forget { id, revision } => (id.as_str(), *revision),
+            _ => return Err(Error::Invalid),
+        };
         let item = local(self.handle, self.home, |res| res.item(id))?;
-        if !managed(&item) || req["revision"] != item.revision {
+        if !managed(&item) || expected != item.revision {
             return Err(Error::Stale);
         }
         let devices = self.devices;
-        if op == "grant" || op == "stop" {
+        if matches!(op, Grant { .. } | Stop { .. }) {
             let mut active = devices.lookup(&item).ok_or(Error::Stale)?;
-            let grants: Vec<Target> = if op == "grant" {
-                self.targets(req)?
+            let grants: Vec<Target> = if let Grant { grant, .. } = &op {
+                self.targets(grant)
             } else {
                 vec![]
             };
@@ -1062,22 +1343,22 @@ impl Settings<'_, '_, '_> {
                     res.configure_service(revision(&item, &grants), |next| Ok(next.clone()))?;
                 let mut running = devices.0.active.write().map_err(|_| Error::Poisoned)?;
                 running.remove(id);
-                if op == "grant" {
+                if matches!(op, Grant { .. }) {
                     Arc::make_mut(&mut active).revision = new_item.revision;
                     running.insert(id.to_owned(), active);
                 }
-                Ok(json!({"status":"ok"}))
+                Ok(McpManageReply::Ok { removed: None })
             });
         }
         if devices.available(&item) {
             return Err(Error::Busy);
         }
-        if matches!(op, "start" | "uninstall" | "verify") {
+        if matches!(op, Start { .. } | Uninstall { .. } | Verify { .. }) {
             let mut plan = installation(self.env, self.vault, id)?;
             let account = installed_account(&self.accounts, &plan).ok_or(Error::Stale)?;
             // A registration without a package digest can only be checked
             // or removed. Verification never sends the start/install action.
-            if op == "verify" {
+            if matches!(op, Verify { .. }) {
                 use base64::{Engine as _, engine::general_purpose::STANDARD};
                 if plan["integrity"].is_string() {
                     return Err(Error::Stale);
@@ -1085,8 +1366,8 @@ impl Settings<'_, '_, '_> {
                 let mut check = plan.clone();
                 check["op"] = json!("verify");
                 let reply = self.send(account, &check)?;
-                if reply["status"] != "ok" {
-                    return Ok(reply);
+                if let Some(problem) = package_problem(&reply)? {
+                    return Ok(McpManageReply::Failed { problem });
                 }
                 let integrity = field(&reply, "integrity")?;
                 let valid = integrity
@@ -1101,22 +1382,24 @@ impl Settings<'_, '_, '_> {
                 if installation(self.env, self.vault, id)? != plan {
                     return Err(Error::Storage);
                 }
-                return Ok(json!({"status":"ok"}));
+                return Ok(McpManageReply::Ok { removed: None });
             }
-            if op == "start" && !plan["integrity"].is_string() {
+            if matches!(op, Start { .. }) && !plan["integrity"].is_string() {
                 return Err(Error::Stale);
             }
-            if op == "uninstall" {
+            if matches!(op, Uninstall { .. }) {
                 plan["op"] = json!("remove");
             }
             let (pipe, status) = Pipe::open(&devices.0.network, account, &plan, &|| false)?;
-            if status["status"] != "ok" {
-                return Ok(status);
+            if let Some(problem) = package_problem(&status)? {
+                return Ok(McpManageReply::Failed { problem });
             }
-            if op == "start" {
-                let tools = client(pipe).discover(&item, &|| false)?;
+            if matches!(op, Start { .. }) {
+                let tools = client(pipe.ok_or(Error::Content)?).discover(&item, &|| false)?;
                 if tools.is_empty() {
-                    return Ok(json!({"status":"empty"}));
+                    return Ok(McpManageReply::Failed {
+                        problem: McpInstallProblem::Empty,
+                    });
                 }
                 let cost = McpCost::measure(&item, &tools)?;
                 return local(self.handle, self.home, |res| {
@@ -1137,10 +1420,10 @@ impl Settings<'_, '_, '_> {
                                 tools,
                             }),
                         );
-                    Ok(json!({"status":"ok"}))
+                    Ok(McpManageReply::Ok { removed: None })
                 });
             }
-        } else if op != "forget" {
+        } else if !matches!(op, Forget { .. }) {
             return Err(Error::Invalid);
         }
         local(self.handle, self.home, |res| res.delete(id, item.revision))?;
@@ -1150,7 +1433,7 @@ impl Settings<'_, '_, '_> {
             .lock()
             .map_err(|_| Error::Poisoned)?
             .remove(id);
-        Ok(json!({"status":"ok","removed":id}))
+        Ok(McpManageReply::Ok { removed: Some(id.to_owned()) })
     }
 }
 

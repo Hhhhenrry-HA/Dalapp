@@ -12,16 +12,16 @@ pub(crate) use memory::organizer;
 mod portraits;
 mod proposals;
 mod references;
+pub(crate) mod review_text;
+pub use review_text::reviewable_command;
 mod shell;
 mod skills;
-// 0.0.37 → 0.0.38 only. Remove this module and its platform callers in 0.0.39.
 mod tools;
-pub mod upgrade37;
 mod web;
 pub(crate) mod workspace;
 pub use workspace::{
-    DocumentAction, EntryKey, PREVIEW_BYTES, TerminalBase, Workspace, WorkspaceAction,
-    WorkspaceFile, WorkspaceRead,
+    DocumentAction, EntryKey, PREVIEW_BYTES, TerminalBase, Workspace, WorkspaceAction, WorkspaceChoice,
+    WorkspaceFile, WorkspaceNamePreview, WorkspaceNaming, WorkspaceRead,
 };
 
 use crate::{Credential, Error, Grant, Home, Phase, Result, Target};
@@ -38,18 +38,28 @@ pub use effects::{ActionStatus, CommandTail, Effect};
 pub(crate) use effects::{forget_run, reconcile, settled, untouched};
 pub(crate) use files::portable_versions;
 pub use files::{
-    File, FileVersion, ImportTarget, MAX_FILE_BYTES, MAX_INPUT_BYTES, ProjectFiles, image_delivery,
+    File, FileImage, FileVersion, ImportTarget, MAX_FILE_BYTES, MAX_INPUT_BYTES, ProjectFiles,
+    image_delivery,
 };
 pub use host::{
     Control, Decision, ImageReference, McpTool, Outcome, PortraitPolicy, PublicReader, Request,
     ResourceHost, Review, VoiceGenerator,
 };
 pub use memory::{MemoryBook, MemoryCursor, MemoryDoc, MemoryEdit, MemoryKey, MemoryPage};
-pub use shell::RemoteShell;
+pub use portraits::{PortraitEdit, PortraitRequest};
+pub use shell::{
+    RemoteShell, ShellReview, ShellHistoryDetails, ShellHistoryOutput, ShellHistoryState,
+    ShellHistoryTermination, ShellOutputInfo,
+};
+pub(crate) use shell::{ShellHistoryReceipt, ShellTool};
+pub(crate) use skills::install_starters;
 pub use skills::{MAX_SKILL_BYTES, Skill, SkillDraft, SkillLibrary, SkillSource};
-pub use tools::WriteSide;
 pub(crate) use tools::encode_image;
 pub(crate) use tools::vision_evidence;
+pub use tools::{
+    LargeWrite, MediaPart, MediaPreview, PartFile, ReviewDetail, ReviewedTransfer, ReviewSummary, ReviewedDevice, WritePreview,
+    WriteSide,
+};
 
 /// Combined raw stdout and stderr bytes retained for a confirmed command.
 pub const MAX_COMMAND_OUTPUT: usize = 256 * 1024;

@@ -18,7 +18,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
-import com.henry.dalapp.storage.WorkHead
+import com.henry.dalapp.contract.resident.WirePhase
+import com.henry.dalapp.contract.resident.WireWorkHead
 
 @Composable
 internal fun WorkButton(target: Dp, active: Int, open: () -> Unit) {
@@ -30,14 +31,14 @@ internal fun WorkButton(target: Dp, active: Int, open: () -> Unit) {
 }
 
 @Composable
-internal fun workStatus(work: WorkHead) = stringResource(
+internal fun workStatus(work: WireWorkHead) = stringResource(
     when {
         work.approval -> R.string.work_approval
-        work.phase == "Stopping" -> R.string.work_stopping
+        work.phase == WirePhase.Stopping -> R.string.work_stopping
         work.active -> R.string.work_running
-        work.phase == "Answered" -> R.string.work_done
-        work.phase == "Stopped" -> R.string.work_stopped
-        work.phase == "Interrupted" -> R.string.work_interrupted
+        work.phase == WirePhase.Answered -> R.string.work_done
+        work.phase == WirePhase.Stopped -> R.string.work_stopped
+        work.phase == WirePhase.Interrupted -> R.string.work_interrupted
         else -> R.string.work_failed
     }
 )
@@ -45,10 +46,10 @@ internal fun workStatus(work: WorkHead) = stringResource(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkPicker(
-    jobs: List<WorkHead>,
+    jobs: List<WireWorkHead>,
     viewer: String,
     names: Map<String, String>,
-    open: (WorkHead) -> Unit,
+    open: (WireWorkHead) -> Unit,
     dismiss: () -> Unit,
     more: (() -> Unit)?
 ) {
@@ -66,12 +67,12 @@ internal fun WorkPicker(
             )
             LazyColumn(Modifier.weight(1f, fill = false)) {
                 items(jobs.sortedByDescending { it.active }, key = { it.id }) { job ->
-                    val other = if (job.owner == viewer) job.issuer else job.owner
+                    val other = if (job.assistant == viewer) job.issuer else job.assistant
                     val origin = when {
                         job.handoff == null -> stringResource(R.string.work_here)
 
                         else -> stringResource(
-                            if (job.owner == viewer) R.string.work_from else R.string.work_to,
+                            if (job.assistant == viewer) R.string.work_from else R.string.work_to,
                             names[other] ?: stringResource(R.string.work_friend)
                         )
                     }
@@ -102,7 +103,7 @@ internal fun WorkPicker(
 }
 
 @Composable
-internal fun WorkHeader(job: WorkHead, name: String, back: () -> Unit, workspace: () -> Unit, search: () -> Unit, remove: (() -> Unit)?) {
+internal fun WorkHeader(job: WireWorkHead, name: String, back: () -> Unit, workspace: () -> Unit, search: () -> Unit, remove: (() -> Unit)?) {
     var confirm by remember(job.id) { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.work_back)) }

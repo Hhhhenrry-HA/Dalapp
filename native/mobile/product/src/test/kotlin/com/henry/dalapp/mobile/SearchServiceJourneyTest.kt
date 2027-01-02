@@ -1,5 +1,8 @@
 package com.henry.dalapp.mobile
 
+import com.henry.dalapp.contract.resident.*
+import com.henry.dalapp.ui.screens.stamp
+
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import com.henry.dalapp.R
@@ -95,7 +98,7 @@ internal class McpJourneyTest : OriginalScreenJourney() {
             }
             // A removed grant must stay removed. A stale switch must not start
             // a replacement service or carry the old secret to its new address.
-            val previous = h.tools("list").jsonArray.single().jsonObject
+            val previous = WireToolRow.read(h.tools(WireToolCommand.Inventory()).jsonArray.single())
             screen(AndroidResident { h }) {
                 button(getString(R.string.home_me))
                 button(getString(R.string.assistant_drawer_settings))
@@ -105,37 +108,21 @@ internal class McpJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.ext_save))
                 await { has(getString(R.string.ext_none)) }
             }
-            val revoked = h.tools("list").jsonArray.single().jsonObject
-            assertTrue(revoked.getValue("grant").jsonArray.isEmpty())
-            assertTrue(revoked.flag("enabled"))
-            assertTrue(revoked.flag("has_key"))
-            fun staleSwitch(on: Boolean) = h.tools("toggle_mcp") {
-                val item = previous.getValue("item").jsonObject
-                put("id", item.getValue("id"))
-                put("revision", item.getValue("revision"))
-                put("seen", previous.getValue("grant"))
-                put("enabled", on)
-            }
+            val revoked = WireToolRow.read(h.tools(WireToolCommand.Inventory()).jsonArray.single())
+            assertTrue(revoked.grant.isEmpty())
+            assertTrue(revoked.enabled)
+            assertTrue(revoked.has_key)
+            fun staleSwitch(on: Boolean) = h.tools(WireToolCommand.ToggleMcp(previous.stamp(), on))
             assertThrows(NativeBinding.Failure::class.java) { staleSwitch(false) }
-            fun replace(keepKey: Boolean) = h.tools("save") {
-                val item = revoked.getValue("item").jsonObject
-                put("id", item.getValue("id"))
-                put("revision", item.getValue("revision"))
-                put("seen", revoked.getValue("grant"))
-                put("kind", "mcp")
-                put("name", label)
-                put("endpoint", "https://replacement.invalid/mcp")
-                put("token", "")
-                put("keep_key", keepKey)
-                putJsonArray("header_rows") {}
-                putJsonArray("grant") {}
-            }
+            fun replace(keepKey: Boolean) = h.tools(WireToolCommand.SaveMcp(label,
+                WireMcpDraft(revoked.stamp(), "https://replacement.invalid/mcp", "", keepKey,
+                    emptyList(), emptyList()), emptyList()))
             assertThrows(NativeBinding.Failure::class.java) { replace(true) }
             replace(false)
             assertThrows(NativeBinding.Failure::class.java) { staleSwitch(true) }
         }
         home(false).use { h ->
-            val row = h.tools("list").jsonArray.single().jsonObject
+            val row = h.tools(WireToolCommand.Inventory()).jsonArray.single().jsonObject
             assertFalse(row.flag("enabled"))
             assertFalse(row.flag("has_key"))
             assertTrue(row.getValue("grant").jsonArray.isEmpty())
@@ -180,7 +167,7 @@ internal class SearchServiceJourneyTest : OriginalScreenJourney() {
                 button(getString(R.string.ext_save))
                 await { has(getString(R.string.ext_authorized, 1)) }
             }
-            val row = h.tools("list").jsonArray.single().jsonObject
+            val row = h.tools(WireToolCommand.Inventory()).jsonArray.single().jsonObject
             assertFalse(row.toString().contains(key))
             val item = row.getValue("item").jsonObject
             respond = { upload ->
@@ -210,21 +197,13 @@ internal class SearchServiceJourneyTest : OriginalScreenJourney() {
             assertTrue(calls.none { it.body.contains(key) })
             // Changing providers must not move an authorization or secret. Restoring
             // the original channel must leave the previous revision unusable.
-            fun channels() = h.tools("channels") { put("kind", "web") }.jsonObject
-            fun select(state: JsonObject, next: String, revoke: Boolean = false) = h.tools("select_channel") {
-                put("kind", "web")
-                put("stamp", state.getValue("stamp"))
-                put("selected", state.getValue("selected"))
-                put("next", next)
-                put("label", "Tavily")
-                if (revoke) putJsonObject("edit") {
-                    put("name", label)
-                    put("endpoint", "https://api.exa.ai/search")
-                    put("token", "")
-                    put("max_results", row.getValue("config").jsonObject.getValue("max_results"))
-                    putJsonArray("grant") {}
-                }
-            }
+            fun channels() = h.tools(WireToolCommand.Channels(WireKind.Web)).jsonObject
+            fun select(state: JsonObject, next: String, revoke: Boolean = false) =
+                h.tools(WireToolCommand.SelectChannel(WireChannelChange(
+                    WireKind.Web, WireChannelSelection.read(state), next, "Tavily",
+                    if (revoke) WireChannelEdit(label, "https://api.exa.ai/search", "", false, emptyList(),
+                        max_results = row.getValue("config").jsonObject.number("max_results").toInt()) else null
+                )))
             val original = channels()
             select(original, "tavily")
             val other = channels()
@@ -245,7 +224,7 @@ internal class SearchServiceJourneyTest : OriginalScreenJourney() {
             assertTrue(channels().getValue("current").jsonObject.getValue("grant").jsonArray.isEmpty())
         }
         home(false).use { h ->
-            val row = h.tools("channels") { put("kind", "web") }.jsonObject.getValue("current").jsonObject
+            val row = h.tools(WireToolCommand.Channels(WireKind.Web)).jsonObject.getValue("current").jsonObject
             assertTrue(row.getValue("grant").jsonArray.isEmpty())
             assertTrue(row.flag("has_key"))
         }

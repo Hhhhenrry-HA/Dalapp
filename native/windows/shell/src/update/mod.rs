@@ -7,6 +7,7 @@ use crate::{
     host::{Host, base},
     platform, words,
 };
+use dalapp_host::webui::contract::Operation;
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -189,22 +190,18 @@ impl Updates {
         }
         Ok(())
     }
-    pub fn action(&self, app: &AppHandle, op: &str, data: &Value) -> io::Result<Value> {
+    pub fn action(&self, app: &AppHandle, op: Operation, version: &str) -> io::Result<Value> {
         let stale = json!({"error":"stale"});
-        if op == "check" {
+        if op == Operation::Check {
             self.start_check(app)?;
             return Ok(json!({"ok":null}));
         }
         let mut offer = self.lock()?;
-        let Some(release) = offer
-            .release
-            .clone()
-            .filter(|r| data["version"] == r.version)
-        else {
+        let Some(release) = offer.release.clone().filter(|r| version == r.version) else {
             return Ok(stale);
         };
         match (op, offer.step) {
-            ("download", Step::Available | Step::Failed(_, _)) => {
+            (Operation::DownloadUpdate, Step::Available | Step::Failed(_, _)) => {
                 self.progress.bytes.store(0, Ordering::Release);
                 self.progress.cancel.store(false, Ordering::Release);
                 offer.step = Step::Downloading;
@@ -215,12 +212,14 @@ impl Updates {
                     }
                 });
             }
-            ("cancel", Step::Downloading) => self.progress.cancel.store(true, Ordering::Release),
-            ("cancel", Step::Ready) => {
+            (Operation::Cancel, Step::Downloading) => {
+                self.progress.cancel.store(true, Ordering::Release)
+            }
+            (Operation::Cancel, Step::Ready) => {
                 discard()?;
                 offer.step = Step::Available;
             }
-            ("install", Step::Ready) => {
+            (Operation::Install, Step::Ready) => {
                 let hwnd = app
                     .get_webview_window(MAIN)
                     .ok_or_else(invalid)?

@@ -16,23 +16,21 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireArchiveCommand
+import com.henry.dalapp.contract.resident.WireArchivePage
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.network.externalDocument
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.*
 
-private data class ArchiveLocation(
-    val op: String, val title: String, val chat: JsonObject? = null, val thread: Long? = null,
-    val before: JsonElement? = null,
-)
+private data class ArchiveLocation(val op: WireArchiveCommand, val title: String)
 
 // No active resident, clocks, connection settings or composer for a recovered copy.
 @Composable
 internal fun ArchiveReader(resident: AndroidResident, id: String, close: () -> Unit) {
     val label = stringResource(R.string.archive_read_only)
-    val stack = remember(id) { mutableStateListOf(ArchiveLocation("inbox", label)) }
+    val stack = remember(id) { mutableStateListOf(ArchiveLocation(WireArchiveCommand.Inbox, label)) }
     val place = stack.last()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -68,20 +66,11 @@ internal fun ArchiveReader(resident: AndroidResident, id: String, close: () -> U
     }
     BackHandler(onBack = back)
     var attempt by remember { mutableIntStateOf(0) }
-    var data by remember(place, attempt) { mutableStateOf<JsonObject?>(null) }
+    var data by remember(place, attempt) { mutableStateOf<WireArchivePage?>(null) }
     var failed by remember(place, attempt) { mutableStateOf(false) }
     LaunchedEffect(place, attempt) {
         try {
-            data = resident.archiveIo {
-                archive(place.op, id) {
-                    place.chat?.let {
-                        put("address", it.string("address"))
-                        put("room", it.getValue("room"))
-                    }
-                    place.thread?.let { put("thread", it) }
-                    place.before?.let { put("before", it) }
-                }.jsonObject
-            }
+            data = resident.archiveIo { WireArchivePage.read(archive(place.op, id)) }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed = true }
     }
@@ -95,57 +84,45 @@ internal fun ArchiveReader(resident: AndroidResident, id: String, close: () -> U
                     TextButton({ attempt++ }) { Text(stringResource(R.string.archive_reload)) }
                 } else if (page == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                 else {
-                    val entries = (page["rows"] ?: page.getValue("lines")).jsonArray
-                    if (place.op == "page" && place.thread == null && place.chat?.get("room") == JsonNull) item {
-                        TextButton({
-                            stack.add(ArchiveLocation("work", place.title, place.chat))
-                        }) { Text(stringResource(R.string.archive_work)) }
-                    }
-                    if (entries.isEmpty()) item { Text(stringResource(R.string.archive_empty)) }
-                    items(entries) { entry ->
-                        val row = entry.jsonObject
-                        when (place.op) {
-                            "inbox" -> TextButton({ stack.add(ArchiveLocation("page", row.string("name"), row)) },
-                                Modifier.fillMaxWidth()) {
-                                Text(row.string("name"))
-                                if (row["room"] != JsonNull) Text(stringResource(R.string.archive_group))
-                            }
-                            "work" -> TextButton({
-                                stack.add(ArchiveLocation("page", row.string("title"), place.chat, row.number("id")))
-                            }, Modifier.fillMaxWidth()) { Text(row.string("title")) }
-                            else -> {
-                                val author = if ("members" in row)
-                                    stringResource(R.string.group_profile_changed, row.string("title"))
-                                else row["from"]?.jsonPrimitive?.contentOrNull ?: stringResource(R.string.home_me)
-                                SectionCard(author) {
-                                    row["members"]?.jsonArray?.let { names ->
-                                        Text(stringResource(R.string.group_member_count, names.size))
-                                        if (names.isNotEmpty()) Text(names.joinToString("、") { it.jsonPrimitive.content })
-                                    }
-                                    val body = row.string("body")
-                                    if (body.isNotEmpty()) SelectionContainer { Text(body) }
-                                    row.getValue("files").jsonArray.forEach { item ->
-                                        val file = item.jsonObject
-                                        val name = file.string("name")
-                                        Text(name, style = MaterialTheme.typography.bodySmall)
-                                        TextButton({
-                                            pending = file.string("id") to file.string("sha256")
-                                            try { save.launch(name.substringAfterLast('/')) }
-                                            catch (_: android.content.ActivityNotFoundException) {
-                                                pending = null
-                                                message(R.string.composer_file_picker_unavailable)
-                                            }
-                                        }, enabled = pending == null && !writing) {
-                                            Text(stringResource(R.string.resident_save_file))
-                                        }
-                                    }
-                                }
+                    page.work?.let { work ->
+                        item {
+                            TextButton({ stack.add(ArchiveLocation(work, place.title)) }) {
+                                Text(stringResource(R.string.archive_work))
                             }
                         }
                     }
-                    val next = page["next"]?.takeUnless { it == JsonNull }
+                    if (page.rows.isEmpty() && page.lines.isEmpty()) item { Text(stringResource(R.string.archive_empty)) }
+                    items(page.rows) { row ->
+                        TextButton({ stack.add(ArchiveLocation(row.destination, row.name)) }, Modifier.fillMaxWidth()) {
+                            Text(row.name)
+                            if (row.destination is WireArchiveCommand.Group) Text(stringResource(R.string.archive_group))
+                        }
+                    }
+                    items(page.lines) { line ->
+                        val author = line.title?.let { stringResource(R.string.group_profile_changed, it) }
+                            ?: line.from ?: stringResource(R.string.home_me)
+                        SectionCard(author) {
+                            line.members?.let { names ->
+                                Text(stringResource(R.string.group_member_count, names.size))
+                                if (names.isNotEmpty()) Text(names.joinToString("、"))
+                            }
+                            if (line.body.isNotEmpty()) SelectionContainer { Text(line.body) }
+                            line.files.forEach { file ->
+                                Text(file.name, style = MaterialTheme.typography.bodySmall)
+                                TextButton({
+                                    pending = file.id to checkNotNull(file.sha256)
+                                    try { save.launch(file.name.substringAfterLast('/')) }
+                                    catch (_: android.content.ActivityNotFoundException) {
+                                        pending = null
+                                        message(R.string.composer_file_picker_unavailable)
+                                    }
+                                }, enabled = pending == null && !writing) { Text(stringResource(R.string.resident_save_file)) }
+                            }
+                        }
+                        }
+                    val next = page.next
                     if (next != null) item {
-                        OutlinedButton({ stack.add(place.copy(before = next)) }) { Text(stringResource(R.string.archive_earlier)) }
+                        OutlinedButton({ stack.add(ArchiveLocation(next, place.title)) }) { Text(stringResource(R.string.archive_earlier)) }
                     }
                 }
             }

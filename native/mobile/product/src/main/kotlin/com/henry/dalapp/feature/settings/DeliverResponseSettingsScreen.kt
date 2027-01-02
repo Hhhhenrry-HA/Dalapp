@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.settings
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -38,8 +40,6 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.AndroidResident
 import androidx.compose.ui.res.stringResource
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.SectionCard
 import com.henry.dalapp.ui.components.SubPageScaffold
@@ -53,23 +53,18 @@ private enum class DeliverResponseWrite(val success: String?, val failure: Strin
     RESTORE("已恢复默认要求", "未能恢复默认要求，当前内容未更改，请重试。"),
 }
 
-@Serializable
-private data class DeliverResponseConfig(
-    val revision: Long, val enabled: Boolean, val workRequirements: String?, val defaults: String,
-) {
-    val effectiveWorkRequirements get() = workRequirements ?: defaults
-    val isOverridden get() = workRequirements != null
-}
+private val WireReplySettings.effectiveWorkRequirements get() = work_requirements ?: defaults
+private val WireReplySettings.isOverridden get() = work_requirements != null
 
 @Composable
 internal fun DeliveryPage(resident: AndroidResident, back: () -> Unit) {
-    var current by remember { mutableStateOf<DeliverResponseConfig?>(null) }
+    var current by remember { mutableStateOf<WireReplySettings?>(null) }
     var failed by remember { mutableStateOf(false) }
     var reload by remember { mutableStateOf(0) }
     LaunchedEffect(resident, reload) {
         failed = false
         try {
-            current = resident.read { Json.decodeFromJsonElement<DeliverResponseConfig>(command("reply_settings")) }
+            current = resident.read { WireReplySettings.read(command(Command.ReplySettings)) }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { failed = true }
     }
@@ -83,19 +78,15 @@ internal fun DeliveryPage(resident: AndroidResident, back: () -> Unit) {
     } else DeliverResponseSettingsScreen(shown, { change ->
         val next = change(shown)
         current = resident.change {
-            Json.decodeFromJsonElement<DeliverResponseConfig>(command("set_reply_settings") {
-                put("revision", shown.revision)
-                put("enabled", next.enabled)
-                put("requirements", next.workRequirements)
-            })
+            WireReplySettings.read(command(Command.SetReplySettings(shown.revision, next.enabled, next.work_requirements)))
         }
     }, back)
 }
 
 @Composable
 private fun DeliverResponseSettingsScreen(
-    config: DeliverResponseConfig,
-    onUpdate: suspend ((DeliverResponseConfig) -> DeliverResponseConfig) -> Unit,
+    config: WireReplySettings,
+    onUpdate: suspend ((WireReplySettings) -> WireReplySettings) -> Unit,
     onBack: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -107,7 +98,7 @@ private fun DeliverResponseSettingsScreen(
     var requirementsResult by remember { mutableStateOf<Pair<DeliverResponseWrite, Boolean>?>(null) }
     // A completed write can return before the settings flow reaches this screen. Keep just its field
     // visible, and serialize writes through that acknowledgement so an older value cannot reappear.
-    var waitingForEcho by remember { mutableStateOf<((DeliverResponseConfig) -> DeliverResponseConfig)?>(null) }
+    var waitingForEcho by remember { mutableStateOf<((WireReplySettings) -> WireReplySettings)?>(null) }
     fun currentSettings() = waitingForEcho?.invoke(config) ?: config
 
     val echo = waitingForEcho
@@ -120,7 +111,7 @@ private fun DeliverResponseSettingsScreen(
         if (echo != null && waitingForEcho === echo && echo(config) == config) waitingForEcho = null
     }
 
-    fun submit(kind: DeliverResponseWrite, change: (DeliverResponseConfig) -> DeliverResponseConfig) {
+    fun submit(kind: DeliverResponseWrite, change: (WireReplySettings) -> WireReplySettings) {
         if (writing != null || waitingForEcho != null || confirmLeave) return
         writing = kind
         if (kind == DeliverResponseWrite.TOGGLE) switchFailed = false else requirementsResult = null
@@ -207,7 +198,7 @@ private fun DeliverResponseSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Medium, Alignment.End),
                     ) {
                         FilledTonalButton(
-                            onClick = { submit(DeliverResponseWrite.RESTORE) { it.copy(workRequirements = null) } },
+                            onClick = { submit(DeliverResponseWrite.RESTORE) { it.copy(work_requirements = null) } },
                             enabled = canWrite && (saved.isOverridden || dirty),
                         ) {
                             Text(if (writing == DeliverResponseWrite.RESTORE) "恢复中…" else "恢复默认")
@@ -215,7 +206,7 @@ private fun DeliverResponseSettingsScreen(
                         Button(
                             onClick = {
                                 val stored = draft?.takeUnless { it == saved.defaults }
-                                submit(DeliverResponseWrite.SAVE) { it.copy(workRequirements = stored) }
+                                submit(DeliverResponseWrite.SAVE) { it.copy(work_requirements = stored) }
                             },
                             enabled = canWrite && dirty,
                         ) {

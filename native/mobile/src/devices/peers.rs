@@ -2,17 +2,23 @@
 //! Only confirmed pairings can run owner actions. An invited login has
 //! no entry in the SSH account list, MCP or terminal.
 mod bindings;
+pub(super) mod contract;
 mod family;
 pub(in crate::devices) mod letters;
+mod pending;
 mod rooms;
 mod sync;
 mod transfer;
 
 use super::{
-    Account, Editor, Pipe, Settings, field, installed_account, local_permission, pc, ssh, vps,
+    Account, DeviceCommand, Editor, Pipe, Settings, field, local_permission, owner, pc, ssh, vps,
 };
+use contract::{PeerAddress, PeerDispatch, PeerDraft, PeerOperation};
 use dalapp_kernel::{Credential, Error, Result};
-use dalapp_resident::{Code, Envelope, Intent, PROTOCOL, Response};
+use dalapp_resident::{
+    Code, Envelope, Intent, PROTOCOL, Response,
+    management::{Method, Snapshot},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
@@ -20,11 +26,11 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Book {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    friends: Option<Vec<Value>>,
+    friends: Option<Vec<letters::Friend>>,
     #[serde(default)]
     pub(super) refresh_friends: bool,
     rooms: Vec<Value>,
-    pending: BTreeMap<String, Value>,
+    pending: pending::Requests,
     sync: sync::Ledger,
 }
 
@@ -33,15 +39,100 @@ pub(super) struct Invite {
     challenge: Value,
 }
 
-struct Fault(Value);
+struct Fault {
+    reply: Value,
+    unsent: bool,
+    binding: Option<owner::BindingProblem>,
+}
+
+impl Fault {
+    fn reply(reply: Value) -> Self {
+        Self {
+            reply,
+            unsent: false,
+            binding: None,
+        }
+    }
+}
+
+fn delivered(delivery: ssh::Delivery, read: bool) -> Flow {
+    let unsent = matches!(&delivery, ssh::Delivery::Before(_));
+    match delivery.finish(read) {
+        Ok(mut reply) if !unsent && reply["status"] == "ok" => {
+            reply.get_mut("value").map(Value::take).ok_or_else(|| {
+                if read {
+                    Error::Content.into()
+                } else {
+                    issue("UNCONFIRMED")
+                }
+            })
+        }
+        Ok(reply) => Err(Fault {
+            unsent,
+            ..Fault::reply(reply)
+        }),
+        Err(Error::Io(_) | Error::Unconfirmed) => Err(issue("connection")),
+        Err(error) => {
+            let mut fault = Fault::from(error);
+            fault.unsent = unsent;
+            Err(fault)
+        }
+    }
+}
+
+fn exchange(
+    read: bool,
+    cancel: &dyn Fn() -> bool,
+    mut send: impl FnMut() -> ssh::Delivery,
+) -> Flow {
+    let mut waits = ssh::BACKOFF.into_iter();
+    loop {
+        let result = delivered(send(), read);
+        if read
+            && let Err(e) = &result
+            && (e.reply["status"] == "connection"
+                || e.reply["code"] == "connection"
+                || e.reply["code"] == "BUSY")
+            && let Some(delay) = waits.next()
+        {
+            ssh::pause(delay, cancel)?;
+            continue;
+        }
+        return result;
+    }
+}
 impl From<Error> for Fault {
     fn from(error: Error) -> Self {
-        Self(json!({"status":"error","code":Code::from(error)}))
+        Self::reply(json!({"status":"error","code":Code::from(error)}))
     }
 }
 type Flow<T = Value> = std::result::Result<T, Fault>;
+
+fn dispatch_value(dispatch: PeerDispatch) -> Flow {
+    serde_json::to_value(dispatch).map_err(|_| Error::Content.into())
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T> {
+    serde_json::from_value(value.clone()).map_err(|_| Error::Content)
+}
+
+fn forward<T: serde::de::DeserializeOwned>(
+    link: &mut Link<'_, '_, '_, '_>,
+    remote: bool,
+    intent: Intent,
+) -> Flow<T> {
+    let read = intent.phone_read().ok_or(Error::Denied)?;
+    serde_json::from_value(link.forward(remote, intent)?).map_err(|_| {
+        if read {
+            Fault::from(Error::Content)
+        } else {
+            issue("UNCONFIRMED")
+        }
+    })
+}
+
 fn issue(code: &str) -> Fault {
-    Fault(json!({"status":"error","code":code}))
+    Fault::reply(json!({"status":"error","code":code}))
 }
 fn ok(value: Value) -> Value {
     json!({"status":"ok","value":value})
@@ -69,7 +160,7 @@ impl Destination {
 struct Link<'a, 'b, 'j, 'v> {
     settings: &'a mut Settings<'b, 'j, 'v>,
     destination: Destination,
-    seen: &'a Value,
+    seen: &'a Snapshot,
     pipe: Option<Pipe>,
     cancel: &'a dyn Fn() -> bool,
 }
@@ -90,283 +181,373 @@ impl Link<'_, '_, '_, '_> {
             Destination::Desktop(pc) => pc.persist(self.settings)?,
         })
     }
-    fn route(&mut self, method: &str, data: &Value, read: bool) -> Flow {
-        let frame = json!({"method":method,"secret":self.grant().secret,"home":self.grant().home,
-            "slot":self.seen["slot"],"generation":self.seen["generation"],"switch":self.seen["switch"],
-            "data":data,"more":true});
-        let mut waits = ssh::BACKOFF.into_iter();
-        loop {
-            if (self.cancel)() {
-                return Err(Error::Stale.into());
-            }
-            let result = (|| -> Result<Value> {
-                let account = match &mut self.destination {
-                    Destination::Desktop(pc) => {
-                        return pc.route(self.settings, &frame, self.cancel);
+    fn route(&mut self, method: Method, data: Value, read: bool) -> Flow {
+        let mut request = self
+            .seen
+            .request(method, Some(self.grant().secret.clone()), data);
+        request.more = Some(method == Method::Request);
+        let frame = serde_json::to_value(request).map_err(|_| Fault {
+            unsent: true,
+            ..Fault::from(Error::Invalid)
+        })?;
+        let cancel = self.cancel;
+        exchange(read, cancel, || {
+            let attempt = match &mut self.destination {
+                Destination::Desktop(pc) => {
+                    use dalapp_resident::desktop_link::client::Delivery;
+                    match pc.deliver(self.settings, &frame, cancel, method == Method::Binding) {
+                        Ok(Delivery::Attempted(result)) => ssh::Delivery::Attempted(result),
+                        Ok(Delivery::Before(status)) => ssh::Delivery::Before(Ok(status)),
+                        Err(error) => ssh::Delivery::Before(Err(error)),
                     }
-                    Destination::Ssh(account) => account,
-                };
-                if self.pipe.is_none() {
-                    let (pipe, status) =
-                        Pipe::manager(&self.settings.devices.0.network, account, self.cancel)?;
-                    if status["status"] != "connected" {
-                        return Ok(status);
-                    }
-                    self.pipe = Some(pipe);
                 }
-                self.pipe.as_mut().ok_or(Error::Stale)?.request_bounded(
+                Destination::Ssh(account) => ssh::deliver(
+                    &mut self.pipe,
+                    || Pipe::manager(self.settings, account, cancel),
                     &frame,
-                    self.cancel,
-                    16 << 20,
-                )
-            })();
-            if let Ok(reply) = &result
-                && reply["status"] == "ok"
+                    dalapp_resident::management::owner_frame_limit(),
+                    cancel,
+                ),
+            };
+            if method != Method::Request
+                || !matches!(&attempt, ssh::Delivery::Attempted(Ok(v)) if v["status"] == "ok")
             {
-                if method != "request" {
-                    self.pipe = None;
-                }
-                return Ok(reply["value"].clone());
+                self.pipe = None;
             }
-            self.pipe = None;
-            if read && matches!(&result, Err(Error::Io(_) | Error::Unconfirmed))
-                || read
-                    && result
-                        .as_ref()
-                        .is_ok_and(|v| v["status"] == "connection" || v["code"] == "BUSY")
-            {
-                if let Some(delay) = waits.next() {
-                    ssh::pause(delay, self.cancel)?;
-                    continue;
-                }
-            }
-            return Err(match result {
-                Ok(reply) => Fault(reply),
-                Err(Error::Io(_) | Error::Unconfirmed) if read => issue("connection"),
-                Err(e) if read => e.into(),
-                Err(_) => issue("UNCONFIRMED"),
-            });
-        }
+            attempt
+        })
     }
 
-    fn call(&mut self, remote: bool, data: Value) -> Flow {
-        let intent: Intent = serde_json::from_value(data.clone()).map_err(|_| Error::Invalid)?;
+    fn forward(&mut self, remote: bool, intent: Intent) -> Flow {
         let read = intent.phone_read().ok_or(Error::Denied)?;
         if remote {
-            return self.route("request", &data, read);
+            let data = serde_json::to_value(intent).map_err(|_| Error::Invalid)?;
+            return self.route(Method::Request, data, read);
         }
         if (self.cancel)() {
             return Err(Error::Stale.into());
         }
-        let slot = crate::slot().map_err(|_| Error::Storage)?;
-        let s = &self.settings;
-        if slot
-            .resident(s.handle)
-            .map_err(|_| Error::Stale)?
-            .identity()
-            != s.home
-        {
-            return Err(Error::Stale.into());
-        }
-        let _admission = crate::ADMISSIONS.read().map_err(|_| Error::Storage)?;
-        let resident = Arc::clone(slot.active.as_ref().ok_or(Error::Stale)?);
-        drop(slot);
-        match resident.accept(Envelope {
-            protocol: PROTOCOL,
-            home: Some(s.home.into()),
-            intent,
-        }) {
-            Response::Ok(v) => Ok(v),
-            Response::Error(code) => Err(Fault(json!({"status":"error","code":code}))),
+        local_intent(self.settings, intent)
+    }
+
+    fn act(&mut self, editor: &mut Editor, op: PeerOperation) -> Flow {
+        use PeerOperation::*;
+        match op {
+            Friends => letters::refresh(self),
+            People { remote } => Ok(serde_json::to_value(letters::contacts(self, remote)?)
+                .map_err(|_| Error::Content)?),
+            Conversation { target, viewed } => letters::sync(self, &target, viewed),
+            Read { remote, input } if input.phone_read() == Some(true) => {
+                let show_actions = matches!(
+                    input,
+                    Intent::PeerDialog {
+                        owner_notes: true,
+                        ..
+                    }
+                );
+                let result = self.forward(remote, input)?;
+                if show_actions {
+                    let page: dalapp_resident::dialog::DialogPage =
+                        serde_json::from_value(result).map_err(|_| Error::Content)?;
+                    return Ok(serde_json::to_value(page.owner_view()).map_err(|_| Error::Content)?);
+                }
+                Ok(result)
+            }
+            Translate {
+                remote,
+                input: input @ Intent::TranslateMessage { .. },
+            } => self.forward(remote, input),
+            Submit { remote, input } => {
+                match self.submit(remote, input.address(), Some(input), None)? {
+                    PeerDispatch::Sent => Ok(Value::Null),
+                    // Settling a previous request never submits the new draft.
+                    _ => Err(issue("RECEIPT")),
+                }
+            }
+            Receipt { remote, input } => dispatch_value(self.submit(remote, input, None, None)?),
+            Dismiss {
+                remote,
+                input,
+                request,
+            } => {
+                self.submit(remote, input, None, Some(request))?;
+                Ok(Value::Null)
+            }
+            RoomRoster { .. }
+            | Rooms
+            | PairRoom { .. }
+            | UnpairRoom { .. }
+            | Room { .. }
+            | CreateRoom { .. }
+            | InviteRoom { .. }
+            | RoomPost { .. } => rooms::manage(self, op),
+            Transfer {
+                remote,
+                source,
+                space,
+                directory,
+                name,
+            } => transfer::copy(self, remote, source, space, directory, name),
+            Invite { .. } | Members | Accept { .. } | Remove { .. } | InspectReply { .. } => {
+                family::manage(self, editor, op)
+            }
+            Sync | Settings | Scope { .. } | Resolve { .. } => sync::manage(self, op),
+            ModelChoices { target } => bindings::model_choices(self, target),
+            Sources | Publish { .. } | Withdraw { .. } => bindings::manage(self, op),
+            Guest { .. }
+            | RoomCounts
+            | RoomPlan { .. }
+            | RoomLink { .. }
+            | Read { .. }
+            | Translate { .. } => Err(Error::Denied.into()),
         }
     }
 
-    fn act(&mut self, editor: &mut Editor, data: &Value) -> Flow {
-        let remote = data["remote"] == true;
-        match field(data, "op")? {
-            "friends" => letters::refresh(self),
-            "conversation" => letters::sync(self, data),
-            "read" => {
-                let input = &data["input"];
-                let intent: Intent =
-                    serde_json::from_value(input.clone()).map_err(|_| Error::Invalid)?;
-                if intent.phone_read() != Some(true) {
-                    return Err(Error::Denied.into());
-                }
-                self.call(remote, input.clone())
-            }
-            "translate" => {
-                let input = &data["input"];
-                let intent: Intent =
-                    serde_json::from_value(input.clone()).map_err(|_| Error::Invalid)?;
-                if !matches!(intent, Intent::TranslateMessage { .. }) {
-                    return Err(Error::Denied.into());
-                }
-                self.call(remote, input.clone())
-            }
-            "rooms" | "pair_room" | "unpair_room" | "room" | "create_room" | "invite_room"
-            | "room_post" => rooms::manage(self, data),
-            "transfer" => transfer::copy(self, data),
-            "invite" | "members" | "accept" | "remove" | "inspect_reply" => {
-                family::manage(self, editor, data)
-            }
-            "sync" | "settings" | "scope" | "resolve" => sync::manage(self, data),
-            "sources" | "publish" | "withdraw" => bindings::manage(self, data),
-            "submit" | "receipt" | "dismiss" => self.submit(remote, data),
-            _ => Err(Error::Invalid.into()),
-        }
-    }
-
-    fn submit(&mut self, remote: bool, data: &Value) -> Flow {
-        let mut input = data["input"].clone();
-        let action = field(&input, "action")?.to_owned();
-        let mut lookup = match action.as_str() {
-            "send" => json!({"action":"lookup","target":input["target"]}),
-            "commission" => json!({"action":"commission_receipt","target":input["target"]}),
-            "send_group" => json!({"action":"post_receipt","room":input["room"]}),
-            "continue_work" => {
-                json!({"action":"lookup_work","target":input["target"],"id":input["input"]["id"]})
-            }
-            _ => return Err(Error::Denied.into()),
-        };
-        let address = format!("{remote}:{lookup}");
-        let existing = self.book().pending.get(&address).cloned();
-        if data["op"] == "dismiss" {
-            if existing.as_ref() != Some(&data["request"]) {
+    fn submit(
+        &mut self,
+        remote: bool,
+        destination: PeerAddress,
+        draft: Option<PeerDraft>,
+        dismiss: Option<String>,
+    ) -> Flow<PeerDispatch> {
+        let existing = self
+            .book()
+            .pending
+            .get(remote, &destination)
+            .map(str::to_owned);
+        if let Some(request) = dismiss {
+            if existing.as_ref() != Some(&request) {
                 return Err(Error::Stale.into());
             }
-            self.book().pending.remove(&address);
+            self.book().pending.remove(remote, &destination);
             self.save()?;
-            return Ok(Value::Null);
+            return Ok(PeerDispatch::None);
         }
         if let Some(request) = existing {
-            lookup["request"] = request.clone();
-            match self.call(remote, lookup) {
-                Ok(value) => {
-                    self.book().pending.remove(&address);
+            match forward::<i64>(self, remote, destination.clone().receipt(request.clone())) {
+                Ok(_) => {
+                    self.book().pending.remove(remote, &destination);
                     self.save()?;
-                    return Ok(json!({"found":value}));
+                    return Ok(PeerDispatch::Found);
                 }
-                Err(e) if e.0["code"] == "missing" => return Ok(json!({"pending":request})),
+                Err(e) if e.reply["code"] == "missing" => {
+                    return Ok(PeerDispatch::Pending { request });
+                }
                 Err(e) => return Err(e),
             }
         }
 
-        if data["op"] == "receipt" {
-            return Ok(Value::Null);
-        }
-        let request = json!(id()?);
-        if matches!(action.as_str(), "continue_work" | "send_group") {
-            input["input"]["request"] = request.clone();
-        } else {
-            input["request"] = request.clone();
-        }
-        if action == "continue_work" {
-            input["input"]["compaction"] =
-                self.call(remote, json!({"action":"compression_preference"}))?;
-        }
-        self.book().pending.insert(address.clone(), request);
+        let Some(draft) = draft else {
+            return Ok(PeerDispatch::None);
+        };
+        let request = id()?;
+        let input = draft.finish(self, remote, request.clone())?;
+        self.book()
+            .pending
+            .insert(remote, destination.clone(), request);
         self.save()?;
-        let result = self.call(remote, input);
+        let result = match &destination {
+            PeerAddress::Send { .. } => {
+                forward::<dalapp_kernel::Receipt>(self, remote, input).map(drop)
+            }
+            PeerAddress::Commission { .. }
+            | PeerAddress::ContinueWork { .. }
+            | PeerAddress::SendGroup { .. } => forward::<i64>(self, remote, input).map(drop),
+        };
         if let Err(e) = &result
             && !e.refused()
         {
             return Err(issue("RECEIPT"));
         }
-        self.book().pending.remove(&address);
+        self.book().pending.remove(remote, &destination);
         self.save()?;
-        result
+        result.map(|()| PeerDispatch::Sent)
     }
 }
 
 impl Fault {
+    /// The failure the owner sees; a permission request reports `permission`.
+    fn code(&self) -> &str {
+        self.reply["code"]
+            .as_str()
+            .or(self.reply["status"].as_str())
+            .unwrap_or("error")
+    }
+    fn into_failure(self) -> owner::HostFailure {
+        owner::failure(self.code().to_owned(), self.binding)
+    }
     fn refused(&self) -> bool {
-        matches!(
-            self.0["code"].as_str(),
-            Some(
-                "busy"
-                    | "denied"
-                    | "stale"
-                    | "invalid"
-                    | "missing"
-                    | "conflict"
-                    | "budget"
-                    | "AUTH"
-                    | "CHANGED"
-                    | "PC_IDENTITY"
-                    | "PC_OFFLINE"
-                    | "INACTIVE"
+        self.unsent
+            || matches!(
+                self.reply["code"].as_str(),
+                Some(
+                    "busy"
+                        | "BUSY"
+                        | "denied"
+                        | "stale"
+                        | "invalid"
+                        | "missing"
+                        | "conflict"
+                        | "budget"
+                        | "AUTH"
+                        | "CHANGED"
+                        | "PC_IDENTITY"
+                        | "PC_OFFLINE"
+                        | "INACTIVE"
+                )
             )
-        )
     }
 }
 
 pub(super) fn request(
     s: &mut Settings<'_, '_, '_>,
     editor: &mut Editor,
-    req: &Value,
+    command: DeviceCommand,
+    lan: bool,
 ) -> Result<Value> {
-    let data = &req["data"];
-    if data["op"] == "room_counts" {
-        return Ok(ok(rooms::local_counts(s)?));
+    let context = match &command {
+        DeviceCommand::Host { input, .. } => input.reply_context(),
+        DeviceCommand::Collaborate {
+            data:
+                PeerOperation::Room { .. }
+                | PeerOperation::RoomRoster { .. }
+                | PeerOperation::RoomLink { forget: None, .. },
+            ..
+        } => owner::ReplyContext::RoomSync,
+        _ => owner::ReplyContext::General,
+    };
+    match request_inner(s, editor, command, lan) {
+        Ok(reply) => owner::response(Ok(reply), None, context),
+        Err(fault) => owner::response(Ok(fault.reply), fault.binding, context),
     }
-    if data["op"] == "room_link" {
-        return Ok(match rooms::local_link(s, data) {
-            Ok(value) => ok(value),
-            Err(Fault(reply)) => reply,
-        });
+}
+
+fn local_intent(s: &Settings<'_, '_, '_>, intent: Intent) -> Flow {
+    let slot = crate::slot().map_err(|_| Error::Storage)?;
+    if slot
+        .resident(s.handle)
+        .map_err(|_| Error::Stale)?
+        .identity()
+        != s.home
+    {
+        return Err(Error::Stale.into());
     }
+    let _admission = crate::ADMISSIONS.read().map_err(|_| Error::Storage)?;
+    let resident = Arc::clone(slot.active.as_ref().ok_or(Error::Stale)?);
+    drop(slot);
+    match resident.accept(Envelope {
+        protocol: PROTOCOL,
+        home: Some(s.home.into()),
+        intent,
+    }) {
+        Response::Ok(v) => Ok(v),
+        Response::Error(code) => Err(Fault::reply(json!({"status":"error","code":code}))),
+    }
+}
+
+// A draft projection reads a snapshot only. It cannot acquire a route or commit a write.
+pub(super) fn preview(s: &mut Settings<'_, '_, '_>, op: PeerOperation) -> Result<Value> {
+    let PeerOperation::RoomPlan {
+        room,
+        revision,
+        mentions,
+        everyone,
+        text,
+        files,
+        visible,
+        seen_revision,
+        candidates,
+    } = op
+    else {
+        return Err(Error::Invalid);
+    };
+    let result = rooms::plan(
+        s,
+        room,
+        revision,
+        mentions,
+        everyone,
+        text,
+        files,
+        visible,
+        seen_revision,
+        candidates,
+    );
+    let reply = match result {
+        Ok(value) => ok(value),
+        Err(fault) => fault.reply,
+    };
+    owner::response(Ok(reply), None, owner::ReplyContext::General)
+}
+
+fn request_inner(
+    s: &mut Settings<'_, '_, '_>,
+    editor: &mut Editor,
+    command: DeviceCommand,
+    lan: bool,
+) -> Flow {
     let network = s.devices.0.network.clone();
     let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
     let vm = s.env.get_java_vm().map_err(|_| Error::Storage)?;
     let vault = s.vault;
-    let cancel = || {
-        network.route_epoch().ok() != Some(epoch)
-            || vm
-                .attach_current_thread()
-                .ok()
-                .and_then(|mut env| {
-                    env.call_method(vault, "cancelled", "()Z", &[])
-                        .and_then(|v| v.z())
-                        .ok()
-                })
-                .unwrap_or(true)
+    let cancel = || network.route_epoch().ok() != Some(epoch) || super::interrupted(&vm, vault);
+    let (route, op) = match command {
+        DeviceCommand::Collaborate { route, data } => (route, data),
+        DeviceCommand::Computer { route, input } => {
+            return Ok(pc::request(
+                s,
+                route,
+                lan,
+                pc::Operation::Control(input),
+                &cancel,
+            )?);
+        }
+        DeviceCommand::Host { route, input } if route.windows => {
+            let home = route.seen.as_ref().map_or("", |view| view.home.as_str());
+            let call = input.prepare(home)?;
+            return Ok(pc::request(
+                s,
+                route,
+                lan,
+                pc::Operation::Host(call),
+                &cancel,
+            )?);
+        }
+        _ => return Err(Error::Invalid.into()),
     };
-    if req["windows"] == true && req["method"] != "collaborate" {
-        return pc::request(s, req, &cancel);
-    }
-    let result = if data["op"] == "guest" {
-        family::guest(s, req, &cancel)
+    let result = if let PeerOperation::Guest { input } = op {
+        family::guest(s, input, lan, &cancel)
+    } else if let PeerOperation::RoomCounts = op {
+        return Ok(ok(json!(rooms::local_counts(s)?)));
+    } else if let PeerOperation::RoomLink { room, forget } = op {
+        rooms::local_link(s, room, forget.as_deref())
     } else {
-        let destination = if req["windows"] == true {
-            let device = pc::selected(s, req)?;
-            if let Some(permission) = device.permission(req) {
+        let destination = if route.windows {
+            let device = pc::selected(s, &route)?;
+            if let Some(permission) = device.permission(lan) {
                 return Ok(permission);
             }
             Destination::Desktop(device)
         } else {
-            let account = installed_account(&s.accounts, req)
-                .filter(|a| a.verified(req["account"].as_str().unwrap_or_default()))
-                .cloned()
-                .ok_or(Error::Stale)?;
-            if req["lan"] != true
-                && let Some(permission) = local_permission(&account.host)
-            {
+            let account = s
+                .account(&route.account, route.pin.as_deref().ok_or(Error::Stale)?)?
+                .clone();
+            if !lan && let Some(permission) = local_permission(&account.host) {
                 return Ok(permission);
             }
             if account.management.is_none() {
-                return Err(Error::Denied);
+                return Err(Error::Denied.into());
             }
             Destination::Ssh(account)
         };
-        let seen = &req["seen"];
+        let seen = route.seen.as_ref().ok_or(Error::Denied)?;
         let grant = destination.grant();
         if grant.home.is_empty()
-            || seen["home"] != grant.home
-            || seen["authorized"] != true
+            || seen.home != grant.home
+            || !seen.authorized
             || grant.home == s.home
         {
-            return Err(Error::Denied);
+            return Err(Error::Denied.into());
         }
         let mut link = Link {
             settings: s,
@@ -375,10 +556,7 @@ pub(super) fn request(
             pipe: None,
             cancel: &cancel,
         };
-        link.act(editor, data)
+        link.act(editor, op)
     };
-    Ok(match result {
-        Ok(value) => ok(value),
-        Err(Fault(reply)) => reply,
-    })
+    result.map(ok)
 }

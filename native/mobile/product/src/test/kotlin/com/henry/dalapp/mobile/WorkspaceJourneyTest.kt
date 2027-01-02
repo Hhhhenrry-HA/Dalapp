@@ -5,6 +5,14 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireAccess
+import com.henry.dalapp.contract.resident.WireEntryKey
+import com.henry.dalapp.contract.resident.WireWorkspaceNaming
+import com.henry.dalapp.contract.resident.WireDocumentAction
+import com.henry.dalapp.contract.resident.WireDocumentChoice
+import com.henry.dalapp.contract.resident.WireDocumentShare
+import com.henry.dalapp.contract.resident.WireSharedChildren
 import com.henry.dalapp.integration.documentChunk
 import com.henry.dalapp.integration.systemDocuments as documents
 import com.henry.dalapp.session.UiMessages
@@ -35,60 +43,54 @@ internal class WorkspaceJourneyTest : OriginalScreenJourney() {
             a.folder(base, ".hidden")
             a.folder(base, "隐藏\u200F目录")
             b.create(b.list("", "", 0).directory, "稿件.txt", "other")
-            val space = h.documents("choices").jsonArray.single {
-                it.jsonObject.getValue("space").jsonObject.string("project") == a.project.id
-            }.jsonObject.getValue("space")
-            val current = h.documents("grant") { put("space", space) }.jsonObject
-            val root = current.getValue("root").jsonObject.string("id")
-            val entry = h.documents("children") { put("id", root) }.jsonObject
-                .getValue("entries").jsonArray.single().jsonObject
-            val id = entry.string("id")
-            assertTrue(h.documents("child") { put("parent", root); put("id", id) }.jsonPrimitive.boolean)
+            val space = h.documents(WireDocumentAction.Choices).jsonArray.map(WireDocumentChoice::read)
+                .single { it.space.project == a.project.space.project }.space
+            assertEquals(a.project.space, space)
+            val current = WireDocumentShare.read(h.documents(WireDocumentAction.Grant(space)))
+            val root = current.root.id
+            val id = WireSharedChildren.read(h.documents(WireDocumentAction.Children(root))).entries.single().id
+            assertTrue(h.documents(WireDocumentAction.Child(root, id)).jsonPrimitive.boolean)
             val hidden = a.list("", "", 0).entries.single { it.name == "Credentials.json" }
             for (file in listOf(hidden, b.list("", "", 0).entries.single())) {
-                val forged = id.substringBeforeLast(':') + ":" + file.key.string("id")
+                val forged = id.substringBeforeLast(':') + ":" + file.key.id
                 assertTrue(runCatching { h.documentChunk(forged, 0, 1) }.exceptionOrNull() is NativeBinding.Failure)
             }
             val history = resident.chat.page(other).stamp.history
-            val removed = h.command("delete_contact") {
-                put("target", h.target(other)); put("history", history); put("name", "副本")
-            }.jsonObject
+            val removed = h.command(Command.DeleteContact(h.recipient(other), "副本", history)).jsonObject
             assertFalse(removed.getValue("documents_revoked").jsonPrimitive.boolean)
             current to id
         }
         home(false).use { h ->
             val resident = AndroidResident { h }
-            val space = grant.getValue("space").jsonObject
-            val owner = space.getValue("target").jsonObject.string("assistant")
-            assertEquals(grant, h.documents("current"))
+            val space = grant.space
+            val owner = space.target.assistant
+            assertEquals(grant, WireDocumentShare.read(h.documents(WireDocumentAction.Current)))
             fun block(offset: Int) = h.documentChunk(document, offset.toLong(), 65536)
             val first = block(0)
             assertArrayEquals(content.encodeToByteArray(), first + block(first.size))
             val binding = WorkspaceBinding(resident, owner, resident.workspaceProjects(owner).single())
             binding.edit(binding.list("", "", 0).entries.single { it.name == "稿件.txt" }, "修订")
             assertTrue(runCatching { block(0) }.exceptionOrNull() is NativeBinding.Failure)
-            fun revoke() = h.documents("revoke") { put("token", grant.string("token")) }
+            fun revoke() = h.documents(WireDocumentAction.Revoke(grant.token))
             revoke()
-            assertEquals(JsonNull, h.documents("current"))
-            val again = h.documents("grant") { put("space", space) }.jsonObject
+            assertEquals(JsonNull, h.documents(WireDocumentAction.Current))
+            val again = WireDocumentShare.read(h.documents(WireDocumentAction.Grant(space)))
             assertTrue(runCatching { revoke() }.exceptionOrNull() is HomeFailure)
-            assertTrue(runCatching { h.documents("stat") {
-                put("id", grant.getValue("root").jsonObject.string("id"))
-            } }.exceptionOrNull() is HomeFailure)
-            assertEquals(again, h.documents("current"))
-            for (access in listOf("read", "write")) h.command("set_project_access") {
-                put("target", h.target(owner)); put("project", binding.project.id); put("access", access)
+            assertTrue(runCatching {
+                h.documents(WireDocumentAction.Stat(grant.root.id))
+            }.exceptionOrNull() is HomeFailure)
+            assertEquals(again, WireDocumentShare.read(h.documents(WireDocumentAction.Current)))
+            for (access in listOf(WireAccess.Read, WireAccess.Write)) {
+                h.command(Command.SetProjectAccess(h.recipient(owner), binding.project.space.project, access))
             }
-            assertEquals(JsonNull, h.documents("current"))
-            assertTrue(runCatching { h.documents("grant") { put("space", space) } }.exceptionOrNull() is HomeFailure)
-            val latest = h.documents("choices").jsonArray.single().jsonObject.getValue("space")
-            h.documents("grant") { put("space", latest) }
+            assertEquals(JsonNull, h.documents(WireDocumentAction.Current))
+            assertTrue(runCatching { h.documents(WireDocumentAction.Grant(space)) }.exceptionOrNull() is HomeFailure)
+            val latest = WireDocumentChoice.read(h.documents(WireDocumentAction.Choices).jsonArray.single()).space
+            h.documents(WireDocumentAction.Grant(latest))
             val history = resident.chat.page(owner).stamp.history
-            val removed = h.command("delete_contact") {
-                put("target", h.target(owner)); put("history", history); put("name", "原稿")
-            }.jsonObject
+            val removed = h.command(Command.DeleteContact(h.recipient(owner), "原稿", history)).jsonObject
             assertTrue(removed.getValue("documents_revoked").jsonPrimitive.boolean)
-            assertEquals(JsonNull, h.documents("current"))
+            assertEquals(JsonNull, h.documents(WireDocumentAction.Current))
         }
     }
 
@@ -106,7 +108,7 @@ internal class WorkspaceJourneyTest : OriginalScreenJourney() {
             val binding = WorkspaceBinding(resident, id, project)
             suspend fun root() = binding.list("", "", 0)
             val base = root().directory
-            suspend fun receive(directory: JsonObject, onRead: suspend () -> Unit = {}) {
+            suspend fun receive(directory: WireEntryKey, onRead: suspend () -> Unit = {}) {
                 val stream = object : ByteArrayInputStream("新稿".encodeToByteArray()) {
                     override fun close() {
                         super.close()
@@ -134,10 +136,8 @@ internal class WorkspaceJourneyTest : OriginalScreenJourney() {
             assertTrue(replacement.entries.isEmpty())
             val revoked = runCatching {
                 receive(replacement.directory) {
-                    for (access in listOf("read", "write")) h.command("set_project_access") {
-                        put("target", h.target(id))
-                        put("project", project.id)
-                        put("access", access)
+                    for (access in listOf(WireAccess.Read, WireAccess.Write)) {
+                        h.command(Command.SetProjectAccess(h.recipient(id), project.space.project, access))
                     }
                 }
             }
@@ -147,6 +147,15 @@ internal class WorkspaceJourneyTest : OriginalScreenJourney() {
             current.create(replacement.directory, "Résumé.md", "移动前的正文")
             val before = current.list("", "", 0)
             val branch = before.entries.single { it.directory }
+            assertTrue(branch.empty_first)
+            assertNull(before.next)
+            val move = WireWorkspaceNaming.Move(branch.path)
+            for (invalid in listOf("bad:name", "../out", "${branch.path}/nested", "界".repeat(81))) {
+                assertTrue(current.names.preview(move, invalid).invalid)
+                assertTrue(runCatching { current.relocate(branch, invalid, false) }.exceptionOrNull() is HomeFailure)
+            }
+            assertNull(current.names.preview(move, " ${branch.path} ").value)
+            assertEquals("资料", current.names.preview(move, " 资料 ").value)
             assertTrue(runCatching { current.relocate(branch, file, false) }.exceptionOrNull() is HomeFailure)
             assertEquals(before, current.list("", "", 0))
             current.relocate(branch, "资料", true)
@@ -155,6 +164,23 @@ internal class WorkspaceJourneyTest : OriginalScreenJourney() {
             assertEquals("移动前的正文", current.text(moved))
             assertTrue(runCatching { current.remove(branch) }.exceptionOrNull() is HomeFailure)
             assertEquals("原稿", current.text(files.single { it.name == file }))
+
+            // A valid destination can still make a nested empty directory too long.
+            // The failed move must roll back the entire branch, including the new parent.
+            val segment = "a".repeat(240)
+            current.folder(before.directory, segment)
+            val parent = current.list(segment, "", 0).directory
+            current.folder(parent, segment)
+            current.folder(before.directory, "tree")
+            current.folder(current.list("tree", "", 0).directory, "b".repeat(32))
+            val snapshot = current.list("", "", 0)
+            val tree = snapshot.entries.single { it.path == "tree" }
+            val destination = "$segment/$segment/tree"
+            assertEquals(destination, current.names.preview(WireWorkspaceNaming.Move(tree.path), destination).value)
+            assertTrue(runCatching { current.relocate(tree, destination, false) }.exceptionOrNull() is HomeFailure)
+            assertEquals(snapshot, current.list("", "", 0))
+            assertTrue(current.list("$segment/$segment", "", 0).entries.isEmpty())
+            assertEquals("b".repeat(32), current.list("tree", "", 0).entries.single().name)
         }
     }
 
@@ -219,8 +245,8 @@ internal class WorkspaceJourneyTest : OriginalScreenJourney() {
                 respond = { request ->
                     if (request.body.contains("call-file_read")) frame(buildJsonObject { put("content", "已核对年报") }, "stop")
                     else tool("file_read", buildJsonObject {
-                        put("project", project.id)
-                        put("version", entry.key.string("id"))
+                        put("project", project.space.project)
+                        put("version", entry.key.id)
                     })
                 }
                 icon(getString(R.string.composer_send))

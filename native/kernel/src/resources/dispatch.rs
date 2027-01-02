@@ -536,10 +536,11 @@ impl Resources<'_> {
                         &options,
                         info,
                         if index == 0 { unavailable } else { 0 },
-                    );
+                    )?;
+                    let encoded = serde_json::to_string(&image).map_err(|_| Error::Storage)?;
                     tx.execute(
                         "UPDATE res_files SET image_info=? WHERE id=?",
-                        params![image.to_string(), version.id],
+                        params![encoded, version.id],
                     )?;
                     version.image = Some(image);
                 }

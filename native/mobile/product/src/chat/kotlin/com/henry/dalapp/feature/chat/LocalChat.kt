@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.compose.runtime.*
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
@@ -15,7 +17,7 @@ import kotlinx.serialization.json.*
  * tickets come from the same resident. A page can disappear without stopping a run. */
 internal class LocalChat(
     val owner: String,
-    val thread: WorkHead?,
+    val thread: WireWorkHead?,
     val resident: AndroidResident,
     val models: AssistantModels,
     private val scope: CoroutineScope,
@@ -31,16 +33,16 @@ internal class LocalChat(
         private set
     var older by mutableStateOf<List<PrivateTurn>>(emptyList())
         private set
-    private var before by mutableStateOf<JsonObject?>(null)
+    private var before by mutableStateOf<WireChatCursor?>(null)
     private var beforeWork by mutableStateOf<Long?>(null)
     val hasEarlier get() = before != null || beforeWork != null
     var profiles by mutableStateOf<List<ProviderProfile>>(emptyList())
         private set
-    var model by mutableStateOf<ChatModel?>(null)
+    var model by mutableStateOf<WireComposer?>(null)
         private set
     var settings by mutableStateOf(CompressionPreference())
         private set
-    var jobs by mutableStateOf<List<WorkHead>>(emptyList())
+    var jobs by mutableStateOf(WireWorkListing(emptyList()))
         private set
     var frame by mutableStateOf<ReplyFrame?>(null)
         private set
@@ -66,7 +68,7 @@ internal class LocalChat(
     val stamp get() = page?.stamp ?: work?.let { ChatStamp(owner, it.selection, it.policy, 0) }
     val turns get() = older + (page?.turns ?: work?.turns).orEmpty().asReversed()
     val preset get() = model?.let { selected ->
-        profiles.asSequence().filter { it.id == selected.service }.flatMap { it.toPresets() }
+        profiles.asSequence().filter { it.id == selected.selected?.service }.flatMap { it.toPresets() }
             .singleOrNull { it.id == selected.record }?.copy(reasoningLevel = selected.effort)
     }
 
@@ -148,7 +150,7 @@ internal class LocalChat(
                 if (!next.active || prior?.position != next.position) load(following = true)
                 val local = submitted == turn.run
                 if (!next.active && local) submitted = null
-                if ((local || prior?.active == true) && !next.active && next.phase == "Answered" && focusSeq == null) {
+                if ((local || prior?.active == true) && !next.active && next.phase == WirePhase.Answered && focusSeq == null) {
                     (page?.turns ?: work?.turns)?.firstOrNull { it.version == turn.run }
                         ?.takeIf { it.lines.lastOrNull()?.role == MessageRole.ASSISTANT }?.let(answered)
                 }
@@ -175,12 +177,7 @@ internal class LocalChat(
     suspend fun attachment(file: MessageAttachment): ByteArray {
         return verifiedFile(file.sizeBytes, file.sha256) { offset ->
             resident.read {
-                command("attachment") {
-                    put("target", target(owner))
-                    thread?.let { put("thread", it.id) }
-                    put("id", file.id)
-                    put("offset", offset)
-                }.jsonArray
+                command(Command.Attachment(recipient(owner), thread?.id, file.id, offset)).jsonArray
             }
         }
     }
@@ -204,15 +201,19 @@ internal class LocalChat(
         load()
         observation++
     }
-    fun moreWorks() = submit { jobs = jobs + chat.works(owner, jobs.lastOrNull()?.run) }
+    fun moreWorks() = submit {
+        val current = jobs
+        val page = chat.works(owner, current.more ?: return@submit)
+        if (jobs === current) jobs = page.copy(items = current.items + page.items)
+    }
 
     fun send(draft: EditorDraft, later: Boolean) {
         if (saving || !ready) return
         val chosen = model ?: return
-        val letter = Letter(
-            AgentMessage(role = MessageRole.USER, content = draft.text, attachments = draft.files),
-            chosen.record ?: return,
+        val letter = WireLetter(
+            WireUserMessage(UUID.randomUUID().toString(), draft.text, draft.files.map { it.wireAttachment() }, System.currentTimeMillis()),
             chosen.revision,
+            chosen.record ?: return,
             chosen.mode,
             during = frame?.takeIf { it.active }?.ref?.run?.toString(),
             later = later
@@ -223,7 +224,7 @@ internal class LocalChat(
 
     fun retry(row: SentLetter) = post(row, row.letter, null)
 
-    private fun post(retry: SentLetter?, letter: Letter, draft: EditorDraft?) {
+    private fun post(retry: SentLetter?, letter: WireLetter, draft: EditorDraft?) {
         val shown = stamp ?: return
         val job = work
         val running = frame?.takeIf { it.active && retry == null }
@@ -234,7 +235,7 @@ internal class LocalChat(
                 val intent = if (retry == null) MailIntent.Send(address, letter) else MailIntent.Retry(retry)
                 try {
                     submitted = chat.post(shown, job, running, intent, choice) {
-                        if (draft?.text == letter.message.content && draft.files == letter.message.attachments) draft.detach()
+                        if (draft?.text == letter.message.content && draft.files.map { it.wireAttachment() } == letter.message.attachments) draft.detach()
                     }
                 } finally {
                     load()
@@ -274,7 +275,7 @@ internal class LocalChat(
         }
     }
 
-    fun decide(review: ChatReview, accepted: JsonObject?, focused: () -> Boolean, done: () -> Unit) = submit {
+    fun decide(review: ChatReview, accepted: ReviewAnswer, focused: () -> Boolean, done: () -> Unit) = submit {
         val visible = checkNotNull(frame)
         check(visible.ref == review.ref && visible.review == review.operation && visible.delegation == review.delegation)
         review.decide(resident, accepted, focused)
@@ -360,21 +361,22 @@ internal class LocalChat(
             val shown = stamp ?: return@reports
             val one = if (thread == null) chat.locate(shown, turn.seq, limit = 1).turns
                 else chat.locateWork(owner, thread.id, turn.seq, limit = 1).turns
-            val result = one.firstOrNull { it.seq == turn.seq && it.version == turn.version }
+            val line = one.firstOrNull { it.seq == turn.seq && it.version == turn.version }
                 ?.lines?.firstOrNull { it.id == message.id && it.content == message.content }
-                ?.translation ?: return@reports
-            if (result.outcome != "sent") {
-                showTranslation(turn, message, result)
+                ?: return@reports
+            val result = line.translation ?: return@reports
+            if (result.outcome != WireTranslationOutcome.Sent) {
+                showTranslation(turn, message, WireTranslationUpdate(result, line.translateKey))
                 return@reports
             }
         }
     }
 
-    private suspend fun showTranslation(turn: PrivateTurn, message: AgentMessage, result: MessageTranslation) {
+    private suspend fun showTranslation(turn: PrivateTurn, message: AgentMessage, result: WireTranslationUpdate) {
         fun List<PrivateTurn>.translated() = map { item ->
             if (item.seq != turn.seq || item.version != turn.version) item else
             item.copy(lines = item.lines.map {
-                if (it.id == message.id && it.content == message.content) it.copy(translation = result) else it
+                if (it.id == message.id && it.content == message.content) it.copy(translation = result.translation, translateKey = result.translate_key) else it
             })
         }
         updates.withLock {
@@ -389,7 +391,7 @@ internal class LocalChat(
         else chat.compact(job, request, choice)
         load()
     }
-    fun removeWork(shown: WorkHead, draft: EditorDraft, done: () -> Unit) = submit {
+    fun removeWork(shown: WireWorkHead, draft: EditorDraft, done: () -> Unit) = submit {
         draft.sending()
         chat.remove(shown)
         draft.detach()

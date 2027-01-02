@@ -17,14 +17,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import com.henry.dalapp.ui.navigation.Route
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
 import kotlinx.serialization.json.*
-
-private fun JsonObject.textFor(key: String) = this[key]?.jsonPrimitive?.contentOrNull.orEmpty()
 
 internal val String.providerLabel: Int get() = when (this) {
     "tavily" -> R.string.ext_tavily
@@ -41,86 +40,92 @@ internal val String.providerLabel: Int get() = when (this) {
 private data class HeaderDraft(val name: String = "", val value: String = "", val saved: Boolean = false)
 
 private class ToolForm(
-    val row: JsonObject? = null,
-    val config: JsonObject = JsonObject(emptyMap()),
-    val channel: JsonObject? = null,
+    val provider: String = WireKind.Mcp.key,
+    val item: WireItem? = null,
+    private val seen: List<String> = emptyList(),
+    private val storedKey: Boolean = false,
+    headerNames: List<String> = emptyList(),
+    config: WireToolFields? = null,
+    val maxResults: Int = 0,
+    private val channel: WireChannelSelection? = null,
 ) {
-    val item = row?.getValue("item")?.jsonObject
-    val owner = item?.textFor("owner").orEmpty()
-    val seen = row?.getValue("grant")?.jsonArray ?: JsonArray(emptyList())
-    val profile = config["profile"]?.jsonObject
-    val hasKey get() = row?.textFor("has_key") == "true" && endpoint == config.textFor("endpoint")
-    var grants by mutableStateOf(seen.map { it.jsonPrimitive.content }.toSet())
-    var name by mutableStateOf(item?.textFor("name").orEmpty())
-    var endpoint by mutableStateOf(config.textFor("endpoint"))
+    val owner = item?.owner.orEmpty()
+    private val savedEndpoint = when (config) {
+        is WireToolFields.WebSearch -> config.endpoint
+        is WireToolFields.Image -> config.endpoint
+        is WireToolFields.MediaGen -> config.endpoint
+        is WireToolFields.Mcp -> config.endpoint
+        WireToolFields.WebFetch, null -> ""
+    }
+    val hasKey = storedKey
+    var grants by mutableStateOf(seen.toSet())
+    var name by mutableStateOf(item?.name.orEmpty())
+    var endpoint by mutableStateOf(savedEndpoint)
     var token by mutableStateOf("")
     var clear by mutableStateOf(false)
-    var limit by mutableStateOf(config.textFor("max_results"))
-    var fields by mutableStateOf((profile ?: config).mapValues { it.value.jsonPrimitive.contentOrNull.orEmpty() })
+    var limit by mutableStateOf((config as? WireToolFields.WebSearch)?.max_results)
+    var profile by mutableStateOf((config as? WireToolFields.Image)?.profile)
+    var model by mutableStateOf((config as? WireToolFields.MediaGen)?.model)
+    var mapping by mutableStateOf(false)
+    val waiting get() = preview.busy || mapping
     var prompt by mutableStateOf("")
     val preview = PreviewAction()
     val headers = mutableStateListOf<HeaderDraft>().apply {
-        row?.get("header_names")?.jsonArray?.forEach { add(HeaderDraft(it.jsonPrimitive.content, saved = true)) }
+        headerNames.forEach { add(HeaderDraft(it, saved = true)) }
     }
     fun address(value: String) {
         if (value != endpoint) {
             endpoint = value
+            // Never carry freshly typed secrets to another address. Saved
+            // references stay opaque until Rust checks the destination.
             token = ""
-            headers.clear()
-            clear = false
+            headers.indices.forEach { index ->
+                val header = headers[index]
+                if (header.value.isNotEmpty()) headers[index] = header.copy(value = "")
+            }
         }
     }
 
-    fun body(kind: String) = buildJsonObject {
-        put("kind", kind)
-        if (channel != null) {
-            put("selected", channel.getValue("selected"))
-            put("stamp", channel.getValue("stamp"))
-            putJsonObject("edit") {
-                put("name", name)
-                put("endpoint", endpoint)
-                put("token", token)
-                put("clear", clear)
-                putJsonArray("grant") { grants.forEach { add(it) } }
-                if (kind == "web") put("max_results", limit.toIntOrNull())
-                else putJsonObject("fields") {
-                    if (profile == null) put("model", fields["model"].orEmpty())
-                    else fields.forEach { (key, value) -> if (key != "engine") put(key, value) }
-                }
-            }
-            return@buildJsonObject
-        }
-        put("name", name.trim())
-        if (item != null) {
-            put("id", item.getValue("id"))
-            put("revision", item.getValue("revision"))
-            put("seen", seen)
-        }
-        put("keep_key", hasKey && token.isEmpty() && !clear)
-        putJsonArray("retain_headers") { headers.filter { it.saved && it.value.isEmpty() }.forEach { add(it.name) } }
-        putJsonArray("header_rows") {
-            headers.filterNot { it.saved && it.value.isEmpty() }.forEach { row ->
-                addJsonObject { put("name", row.name.trim()); put("value", row.value) }
-            }
-        }
-        put("endpoint", endpoint.trim())
-        put("token", token.trim())
+    fun edit() = WireChannelEdit(
+        name, endpoint, token, clear, grants.toList(),
+        max_results = limit, profile = profile, model = model,
+    )
+
+    fun drawing() = WireDrawingDraft(checkNotNull(channel), edit())
+
+    fun mcp() = WireMcpDraft(
+        previous = item?.let { WireToolStamp(it.id, it.revision, seen) }, endpoint = endpoint, token = token,
+        keep_key = hasKey && !clear,
+        retain_headers = headers.filter { it.saved && it.value.isEmpty() }.map { it.name },
+        header_rows = headers.filterNot { it.saved && it.value.isEmpty() }.map { it.name to it.value },
+    )
+
+    companion object {
+        fun channel(state: WireChannelState, current: WireChannelSummary) = ToolForm(
+            current.provider, current.item, current.grant, current.has_key, emptyList(),
+            current.config, current.max_results, WireChannelSelection(state.selected, state.stamp),
+        )
+        fun mcp(row: WireToolRow) = ToolForm(
+            item = row.item, seen = row.grant, storedKey = row.has_key, headerNames = row.header_names,
+            config = row.config,
+        )
     }
 }
 
+internal fun WireToolRow.stamp() = WireToolStamp(item.id, item.revision, grant)
+
 @Composable
-internal fun JsonObject.toolStatus(): String = when (string("status")) {
-    "multiple" -> stringResource(R.string.ext_multiple)
-    "disabled" -> stringResource(R.string.ext_disabled)
-    "incomplete" -> stringResource(R.string.ext_incomplete)
-    "missing" -> stringResource(R.string.ext_missing)
-    "paused" -> stringResource(R.string.ext_paused)
-    "offline" -> stringResource(R.string.ext_offline)
-    "device_missing" -> stringResource(R.string.ext_ssh_missing)
-    "installed" -> stringResource(R.string.ext_ssh_installed)
-    "unassigned" -> stringResource(R.string.ext_none)
-    "authorized" -> stringResource(R.string.ext_authorized, number("authorized").toInt())
-    else -> stringResource(R.string.ext_error)
+internal fun toolStatus(status: WireToolStatus, authorized: Int): String = when (status) {
+    WireToolStatus.Multiple -> stringResource(R.string.ext_multiple)
+    WireToolStatus.Disabled -> stringResource(R.string.ext_disabled)
+    WireToolStatus.Incomplete -> stringResource(R.string.ext_incomplete)
+    WireToolStatus.Missing -> stringResource(R.string.ext_missing)
+    WireToolStatus.Paused -> stringResource(R.string.ext_paused)
+    WireToolStatus.Offline -> stringResource(R.string.ext_offline)
+    WireToolStatus.DeviceMissing -> stringResource(R.string.ext_ssh_missing)
+    WireToolStatus.Installed -> stringResource(R.string.ext_ssh_installed)
+    WireToolStatus.Unassigned -> stringResource(R.string.ext_none)
+    WireToolStatus.Authorized -> stringResource(R.string.ext_authorized, authorized)
 }
 
 private fun Exception.toolIssue(image: Boolean = false) = when (bindingCode()) {
@@ -135,35 +140,33 @@ private fun Exception.toolIssue(image: Boolean = false) = when (bindingCode()) {
 @Composable
 internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: Inbox, back: () -> Unit) {
     val (kind, title) = when (page) {
-        Route.Mcp -> "mcp" to R.string.settings_mcp
-        Route.ImageGeneration -> "image" to R.string.settings_drawing
-        else -> "web" to R.string.settings_search
+        Route.Mcp -> WireKind.Mcp to R.string.settings_mcp
+        Route.ImageGeneration -> WireKind.Image to R.string.settings_drawing
+        else -> WireKind.Web to R.string.settings_search
     }
-    val isMcp = kind == "mcp"
-    var install by remember { mutableStateOf<JsonObject?>(null) }
-    var channels by remember(kind) { mutableStateOf<JsonObject?>(null) }
-    var rows by remember { mutableStateOf(emptyList<JsonObject>()) }
+    val isMcp = kind == WireKind.Mcp
+    var install by remember { mutableStateOf<McpInstall?>(null) }
+    var channels by remember(kind) { mutableStateOf<WireChannelState?>(null) }
+    var rows by remember { mutableStateOf(emptyList<WireToolRow>()) }
     var form by remember(kind) { mutableStateOf<ToolForm?>(null) }
-    var removing by remember { mutableStateOf<JsonObject?>(null) }
+    var removing by remember { mutableStateOf<WireItem?>(null) }
     var issue by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
-    val waiting = form?.preview?.busy == true
+    val waiting = form?.waiting == true
     val scope = rememberCoroutineScope()
-    val selected = channels?.textFor("selected").orEmpty()
+    val selected = channels?.selected.orEmpty()
     suspend fun refresh(keepDraft: Boolean = false) {
         if (isMcp) {
-            rows = resident.read { tools("list") { put("kind", kind) }.jsonArray.map { it.jsonObject } }
+            rows = resident.read { tools(WireToolCommand.Inventory(kind)).jsonArray.map(WireToolRow::read) }
             form = null
         } else {
-            val state = resident.read { tools("channels") { put("kind", kind) }.jsonObject }
+            val state = resident.read { WireChannelState.read(tools(WireToolCommand.Channels(kind))) }
             channels = state
-            if (!keepDraft) {
-                form = (state["current"] as? JsonObject)?.let { ToolForm(it, it.getValue("config").jsonObject, state) }
-            }
+            if (!keepDraft) form = state.current?.let { ToolForm.channel(state, it) }
         }
     }
     fun write(exit: Boolean = false, keepDraft: Boolean = false, change: PhoneHome.() -> Unit) {
-        if (busy || form?.preview?.busy == true) return
+        if (busy || form?.waiting == true) return
         busy = true
         issue = 0
         scope.launch {
@@ -182,35 +185,19 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
     }
     fun select(next: String, label: String = "", exit: Boolean = false) {
         val state = channels ?: return
-        val draft = form?.body(kind)
-        write(exit) {
-            tools("select_channel") {
-                put("kind", kind)
-                put("selected", state.getValue("selected"))
-                put("stamp", state.getValue("stamp"))
-                draft?.get("edit")?.let { put("edit", it) }
-                put("next", next)
-                put("label", label)
-            }
-        }
+        val change = WireChannelChange(kind, WireChannelSelection(state.selected, state.stamp), next, label, form?.edit())
+        write(exit) { tools(WireToolCommand.SelectChannel(change)) }
     }
     fun save(current: ToolForm) {
         if (!isMcp) return select(selected)
-        val body = current.body(kind)
-        val grants = current.grants
-        write {
-            tools("save") {
-                body.forEach { (key, value) -> put(key, value) }
-                if (current.owner.isNotEmpty()) put("owner", target(current.owner))
-                putJsonArray("grant") { grants.forEach { add(target(it)) } }
-            }
-        }
+        val action = WireToolCommand.SaveMcp(current.name, current.mcp(), current.grants.toList())
+        write { tools(action) }
     }
     fun leave() {
         if (busy) return
         if (form == null) back()
         else if (isMcp) { issue = 0; form = null }
-        else if (form?.preview?.busy != true) select(selected, exit = true)
+        else if (form?.waiting != true) select(selected, exit = true)
     }
     val devices = if (isMcp) rememberDevices(resident) else null
     if (devices != null && install != null) InstallDeviceMcp(devices, install!!, { install = null }) {
@@ -237,27 +224,25 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
                     verticalArrangement = Arrangement.spacedBy(DalappSpacing.Page),
                 ) {
                     channels?.let { state ->
-                        val disabled = state.string("status") == "disabled"
-                        SectionCard(stringResource(if (kind == "web") R.string.ext_search_service else R.string.ext_drawing_service),
-                            if (kind == "web") stringResource(R.string.ext_search_info) else null) {
+                        val disabled = state.status == WireToolStatus.Disabled
+                        SectionCard(stringResource(if (kind == WireKind.Web) R.string.ext_search_service else R.string.ext_drawing_service),
+                            if (kind == WireKind.Web) stringResource(R.string.ext_search_info) else null) {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilterChip(selected = disabled, enabled = !busy && !waiting,
                                     onClick = { if (!disabled) select("") },
                                     label = { Text(stringResource(R.string.ext_disabled)) })
-                                state.getValue("choices").jsonArray.forEach { option ->
-                                    val entry = option.jsonObject
-                                    val id = entry.string("key")
-                                    val name = entry.textFor("name")
-                                    val label = if (name.isNotEmpty()) name else stringResource(entry.string("provider").providerLabel)
+                                state.choices.forEach { entry ->
+                                    val id = entry.key
+                                    val name = entry.name.orEmpty()
+                                    val label = if (name.isNotEmpty()) name else stringResource(entry.provider.providerLabel)
                                     FilterChip(selected = selected == id, enabled = !busy && !waiting,
                                         onClick = { if (selected != id) select(id, label) }, label = { Text(label) })
                                 }
                             }
-                            if (!disabled) Text(state.toolStatus(), style = MaterialTheme.typography.bodySmall)
+                            if (!disabled) Text(toolStatus(state.status, state.authorized), style = MaterialTheme.typography.bodySmall)
                         }
-                        state.getValue("missing").jsonArray.forEach { entry ->
-                            val item = entry.jsonObject
-                            SectionCard(item.string("name"), stringResource(R.string.ext_unreadable)) {
+                        state.missing.forEach { item ->
+                            SectionCard(item.name, stringResource(R.string.ext_unreadable)) {
                                 TextButton(onClick = { removing = item }, enabled = !busy && !waiting) {
                                     Text(stringResource(R.string.ext_delete), color = MaterialTheme.colorScheme.error)
                                 }
@@ -281,29 +266,23 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
                     }
                 }
                 item { DeviceServices(checkNotNull(devices), inbox) { install = it } }
-                items(rows, key = { it.getValue("item").jsonObject.string("id") }) { row ->
-                    val item = row.getValue("item").jsonObject
-                    val config = row["config"] as? JsonObject
-                    SectionCard(item.string("name"), row.toolStatus()) {
+                items(rows, key = { it.item.id }) { row ->
+                    val item = row.item
+                    SectionCard(item.name, toolStatus(row.status, row.authorized)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically) {
-                            if (config != null) {
-                                Switch(checked = row.flag("enabled"), enabled = !busy,
-                                    modifier = Modifier.semantics { contentDescription = item.string("name") },
+                            if (row.config != null) {
+                                Switch(checked = row.enabled, enabled = !busy,
+                                    modifier = Modifier.semantics { contentDescription = item.name },
                                     onCheckedChange = { value ->
                                         write {
-                                            tools("toggle_mcp") {
-                                                put("id", item.getValue("id"))
-                                                put("revision", item.getValue("revision"))
-                                                put("seen", row.getValue("grant"))
-                                                put("enabled", value)
-                                            }
+                                            tools(WireToolCommand.ToggleMcp(row.stamp(), value))
                                         }
                                     })
                                 Spacer(Modifier.weight(1f))
                             }
                             TextButton(onClick = { removing = item }) { Text(stringResource(R.string.ext_delete)) }
-                            TextButton(onClick = { issue = 0; form = ToolForm(row, config ?: JsonObject(emptyMap())) }) {
+                            TextButton(onClick = { issue = 0; form = ToolForm.mcp(row) }) {
                                 Text(stringResource(R.string.ext_draft))
                             }
                         }
@@ -314,15 +293,12 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
     }
     removing?.let { item ->
         AlertDialog(onDismissRequest = { removing = null },
-            title = { Text(stringResource(R.string.ext_remove, item.string("name"))) },
+            title = { Text(stringResource(R.string.ext_remove, item.name)) },
             confirmButton = {
                 TextButton(onClick = {
                     removing = null
                     write(keepDraft = !isMcp && form?.item != item) {
-                        tools("remove") {
-                            put("id", item.getValue("id"))
-                            put("revision", item.getValue("revision"))
-                        }
+                        tools(WireToolCommand.Remove(item.id, item.revision))
                     }
                 }) { Text(stringResource(R.string.ext_delete), color = MaterialTheme.colorScheme.error) }
             },
@@ -334,55 +310,66 @@ internal fun ExternalToolScreen(resident: AndroidResident, page: Route, inbox: I
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ToolEditor(
-    resident: AndroidResident, kind: String, form: ToolForm, inbox: Inbox,
-    busy: Boolean, save: () -> Unit, remove: () -> Unit, install: (JsonObject) -> Unit,
+    resident: AndroidResident, kind: WireKind, form: ToolForm, inbox: Inbox,
+    busy: Boolean, save: () -> Unit, remove: () -> Unit, install: (McpInstall) -> Unit,
 ) {
-    val waiting = form.preview.busy
-    val provider = if (kind == "mcp") kind else form.row!!.string("provider")
+    val waiting = form.waiting
+    val provider = form.provider
     SectionCard(stringResource(provider.providerLabel)) {
-        val controls = if (form.profile != null) drawingControls(resident, form.fields, form.endpoint) else null
-        if (kind == "mcp") Text(stringResource(R.string.ext_mcp_enable), style = MaterialTheme.typography.bodySmall)
+        val profile = form.profile
+        val controls = if (profile != null) drawingControls(resident, profile, form.endpoint) else null
+        if (kind == WireKind.Mcp) Text(stringResource(R.string.ext_mcp_enable), style = MaterialTheme.typography.bodySmall)
         PlainField(stringResource(R.string.ext_title), form.name) { form.name = it }
-        if (kind == "mcp" || "endpoint" in form.config) {
-            PlainField(stringResource(R.string.ext_endpoint), form.endpoint) { form.address(it) }
-            if (controls != null) DrawingAddress(controls)
-            if (form.hasKey) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(form.clear, { form.clear = it; form.token = "" })
-                    Text(stringResource(R.string.ext_clear_secret))
-                }
-            }
-            if (!form.clear) {
-                SecretField(stringResource(when {
-                    form.hasKey -> R.string.ext_secret
-                    controls?.containsKey("workflow") == true -> R.string.ext_auth
-                    else -> R.string.ext_token
-                }), form.token) {
-                    form.token = it
-                }
+        PlainField(stringResource(R.string.ext_endpoint), form.endpoint) { form.address(it) }
+        if (controls != null) DrawingAddress(controls)
+        if (form.hasKey) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(form.clear, { form.clear = it; form.token = "" })
+                Text(stringResource(R.string.ext_clear_secret))
             }
         }
-        if ("max_results" in form.config) {
+        if (!form.clear) {
+            SecretField(stringResource(when {
+                form.hasKey -> R.string.ext_secret
+                controls?.workflow == true -> R.string.ext_auth
+                else -> R.string.ext_token
+            }), form.token) { form.token = it }
+        }
+        form.limit?.let { limit ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.ext_limit), Modifier.weight(1f))
-                Text(form.limit, style = MaterialTheme.typography.labelLarge)
+                Text(limit.toString(), style = MaterialTheme.typography.labelLarge)
             }
-            val maximum = checkNotNull(form.row).number("max_results").toInt()
-            Slider(value = form.limit.toFloat(), valueRange = 1f..maximum.toFloat(), steps = maximum - 2,
-                onValueChange = { form.limit = it.roundToInt().toString() })
+            val maximum = form.maxResults
+            Slider(value = limit.toFloat(), valueRange = 1f..maximum.toFloat(), steps = maximum - 2,
+                onValueChange = { form.limit = it.roundToInt() })
         }
-        if (kind == "mcp") McpFields(resident, form, install)
-        if (kind == "image") {
-            if (form.profile != null) {
-                if (controls != null) DrawingFields(resident, form.fields, controls, { form.body(kind) }) { key, value ->
-                    form.fields = form.fields + (key to value)
+        if (kind == WireKind.Mcp) McpFields(resident, form, install)
+        if (profile != null && controls != null) {
+            val scope = rememberCoroutineScope()
+            var mapFailed by remember { mutableStateOf(false) }
+            if (mapFailed) Text(stringResource(R.string.draw_map_invalid), color = MaterialTheme.colorScheme.error)
+            DrawingFields(resident, profile, controls, form::drawing, { role, id ->
+                if (!form.mapping) {
+                    form.mapping = true
+                    mapFailed = false
+                    scope.launch {
+                        try {
+                            val nodes = resident.read {
+                                WireDrawingMapping.read(tools(WireToolCommand.MapNode(profile.nodes.orEmpty(), role, id))).nodes
+                            }
+                            val current = form.profile
+                            if (current != null && current.workflow == profile.workflow && current.nodes == profile.nodes) form.profile = current.copy(nodes = nodes)
+                        } catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { mapFailed = true }
+                        finally { form.mapping = false }
+                    }
                 }
-            } else PlainField(stringResource(R.string.ext_model), form.fields["model"].orEmpty()) {
-                form.fields = form.fields + ("model" to it)
-            }
+            }) { form.profile = it }
         }
+        form.model?.let { model -> PlainField(stringResource(R.string.ext_model), model) { form.model = it } }
     }
-    if (kind != "web") {
+    if (kind != WireKind.Web) {
         PreviewTool(resident, form, kind, inbox, waiting || busy)
     }
     SectionCard(stringResource(R.string.ext_grant), stringResource(R.string.ext_notice)) {
@@ -412,10 +399,10 @@ private fun ToolEditor(
 }
 
 @Composable
-private fun McpFields(resident: AndroidResident, form: ToolForm, install: (JsonObject) -> Unit) {
+private fun McpFields(resident: AndroidResident, form: ToolForm, install: (McpInstall) -> Unit) {
     var paste by remember { mutableStateOf(false) }
     var source by remember { mutableStateOf("") }
-    var options by remember { mutableStateOf(emptyList<JsonObject>()) }
+    var options by remember { mutableStateOf(emptyList<WireMcpSource>()) }
     var issue by remember { mutableIntStateOf(0) }
     if (form.endpoint.startsWith("http://", ignoreCase = true)) {
         Text(stringResource(R.string.ext_unsafe_http), color = MaterialTheme.colorScheme.error)
@@ -442,7 +429,7 @@ private fun McpFields(resident: AndroidResident, form: ToolForm, install: (JsonO
         if (source.isBlank()) return@LaunchedEffect
         delay(200)
         try {
-            options = resident.read { tools("mcp_sources") { put("input", source) }.jsonArray.map { it.jsonObject } }
+            options = resident.read { tools(WireToolCommand.McpSources(source)).jsonArray.map(WireMcpSource::read) }
         } catch (cancel: CancellationException) { throw cancel }
         catch (failure: Exception) { issue = failure.toolIssue() }
     }
@@ -454,38 +441,34 @@ private fun McpFields(resident: AndroidResident, form: ToolForm, install: (JsonO
                 MultilineField(stringResource(R.string.ext_source), source) { source = it }
                 if (issue != 0) Text(stringResource(issue), color = MaterialTheme.colorScheme.error)
                 options.forEach { choice ->
-                    val label = choice.textFor("name").ifBlank { choice.textFor("url").substringBefore('?') }
-                    val issueKey = choice.textFor("issue")
-                    when {
-                        issueKey.isNotEmpty() -> {
-                            if (label.isNotBlank()) Text(label, style = MaterialTheme.typography.titleSmall)
-                            Text(stringResource(when (issueKey) {
-                                "website" -> R.string.ext_mcp_website
-                                "mixed" -> R.string.ext_mcp_mixed
-                                "environment" -> R.string.ext_mcp_env
-                                "stdio" -> R.string.ext_mcp_stdio
-                                "sse" -> R.string.ext_mcp_sse
-                                "command" -> R.string.ext_mcp_command
-                                "headers" -> R.string.ext_mcp_headers_invalid
-                                else -> R.string.ext_invalid
+                    when (choice) {
+                        is WireMcpSource.Issue -> {
+                            if (choice.name.isNotBlank()) Text(choice.name, style = MaterialTheme.typography.titleSmall)
+                            Text(stringResource(when (choice.issue) {
+                                WireSourceIssue.Website -> R.string.ext_mcp_website
+                                WireSourceIssue.Mixed -> R.string.ext_mcp_mixed
+                                WireSourceIssue.Environment -> R.string.ext_mcp_env
+                                WireSourceIssue.Stdio -> R.string.ext_mcp_stdio
+                                WireSourceIssue.Sse -> R.string.ext_mcp_sse
+                                WireSourceIssue.Command -> R.string.ext_mcp_command
+                                WireSourceIssue.Headers -> R.string.ext_mcp_headers_invalid
+                                WireSourceIssue.Invalid -> R.string.ext_invalid
                             }))
                         }
-                        "package" in choice -> {
-                            TextButton(onClick = { dismiss(); install(choice) }) {
-                                Text(stringResource(R.string.ext_ssh_install, choice.string("package"), choice.string("version")))
+                        is WireMcpSource.Package -> {
+                            TextButton(onClick = { dismiss(); install(McpInstall(choice)) }) {
+                                Text(stringResource(R.string.ext_ssh_install, choice.`package`, choice.version))
                             }
                         }
-                        else -> TextButton(onClick = {
-                            form.address(choice.string("url"))
-                            form.name = choice.textFor("name").ifBlank { form.name }
+                        is WireMcpSource.Remote -> TextButton(onClick = {
+                            form.address(choice.url)
+                            form.name = choice.name.ifBlank { form.name }
                             form.headers.clear()
                             form.token = ""
                             form.clear = form.hasKey
-                            choice.getValue("headers").jsonObject.forEach { (name, value) ->
-                                form.headers.add(HeaderDraft(name, value.jsonPrimitive.content))
-                            }
+                            choice.headers.forEach { (name, value) -> form.headers.add(HeaderDraft(name, value)) }
                             dismiss()
-                        }) { Text(stringResource(R.string.ext_import, label)) }
+                        }) { Text(stringResource(R.string.ext_import, choice.name.ifBlank { choice.url.substringBefore('?') })) }
                     }
                 }
             }
@@ -495,13 +478,13 @@ private fun McpFields(resident: AndroidResident, form: ToolForm, install: (JsonO
 
 @Composable
 private fun PreviewTool(
-    resident: AndroidResident, form: ToolForm, kind: String, inbox: Inbox, busy: Boolean
+    resident: AndroidResident, form: ToolForm, kind: WireKind, inbox: Inbox, busy: Boolean
 ) {
     val scope = rememberCoroutineScope()
-    val image = kind == "image"
+    val image = kind == WireKind.Image
     val label = stringResource(if (image) R.string.ext_try else R.string.ext_refresh)
     var issue by remember { mutableIntStateOf(0) }
-    var tools by remember { mutableStateOf<JsonArray?>(null) }
+    var tools by remember { mutableStateOf<List<WireToolInfo>?>(null) }
     val cache = LocalContext.current.cacheDir
     var drawings by remember(form) { mutableStateOf(emptyList<TrialDrawing>()) }
     DisposableEffect(drawings) {
@@ -509,7 +492,7 @@ private fun PreviewTool(
         onDispose { batch.forEach { it.discard() } }
     }
     if (!image) {
-        val current = form.body(kind)
+        val current = form.mcp()
         LaunchedEffect(current) {
             tools = null
             issue = 0
@@ -518,11 +501,8 @@ private fun PreviewTool(
     SectionCard(label, if (image) stringResource(R.string.ext_paid) else null) {
         if (image) PlainField(stringResource(R.string.ext_text), form.prompt) { form.prompt = it }
         OutlinedButton(enabled = !busy && (!image || form.prompt.isNotBlank()), onClick = {
-            val body = form.body(kind)
-            val draft = buildJsonObject {
-                body.forEach { (k,v) -> put(k,v) }
-                put("prompt", form.prompt)
-            }
+            val draft = if (image) WireToolPreview.Image(form.drawing(), form.prompt)
+                else WireToolPreview.Mcp(form.mcp())
             form.preview.start(scope) {
                 issue = 0
                 tools = null
@@ -530,12 +510,12 @@ private fun PreviewTool(
                     if (image) drawings = resident.trial(draft, cache)
                     else {
                         val reply = resident.previewTool(draft)
-                        if (body == form.body(kind)) tools = reply.json().jsonArray
+                        if (draft == WireToolPreview.Mcp(form.mcp())) tools = WireMcpDiscovery.read(reply.json()).tools
                     }
                 } catch (e: CancellationException) {
                     if (image) issue = R.string.friend_trial_stopped
                     throw e
-                } catch (e: Exception) { if (image || body == form.body(kind)) issue = e.toolIssue(image) }
+                } catch (e: Exception) { if (image || draft == WireToolPreview.Mcp(form.mcp())) issue = e.toolIssue(image) }
             }
         }) { Text(label) }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -554,8 +534,8 @@ private fun PreviewTool(
         tools?.let { entries ->
             if (entries.isEmpty()) Text(stringResource(R.string.ext_empty))
             entries.forEach { tool ->
-                Text(tool.jsonObject.textFor("name"), style = MaterialTheme.typography.titleSmall)
-                Text(tool.jsonObject.textFor("description"), style = MaterialTheme.typography.bodySmall)
+                Text(tool.name, style = MaterialTheme.typography.titleSmall)
+                Text(tool.description, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

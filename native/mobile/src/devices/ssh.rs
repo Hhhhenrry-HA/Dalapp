@@ -1,4 +1,8 @@
-use super::{Account, Devices};
+use super::{
+    Account, Devices,
+    asset::{Catalog, Entry},
+    reply::{SshLogin, SshOutcome, SshSetup},
+};
 use crate::network::Network;
 use dalapp_kernel::resources::{Control, Item, RemoteShell};
 use dalapp_kernel::{Error, Result};
@@ -22,6 +26,63 @@ pub(super) struct Pipe {
     epoch: u64,
     timeout: Instant,
     pending: Vec<u8>,
+}
+
+// Only the transport knows whether it started writing this particular
+// request. Never infer that fact from a remote error code or a failed lookup.
+pub(super) enum Delivery {
+    Before(Result<Value>),
+    Attempted(Result<Value>),
+}
+
+impl Delivery {
+    pub(super) fn finish(self, read: bool) -> Result<Value> {
+        match self {
+            Self::Before(Err(Error::Io(_) | Error::Unconfirmed)) => {
+                Ok(json!({"status":"connection"}))
+            }
+            Self::Before(Err(Error::Content)) => Ok(json!({"status":"error","code":"PACKAGE"})),
+            Self::Attempted(Err(_)) if !read => Ok(json!({"status":"error","code":"UNCONFIRMED"})),
+            // A remote frame can never challenge Android for permission to
+            // resubmit this action. A missing value is not an explicit null.
+            Self::Attempted(Ok(reply)) if !dalapp_resident::management::valid_reply(&reply) => {
+                if read { Err(Error::Content) } else { Ok(json!({"status":"error","code":"UNCONFIRMED"})) }
+            }
+            Self::Before(result) | Self::Attempted(result) => result,
+        }
+    }
+}
+
+pub(super) fn deliver(
+    channel: &mut Option<Pipe>,
+    open: impl FnOnce() -> Result<(Pipe, Value)>,
+    frame: &Value,
+    frame_limit: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Delivery {
+    if cancel() {
+        return Delivery::Before(Err(Error::Stale));
+    }
+    let bytes = match serde_json::to_vec(frame) {
+        // send() appends the newline counted by the remote line reader.
+        Ok(bytes) if bytes.len() < frame_limit => bytes,
+        Ok(_) => return Delivery::Before(Err(Error::Budget)),
+        Err(_) => return Delivery::Before(Err(Error::Invalid)),
+    };
+    let pipe = match channel {
+        Some(pipe) => pipe,
+        None => match open() {
+            Ok((pipe, status)) if status["status"] == "connected" => channel.insert(pipe),
+            Ok((_, status)) => return Delivery::Before(Ok(status)),
+            Err(error) => return Delivery::Before(Err(error)),
+        },
+    };
+    // Stale can only occur at the cancellation / retired-channel checks
+    // before write. Once submitted, cancellation yields Unconfirmed.
+    match pipe.request_bounded(&bytes, cancel, 16 << 20) {
+        Err(Error::Stale) => Delivery::Before(Err(Error::Stale)),
+        result => Delivery::Attempted(result),
+    }
 }
 
 pub(super) const BACKOFF: [Duration; 3] = [
@@ -168,12 +229,7 @@ impl RemoteShell for Devices {
         let cancel = || control.cancelled() || !self.has_shell(item);
         let started = Instant::now();
         recover(frame, &BACKOFF, &cancel, |query| {
-            let mut pipe = match Pipe::connect(
-                &self.0.network,
-                &account,
-                Some(include_str!("commands.py")),
-                &cancel,
-            ) {
+            let mut pipe = match Pipe::host(&self.0.network, &account, Entry::Tool, &cancel) {
                 Ok((pipe, reply)) if reply["status"] == "connected" => pipe,
                 Ok((_, reply)) => {
                     return Attempt::Before(match reply["status"].as_str() {
@@ -249,39 +305,77 @@ impl Pipe {
         account: &Account,
         request: &Value,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<(Self, Value)> {
-        let (mut pipe, status) =
-            Self::connect(network, account, Some(include_str!("linux.py")), cancel)?;
+    ) -> Result<(Option<Self>, Value)> {
+        let (mut pipe, status) = match Self::host(network, account, Entry::Tool, cancel) {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Delivery::Before(Err(error))
+                    .finish(false)
+                    .map(|status| (None, status));
+            }
+        };
         if status["status"] != "connected" {
-            return Ok((pipe, status));
+            return Ok((None, status));
         }
-        let response = pipe.request(request, cancel)?;
-        Ok((pipe, response))
+        // A bootstrap refusal never carries a usable pipe. A request whose write
+        // was attempted but has no valid receipt must not be reported as unsent.
+        match pipe.request(request, cancel) {
+            Ok(reply) if reply["status"].is_string() => Ok((Some(pipe), reply)),
+            Err(Error::Stale) => Err(Error::Stale),
+            _ => Err(Error::Unconfirmed),
+        }
     }
 
-    pub(super) fn terminal(network: &Arc<Network>, account: &Account) -> Result<(Self, Value)> {
-        Self::connect(network, account, None, &|| false)
+    pub(super) fn terminal(
+        network: &Arc<Network>,
+        account: &Account,
+    ) -> Result<(Self, SshOutcome)> {
+        Self::channel(network, account, None, None, false, false, &|| false)
     }
 
     pub(super) fn manager(
-        network: &Arc<Network>,
+        settings: &mut super::Settings<'_, '_, '_>,
         account: &Account,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
-        let sources = super::vps::sources();
-        let digest = crate::fingerprint(&sources);
-        let script = include_str!("vps_entry.py").replace("@SOURCES@", &digest);
+        Self::host(&settings.devices.0.network, account, Entry::Phone, cancel)
+    }
+
+    fn host(
+        network: &Arc<Network>,
+        account: &Account,
+        entry: Entry,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Self, Value)> {
+        let (vm, assets) = network.channel().map_err(|_| Error::Denied)?.linux_assets();
+        let mut env = vm.attach_current_thread().map_err(|_| Error::Storage)?;
+        let artifact = Catalog::open(&mut env, assets)?;
+        let script = artifact.command(entry)?;
         let (mut pipe, status) = Self::connect(network, account, Some(&script), cancel)?;
-        if status["status"] == "connected" {
-            // Do not send sources or the owner's grant to an unavailable runtime.
-            pipe.timeout = Instant::now() + Duration::from_secs(15);
-            match pipe.line(cancel) {
-                Ok(line) if line.strip_suffix(b"\n") == Some(digest.as_bytes()) => {}
-                _ if cancel() => return Err(Error::Stale),
-                _ => return Ok((pipe, json!({"status":"error","code":"EXEC"}))),
+        if status["status"] != "connected" {
+            return Ok((pipe, status));
+        }
+        // No authorization, key or request may be sent until we have the
+        // response of the exact executable from the signed phone package.
+        pipe.timeout = Instant::now() + Duration::from_secs(25);
+        let greeting = match pipe.line(cancel) {
+            Ok(line) => line,
+            _ if cancel() => return Err(Error::Stale),
+            _ => return Ok((pipe, json!({"status":"error","code":"EXEC"}))),
+        };
+        pipe.timeout = Instant::now() + Duration::from_secs(600);
+        if let Err(error) = artifact.prepare(&mut env, assets, entry, &mut pipe, &greeting, cancel)
+        {
+            if cancel() {
+                return Err(Error::Stale);
             }
-            pipe.timeout = Instant::now() + Duration::from_secs(600);
-            pipe.send(sources.as_bytes())?;
+            let code = match error {
+                Error::Content => "PACKAGE",
+                Error::Invalid => "PLATFORM",
+                Error::Unconfirmed | Error::Io(_) => "UPLOAD",
+                _ => "EXEC",
+            };
+            return Ok((pipe, json!({"status":"error","code":code})));
         }
         Ok((pipe, status))
     }
@@ -292,15 +386,20 @@ impl Pipe {
         program: Option<&str>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Self, Value)> {
-        Self::channel(network, account, program, None, false, false, cancel)
+        Self::channel(network, account, program, None, false, false, cancel).map(Self::status)
     }
 
-    pub(super) fn authenticate(network: &Arc<Network>, account: &Account) -> Result<Value> {
+    pub(super) fn authenticate(network: &Arc<Network>, account: &Account) -> Result<SshOutcome> {
         Self::channel(network, account, None, None, true, false, &|| false).map(|(_, reply)| reply)
     }
 
-    pub(super) fn sftp(network: &Arc<Network>, account: &Account) -> Result<(Self, Value)> {
+    pub(super) fn sftp(network: &Arc<Network>, account: &Account) -> Result<(Self, SshOutcome)> {
         Self::channel(network, account, None, None, false, true, &|| false)
+    }
+
+    // Callers forward a refused channel's status unchanged.
+    fn status((pipe, outcome): (Self, SshOutcome)) -> (Self, Value) {
+        (pipe, json!(outcome))
     }
 
     pub(super) fn tunnel(
@@ -312,7 +411,7 @@ impl Pipe {
         if port < 49152 {
             return Err(Error::Denied);
         }
-        Self::channel(network, account, None, Some(port), false, false, cancel)
+        Self::channel(network, account, None, Some(port), false, false, cancel).map(Self::status)
     }
 
     fn channel(
@@ -323,13 +422,11 @@ impl Pipe {
         verify_only: bool,
         sftp: bool,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<(Self, Value)> {
+    ) -> Result<(Self, SshOutcome)> {
         let epoch = network.route_epoch().map_err(|_| Error::Denied)?;
         let route = network
-            .proxy(&account.url(), None, &Arc::new(AtomicBool::new(false)))
-            .map_err(|_| Error::Denied)?
-            .map(|raw| serde_json::from_str::<Value>(&raw).map_err(|_| Error::Invalid))
-            .transpose()?;
+            .transport(&account.url(), &Arc::new(AtomicBool::new(false)))
+            .map_err(|_| Error::Denied)?;
         let (vm, channel) = network.channel().map_err(|_| Error::Denied)?.ssh()?;
         let pipe = Self {
             vm,
@@ -340,12 +437,18 @@ impl Pipe {
             timeout: Instant::now() + Duration::from_secs(155),
             pending: Vec::new(),
         };
-        let transport = json!({"account":account.public(),"route":route}).to_string();
+        let transport = serde_json::to_vec(&SshSetup {
+            host: account.host.trim_matches(['[', ']']).to_owned(),
+            port: account.port,
+            user: account.user.clone(),
+            route,
+        })
+        .map_err(|_| Error::Invalid)?;
         if cancel() || pipe.retired() {
             return Err(Error::Stale);
         }
         let ready = pipe.io(|env| {
-            let setup = env.byte_array_from_slice(transport.as_bytes())?;
+            let setup = env.byte_array_from_slice(&transport)?;
             env.call_method(
                 pipe.channel.as_obj(),
                 "prepare",
@@ -358,13 +461,17 @@ impl Pipe {
             return Err(Error::Stale);
         }
         if !ready {
-            return Ok((pipe, json!({"status":"connection"})));
+            return Ok((pipe, SshOutcome::Connection));
         }
-        let mut login = account.public();
-        login["verify_only"] = json!(verify_only);
-        if sftp {
-            login["sftp"] = json!(true);
-        }
+        let mut login = SshLogin {
+            pin: account.pin.clone(),
+            password: account.password.clone(),
+            private_key: account.key.clone(),
+            verify_only,
+            sftp,
+            loopback: tunnel,
+            shell_start: None,
+        };
         if !sftp
             && program.is_none()
             && tunnel.is_none()
@@ -380,22 +487,14 @@ impl Pipe {
             } else {
                 format!("\"$HOME\"/'{root}'")
             };
-            login["shell_start"] = json!(format!("cd {path} && exec \"${{SHELL:-/bin/sh}}\" -i"));
+            login.shell_start = Some(format!("cd {path} && exec \"${{SHELL:-/bin/sh}}\" -i"));
         }
-        if let Some(port) = tunnel {
-            login["loopback"] = json!(port);
-        }
-        login["key"] = json!(account.key);
-        login["password"] = json!(account.password);
         let options = serde_json::to_vec(&login).map_err(|_| Error::Invalid)?;
         // Only a constant program can open an exec channel. A PTY starts with no input.
         let reply = pipe.io(|env| {
             let settings = env.byte_array_from_slice(&options)?;
             let script: JObject = match program {
-                Some(source) => {
-                    let command = format!("python3 -I -u -c '{}'", source.replace('\'', "'\\''"));
-                    env.byte_array_from_slice(command.as_bytes())?.into()
-                }
+                Some(command) => env.byte_array_from_slice(command.as_bytes())?.into(),
                 None => JObject::null(),
             };
             let value = env
@@ -408,7 +507,7 @@ impl Pipe {
                 .l()?;
             env.convert_byte_array(JByteArray::from(value))
         })?;
-        let status: Value = serde_json::from_slice(&reply).map_err(|_| Error::Content)?;
+        let status: SshOutcome = serde_json::from_slice(&reply).map_err(|_| Error::Content)?;
         if cancel() || pipe.retired() {
             return Err(Error::Stale);
         }
@@ -416,19 +515,20 @@ impl Pipe {
     }
 
     pub(super) fn request(&mut self, request: &Value, cancel: &dyn Fn() -> bool) -> Result<Value> {
-        self.request_bounded(request, cancel, 1 << 20)
+        let bytes = serde_json::to_vec(request).map_err(|_| Error::Invalid)?;
+        self.request_bounded(&bytes, cancel, 1 << 20)
     }
 
-    pub(super) fn request_bounded(
+    fn request_bounded(
         &mut self,
-        request: &Value,
+        request: &[u8],
         cancel: &dyn Fn() -> bool,
         limit: usize,
     ) -> Result<Value> {
         if cancel() {
             return Err(Error::Stale);
         }
-        self.send(request.to_string().as_bytes())?;
+        self.send(request)?;
         let line = self.bounded_line(cancel, limit)?;
         serde_json::from_slice(&line).map_err(|_| Error::Content)
     }

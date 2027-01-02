@@ -26,7 +26,7 @@ pub use delivery::Publication;
 pub use device::{Appearance, Display};
 pub use home::Home;
 pub use model::{Model, ModelInput, ModelReply};
-pub use work::{Contact, Ready};
+pub use work::{Contact, PhoneReplyReceipt, Ready, ReplySurface};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -68,6 +68,19 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
 }
 
+/// TEXT columns store serde unit variants by name, without JSON quotes.
+fn stored_name(value: impl Serialize) -> Result<String> {
+    match serde_json::to_value(value).map_err(|_| Error::Storage)? {
+        serde_json::Value::String(name) => Ok(name),
+        _ => Err(Error::Storage),
+    }
+}
+
+fn stored_variant<T: serde::de::DeserializeOwned>(name: &str) -> Result<T> {
+    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
+        .map_err(|_| Error::Storage)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -93,7 +106,7 @@ pub struct Submission {
 }
 
 /// A forwarding channel has no run identifier, polling right or transcript.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Receipt {
     Accepted,
     Admitted { run: i64 },
@@ -127,7 +140,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub(crate) fn running(self) -> bool {
+    pub fn running(self) -> bool {
         matches!(
             self,
             Self::Accepted

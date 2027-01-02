@@ -19,10 +19,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireArchiveCatalog
+import com.henry.dalapp.contract.resident.WireArchiveCommand
+import com.henry.dalapp.contract.resident.WireArchiveCopy
+import com.henry.dalapp.contract.resident.WireBackupSelection
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.Json
 import java.text.DateFormat
 import java.util.Date
 
@@ -34,11 +38,11 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
     var omit by rememberSaveable { mutableStateOf(emptySet<String>()) }
     var resources by rememberSaveable { mutableStateOf(true) }
     var channels by rememberSaveable { mutableStateOf(true) }
-    var copies by remember { mutableStateOf<JsonObject?>(null) }
+    var copies by remember { mutableStateOf<WireArchiveCatalog?>(null) }
     var issue by remember { mutableIntStateOf(0) }
     var result by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
-    var remove by remember { mutableStateOf<JsonObject?>(null) }
+    var remove by remember { mutableStateOf<WireArchiveCopy?>(null) }
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
     var exporting by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var confirmReadable by rememberSaveable { mutableStateOf(false) }
@@ -67,7 +71,7 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
             } finally { busy = false }
         }
     }
-    suspend fun load() { copies = resident.archiveIo { archive("list").jsonObject } }
+    suspend fun load() { copies = resident.archiveIo { WireArchiveCatalog.read(archive(WireArchiveCommand.List)) } }
     LaunchedEffect(resident) { submit { load() } }
     fun reset() {
         password = ""
@@ -90,9 +94,9 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
     }
     LaunchedEffect(document, copies, exporting, busy) {
         val uri = document ?: return@LaunchedEffect
-        val limit = copies?.number("limit") ?: return@LaunchedEffect
+        val limit = copies?.limit ?: return@LaunchedEffect
         if (busy || exporting != null) return@LaunchedEffect
-        val choice = selection?.let { Json.parseToJsonElement(it).jsonObject }
+        val choice = selection?.let { WireBackupSelection.read(Json.parseToJsonElement(it)) }
         if (readable) {
             reset()
             if (choice == null) {
@@ -139,11 +143,7 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
     val subset = chosen.size != friends.size
     val canExport = !busy && !inbox.loading && !inbox.failed &&
         copies != null && (chosen.isNotEmpty() || friends.isEmpty())
-    fun scopeForExport() = buildJsonObject {
-        putJsonArray("assistants") { chosen.forEach { add(it) } }
-        put("include_resources", resources)
-        put("include_channels", channels && !subset)
-    }.toString()
+    fun scopeForExport() = WireBackupSelection(chosen, resources, channels && !subset).wire().toString()
     SubPageScaffold(stringResource(R.string.archive_title), cancel) { padding ->
         LazyColumn(Modifier.dalappPageWidth().fillMaxSize().padding(padding),
             contentPadding = PaddingValues(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -183,14 +183,13 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
                     }
                 }
             }
-            items(copies?.get("copies")?.jsonArray.orEmpty(), key = { it.jsonObject.string("id") }) { item ->
-                val value = item.jsonObject
+            items(copies?.copies.orEmpty(), key = { it.id }) { value ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(dateLabel(value))
-                        if (!value.flag("ready")) Text(stringResource(R.string.archive_incomplete))
+                        if (!value.ready) Text(stringResource(R.string.archive_incomplete))
                     }
-                    TextButton({ opened = value.string("id") }, enabled = !busy && value.flag("ready")) { Text(stringResource(R.string.archive_view)) }
+                    TextButton({ opened = value.id }, enabled = !busy && value.ready) { Text(stringResource(R.string.archive_view)) }
                     TextButton({ remove = value }, enabled = !busy) { Text(stringResource(R.string.archive_remove)) }
                 }
             }
@@ -203,7 +202,7 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
             confirmButton = { TextButton({
                 remove = null
                 submit {
-                    resident.archiveIo { archive("delete", entry.string("id")) }
+                    resident.archiveIo { archive(WireArchiveCommand.Delete, entry.id) }
                     load()
                 }
             }) { Text(stringResource(R.string.archive_remove)) } },
@@ -226,7 +225,7 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
         )
     }
     exporting?.takeIf { copies != null }?.let { save ->
-        val min = checkNotNull(copies).number("minimum")
+        val min = checkNotNull(copies).minimum
         AlertDialog(onDismissRequest = ::reset, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(stringResource(if (save) R.string.archive_export else R.string.archive_restore)) },
             text = {
@@ -259,7 +258,7 @@ internal fun BackupScreen(resident: AndroidResident, inbox: Inbox, back: () -> U
     }
 }
 
-private fun dateLabel(copy: JsonObject): String = DateFormat.getDateTimeInstance().format(Date(copy.number("at")))
+private fun dateLabel(copy: WireArchiveCopy): String = DateFormat.getDateTimeInstance().format(Date(copy.at))
 
 @Composable
 private fun ArchiveOption(title: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {

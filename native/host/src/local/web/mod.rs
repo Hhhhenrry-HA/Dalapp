@@ -7,14 +7,16 @@ pub(super) mod actions;
 mod http;
 #[cfg(target_os = "linux")]
 use super::{Channel, Listener, Root, require_private_file};
-#[cfg(target_os = "linux")]
 use dalapp_kernel::Target;
 use dalapp_kernel::{Error, Result};
+pub(in crate::local) use dalapp_resident::generated::web::{
+    BrowserGrant as Grant, DeskRights as Rights,
+};
 use dalapp_resident::{Envelope, Intent, PROTOCOL, Resident, Response};
+#[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
 use std::{
     collections::BTreeMap,
@@ -29,27 +31,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::local) struct Rights {
-    #[serde(skip)]
-    pub local: bool,
-    pub assistants: BTreeSet<String>,
-    pub send: bool,
-    pub stop: bool,
-    pub files: bool,
-    pub write: bool,
-    pub review: bool,
-    pub groups: bool,
-    pub tasks: bool,
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub(in crate::local) struct Grant {
-    pub id: String,
-    pub label: String,
-    pub expires: u64,
-    pub rights: Rights,
-}
 pub(super) fn matrix(text: &str) -> Result<Vec<String>> {
     let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium)
         .map_err(|_| Error::Budget)?;
@@ -74,9 +55,6 @@ pub fn admin_request(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
 
 pub(super) fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
     data[key].as_str().ok_or(Error::Invalid)
-}
-fn number(data: &Value, key: &str) -> Result<i64> {
-    data[key].as_i64().ok_or(Error::Invalid)
 }
 pub(super) fn digest(bytes: &[u8]) -> String {
     crate::hex_digest(&Sha256::digest(bytes))

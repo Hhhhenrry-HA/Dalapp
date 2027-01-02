@@ -1,5 +1,15 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.contract.resident.WireAction
+import com.henry.dalapp.contract.resident.WireApproval
+import com.henry.dalapp.contract.resident.WirePart
+import com.henry.dalapp.contract.resident.WirePortraitEdit
+import com.henry.dalapp.contract.resident.WireReviewDetail
+import com.henry.dalapp.contract.resident.WireReviewedTransfer
+import com.henry.dalapp.contract.resident.WireReviewIntent
+import com.henry.dalapp.contract.resident.WireReviewView
+import com.henry.dalapp.contract.resident.WireWriteSide
+
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -45,7 +55,6 @@ import com.henry.dalapp.ui.markdown.MarkdownText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
 
 @Composable
 internal fun ApprovalStrip(chat: LocalChat, frame: ReplyFrame, names: Map<String, String>) {
@@ -82,16 +91,26 @@ internal fun DecisionPage(
     busy: Boolean,
     issue: Int?,
     close: () -> Unit,
-    decide: (JsonObject?) -> Unit
+    decide: (ReviewAnswer) -> Unit
 ) {
-    var view by remember(review) { mutableStateOf<JsonObject?>(null) }
+    var view by remember(review) { mutableStateOf<WireReviewView?>(null) }
     var contents by remember(review) { mutableStateOf<List<Material>?>(null) }
     var error by remember(review) { mutableStateOf<Int?>(null) }
     LaunchedEffect(review) {
         try {
-            val data = review.delegation ?: review.inspect(resident)
-            view = data
-            contents = withContext(Dispatchers.Default) { review.present(resident, data, names) }
+            val delegation = review.delegation
+            if (delegation != null) {
+                if (delegation.reviewable) contents = delegation.present(names)
+                else error = R.string.review_unsafe_material
+            } else {
+                val data = review.inspect(resident)
+                view = data
+                if (!data.reviewable) error = R.string.review_unsafe_material
+                else {
+                    contents = withContext(Dispatchers.Default) { review.present(resident, data, names) }
+                    if (data.approval == null) error = R.string.review_incomplete_material
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -108,21 +127,21 @@ internal fun DecisionPage(
             if (contents == null && error == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         }
         (error ?: issue)?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-        val ready = contents != null && (review.delegation != null || view?.get("approval") is JsonObject)
+        val intent = view?.approval
+        val ready = contents != null && (review.delegation != null || intent != null)
         Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton({ decide(null) }, enabled = !busy) {
+            TextButton({ decide(ReviewAnswer.Refuse) }, enabled = !busy) {
                 Text(stringResource(R.string.resident_refuse))
             }
-            Button({ decide(checkNotNull(view)) }, enabled = ready && !busy) {
-                val action = (view?.get("approval") as? JsonObject)?.string("action")
+            Button({ decide(intent?.let { ReviewAnswer.Inspected(it) } ?: ReviewAnswer.Ticket) }, enabled = ready && !busy) {
                 Text(
                     stringResource(
-                        when (action) {
-                            "approve_change" -> R.string.review_agree_change
-                            "approve_write", "approve_large_write" -> R.string.resident_grant_write
-                            "approve_private_reply", "approve_private_media" -> R.string.resident_share
-                            "approve_scoped_parts" -> R.string.resident_prepare_delivery
-                            else -> R.string.resident_allow
+                        when (intent) {
+                            WireReviewIntent.ApproveChange -> R.string.review_agree_change
+                            WireReviewIntent.ApproveWrite, is WireReviewIntent.ApproveLargeWrite -> R.string.resident_grant_write
+                            WireReviewIntent.ApprovePrivateReply, is WireReviewIntent.ApprovePrivateMedia -> R.string.resident_share
+                            is WireReviewIntent.ApproveScopedParts -> R.string.resident_prepare_delivery
+                            is WireReviewIntent.Review, null -> R.string.resident_allow
                         }
                     )
                 )
@@ -131,43 +150,44 @@ internal fun DecisionPage(
     }
 }
 
+private fun WireApproval.present(names: Map<String, String>): List<Material> = buildList {
+    val delegate = action as WireAction.Delegate
+    add(Material.Label(R.string.resident_delegate, names[delegate.target] ?: delegate.target))
+    plain(delegate.instruction)
+    add(Material.Label(if (delegate.follow) R.string.assistant_delegate_resume else R.string.assistant_delegate_collect))
+}
+
 private suspend fun ChatReview.present(
     resident: AndroidResident,
-    data: JsonObject,
+    data: WireReviewView,
     names: Map<String, String>
 ): List<Material> = buildList {
-    if (delegation != null) {
-        val action = data.getValue("action").jsonObject.getValue("Delegate").jsonObject
-        val who = action.string("target")
-        add(Material.Label(R.string.resident_delegate, names[who] ?: who))
-        plain(action.string("instruction"))
-        add(Material.Label(if (action.flag("follow")) R.string.assistant_delegate_resume else R.string.assistant_delegate_collect))
-        return@buildList
-    }
-    data["forwarded_question"]?.jsonPrimitive?.contentOrNull?.let {
+    data.forwarded_question?.let {
         add(Material.Label(R.string.resident_forward))
         plain(it)
     }
-    val file = data["file"] as? JsonObject
-    val large = data["large_write"] as? JsonObject
-    val media = data["private_media"] as? JsonObject ?: data["scoped_parts"] as? JsonObject
-    val reply = data["reply"] as? JsonArray
-    val change = data.getValue("summary").jsonObject["change"] as? JsonObject
-    val edit = file ?: large
+    val file = data.file
+    val large = data.large_write
+    val media = data.private_media ?: data.scoped_parts
+    val reply = data.reply
+    val summary = data.summary
+    val change = summary.change
+    val edit = file?.let { Triple(it.shared, it.project, it.path) } ?: large?.let { Triple(it.shared, it.project, it.path) }
     if (edit != null) {
+        val (shared, project, path) = edit
         add(
             Material.Label(
-                if (edit.flag("shared")) R.string.resident_public_project else R.string.resident_project,
-                edit.string("project").checkedLabel()
+                if (shared) R.string.resident_public_project else R.string.resident_project,
+                project
             )
         )
-        plain(edit.string("path").checkedLabel())
+        plain(path)
     }
     when {
         change != null -> presentChange(names.getValue(ref.owner), change)
         file != null -> {
-            val before = (file["before"] as? JsonObject)?.string("text")
-            val after = file.string("after")
+            val before = file.before?.text
+            val after = file.after
             if (before != null) {
                 add(Material.Label(R.string.resident_previous))
                 plain(before)
@@ -178,43 +198,41 @@ private suspend fun ChatReview.present(
         }
 
         large != null -> {
-            val old = large["previous"] as? JsonObject
-            val previous = old?.let { proposed(resident, it.number("size"), it.string("sha256"), "before") }
-            val updated = proposed(resident, large.number("after_bytes"), large.string("after_sha256"), "after")
+            val old = large.previous
+            val previous = old?.let { proposed(resident, it.size.toLong(), it.sha256, WireWriteSide.Before) }
+            val updated = proposed(resident, large.after_bytes.toLong(), large.after_sha256, WireWriteSide.After)
             if (old != null) {
                 add(Material.Label(R.string.resident_previous))
-                preview(old.string("kind"), checkNotNull(previous))
+                preview(old.kind, checkNotNull(previous))
             }
             add(Material.Label(R.string.resident_replacement))
             val after = updated.decodeToString(throwOnInvalidSequence = true)
             plain(after)
-            if (old == null || old.string("kind") == "text") {
+            if (old == null || old.kind == "text") {
                 changes(previous?.decodeToString(throwOnInvalidSequence = true).orEmpty(), after)
             }
         }
 
-        reply != null -> for ((i, entry) in reply.withIndex()) {
-            val part = entry.jsonObject
-            val version = part["file"] as? JsonObject
-            if (version == null) plain(part.string("text")) else {
-                add(Material.Version(version))
-                preview(version.string("kind"), resident.fileBytes(ref, version, null, i))
+        reply != null -> for ((i, part) in reply.withIndex()) when (part) {
+            is WirePart.Text -> plain(part.value)
+            is WirePart.File -> {
+                add(Material.Version(part.value.path, part.value.revision))
+                preview(part.value.kind, resident.fileBytes(ref, part.value, null, i))
             }
         }
 
-        media != null -> for ((i, entry) in media.getValue("parts").jsonArray.withIndex()) {
-            val part = entry.jsonObject
-            check(part.number("position") == i.toLong())
-            if ("path" in part) add(Material.Version(part))
-            preview(part.string("kind"), proposed(resident, part.number("bytes"), part.string("sha256"), null, i))
+        media != null -> for ((i, part) in media.parts.withIndex()) {
+            check(part.position == i)
+            part.file?.let { add(Material.Version(it.path, it.revision)) }
+            preview(part.kind, proposed(resident, part.bytes.toLong(), part.sha256, null, i))
         }
 
         else -> {
-            val call = data.getValue("call").jsonObject
-            val type = call.string("name")
-            val shell = ShellTool.named(type)
-            if (shell != null) {
-                presentShell(shell, call.getValue("arguments").jsonObject, data.getValue("summary").jsonObject)
+            val call = data.call
+            val type = call.name
+            val detail = summary.detail
+            if (detail is WireReviewDetail.Shell) {
+                presentShell(detail.review)
                 return@buildList
             }
             val title = when (type) {
@@ -229,83 +247,78 @@ private suspend fun ChatReview.present(
                 "generate_speech" -> R.string.tool_generate_speech
                 "web_search" -> R.string.tool_web_search
                 "web_fetch" -> R.string.ext_fetch
-                else -> if (type.startsWith("mcp_")) R.string.tool_mcp else null
+                else -> if (detail is WireReviewDetail.Mcp) R.string.tool_mcp else null
             }
             if (title == null) plain(type) else add(Material.Label(title))
-            for (resource in data.getValue("summary").jsonObject.getValue("resources").jsonArray) {
-                plain(resource.jsonObject.string("name").checkedLabel())
+            for (resource in summary.resources) {
+                plain(resource.name)
             }
-            val args = call.getValue("arguments").jsonObject
-            if (type.startsWith("mcp_")) {
-                val detail = data.getValue("summary").jsonObject.getValue("detail").jsonObject
-                (detail["device"] as? JsonObject)?.let { device ->
-                    plain(device.string("account").checkedLabel())
-                    plain(device.string("package") + "@" + device.string("version") + " · " + device.string("entry"))
+            when (detail) {
+                is WireReviewDetail.Mcp -> {
+                    detail.device?.let { device ->
+                        plain(device.account)
+                        plain(device.`package` + "@" + device.version + " · " + device.entry)
+                    }
+                    plain(detail.remote)
+                    plain(call.arguments.toString())
                 }
-                plain(detail.string("remote").checkedLabel())
-                plain(args.toString())
-            } else if (type == "generate_image") {
-                add(Material.Label(R.string.tool_file_path, args.getValue("destination").jsonObject.string("path").checkedLabel()))
-                add(Material.Label(if (args["preview"] == JsonPrimitive(true)) R.string.ext_private_image else R.string.ext_image_siblings))
-                val spec = args.getValue("spec").jsonObject
-                plain(spec.string("prompt"))
-                val references = data.getValue("summary").jsonObject.getValue("detail").jsonObject.getValue("references").jsonArray
-                if (references.isNotEmpty()) {
-                    add(Material.Label(R.string.ext_image_sources))
-                    for (source in references) plain(source.jsonObject.string("name").checkedLabel())
-                }
-                val scene = data.getValue("summary").jsonObject.getValue("detail").jsonObject["scene"] as? JsonObject
-                if (scene != null) {
-                    add(Material.Label(R.string.draw_depicted))
-                    if (scene.flag("surcharge")) add(Material.Label(R.string.draw_novel_portrait_fee))
-                    for (entry in scene.getValue("people").jsonArray) {
-                        val person = entry.jsonObject
-                        plain(person.string("name").checkedLabel())
-                        if (person.flag("text_only")) add(Material.Label(R.string.draw_description_only))
-                        person.string("appearance").takeIf { it.isNotBlank() }?.let { plain(it) }
-                        for (hash in person.getValue("photos").jsonArray) {
-                            val bytes = resident.read {
-                                portraits(person.string("assistant"), buildJsonObject {
-                                    put("action", "read")
-                                    put("hash", hash.jsonPrimitive.content)
-                                })
+                is WireReviewDetail.Generate -> {
+                    val prompt = detail.prompt
+                    if (prompt == null) {
+                        plain(call.arguments.toString())
+                        return@buildList
+                    }
+                    add(Material.Label(R.string.tool_file_path, detail.path))
+                    add(Material.Label(if (detail.preview) R.string.ext_private_image else R.string.ext_image_siblings))
+                    plain(prompt)
+                    if (detail.references.isNotEmpty()) {
+                        add(Material.Label(R.string.ext_image_sources))
+                        for (source in detail.references) plain(source.name)
+                    }
+                    detail.scene?.let { scene ->
+                        add(Material.Label(R.string.draw_depicted))
+                        if (scene.surcharge) add(Material.Label(R.string.draw_novel_portrait_fee))
+                        for (person in scene.people) {
+                            plain(person.name)
+                            if (person.text_only) add(Material.Label(R.string.draw_description_only))
+                            person.appearance.takeIf { it.isNotBlank() }?.let { plain(it) }
+                            for (hash in person.photos) {
+                                val bytes = resident.read { portraits(person.assistant, WirePortraitEdit.Read(hash)) }
+                                preview("image", bytes)
                             }
-                            preview("image", bytes)
                         }
                     }
+                    detail.options?.let { plain(it) }
                 }
-                val options = spec - setOf("prompt", "use_recent_images", "reference_names", "depicted", "portrait_mode")
-                if (options.isNotEmpty()) plain(JsonObject(options).toString())
-            } else if (type == "generate_speech") {
-                add(Material.Label(R.string.tool_file_path, args.getValue("destination").jsonObject.string("path").checkedLabel()))
-                plain(args.string("text"))
-                for (key in listOf("speed", "instructions", "format")) {
-                    args[key]?.let { plain(it.jsonPrimitive.content) }
+                is WireReviewDetail.Speech -> {
+                    add(Material.Label(R.string.tool_file_path, detail.path))
+                    plain(detail.text)
+                    for (option in detail.options) plain(option)
                 }
-            } else if (type.startsWith("browser_")) {
-                args["page"]?.let { add(Material.Label(R.string.web_page_number, it.jsonPrimitive.content)) }
-                args["url"]?.let { plain(it.jsonPrimitive.content) }
-                if (args["mode"] == JsonPrimitive("interactive")) add(Material.Label(R.string.browser_keep))
-                if (args["mode"] == JsonPrimitive("incognito")) add(Material.Label(R.string.browser_confirm_incognito))
-                if (args["privateNetwork"] == JsonPrimitive(true)) add(Material.Label(R.string.browser_confirm_private))
-                if (type == "browser_files") add(Material.Label(
-                    when {
-                        args["action"] != JsonPrimitive("download") -> R.string.browser_confirm_upload
-                        args["destination"] != null -> R.string.web_write_download
-                        else -> R.string.browser_confirm_download
-                    }))
-                (args["destination"] as? JsonObject)?.let { add(Material.Label(R.string.tool_file_path, it.string("path").checkedLabel())) }
-                args["source"]?.let { plain(it.jsonPrimitive.content) }
-                val options = args.filterKeys { it !in setOf("page","url","privateNetwork","source","destination") }
-                if (options.isNotEmpty()) plain(JsonObject(options).toString())
-            } else if (type == "web_fetch") {
-                args["url"]?.jsonPrimitive?.contentOrNull?.let { plain(it) }
-                (args["urls"] as? JsonArray)?.forEach { plain(it.jsonPrimitive.content) }
-            } else if (type == "web_search") {
-                plain(args.string("query"))
-                args["max_results"]?.jsonPrimitive?.intOrNull?.let { add(Material.Label(R.string.ext_result_count, it.toString())) }
+                is WireReviewDetail.Browser -> {
+                    detail.page?.let { add(Material.Label(R.string.web_page_number, it)) }
+                    detail.url?.let { plain(it) }
+                    if (detail.interactive) add(Material.Label(R.string.browser_keep))
+                    if (detail.incognito) add(Material.Label(R.string.browser_confirm_incognito))
+                    if (detail.private_network) add(Material.Label(R.string.browser_confirm_private))
+                    detail.transfer?.let {
+                        add(Material.Label(when (it) {
+                            WireReviewedTransfer.Upload -> R.string.browser_confirm_upload
+                            WireReviewedTransfer.WriteDownload -> R.string.web_write_download
+                            WireReviewedTransfer.Download -> R.string.browser_confirm_download
+                        }))
+                    }
+                    detail.path?.let { add(Material.Label(R.string.tool_file_path, it)) }
+                    detail.source?.let { plain(it) }
+                    detail.options?.let { plain(it) }
+                }
+                is WireReviewDetail.Fetch -> for (url in detail.urls) plain(url)
+                is WireReviewDetail.Query -> if (type == "web_search") {
+                    plain(detail.query)
+                    detail.max_results?.let { add(Material.Label(R.string.ext_result_count, it.toString())) }
+                } else plain(call.arguments.toString())
+                else -> plain(call.arguments.toString())
             }
-            else plain(args.toString())
         }
     }
 }

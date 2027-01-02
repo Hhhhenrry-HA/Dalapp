@@ -8,6 +8,9 @@ use crate::{Credential, Error, Grant, Home, Phase, Result, Target};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+mod tool_history;
+pub use tool_history::{FileHistoryDetails, FileHistoryEdit, ToolHistorySummary, ToolHistoryView};
+
 #[derive(Debug, Serialize)]
 pub struct Line {
     pub id: String,
@@ -15,6 +18,8 @@ pub struct Line {
     pub message: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_history: Option<ToolHistoryView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<super::attachments::Attachment>,
     pub refused: bool,
@@ -31,12 +36,137 @@ impl Line {
             at,
             message,
             tool: None,
+            tool_history: None,
             attachments: vec![],
             refused: false,
             translate_key: None,
             translation: None,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub enum HistorySeverity {
+    Normal,
+    Failed,
+    Review,
+}
+
+#[derive(Debug, Serialize)]
+pub enum HistoryOutcome {
+    Confirmed,
+    Failed,
+    Skipped,
+    Stopped,
+    Unconfirmed,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HistoryContent {
+    Tool {
+        tool_kind: tool_history::ToolHistoryName,
+        name: Option<String>,
+        outcome: HistoryOutcome,
+        workspace: Option<String>,
+        call_id: Option<String>,
+        arguments: Option<String>,
+        result: Option<String>,
+        finished: Option<i64>,
+    },
+    Translated {
+        original: String,
+    },
+    Notice {
+        review: bool,
+        text: String,
+    },
+    Other,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryDetail {
+    at: i64,
+    translation: Option<String>,
+    content: HistoryContent,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryDetails {
+    severity: HistorySeverity,
+    entries: Vec<HistoryDetail>,
+}
+
+// Imported, display-only receipts. Their stored shape is not the live journal
+// or the presentation contract, and this reader never writes it back.
+#[derive(serde::Deserialize)]
+struct StoredHistoryDetail {
+    kind: String,
+    at: i64,
+    #[serde(default)]
+    review: bool,
+    outcome: Option<String>,
+    name: Option<String>,
+    workspace: Option<String>,
+    call_id: Option<String>,
+    arguments: Option<String>,
+    result: Option<String>,
+    finished: Option<i64>,
+    original: Option<String>,
+    text: Option<String>,
+    translation: Option<String>,
+}
+
+fn history_details(raw: &str) -> Result<HistoryDetails> {
+    let stored: Vec<StoredHistoryDetail> = serde_json::from_str(raw).map_err(|_| Error::Storage)?;
+    let mut severity = HistorySeverity::Normal;
+    let mut entries = Vec::with_capacity(stored.len());
+    for row in stored {
+        let outcome = row.outcome.as_deref();
+        if row.review || outcome == Some("unknown") {
+            severity = HistorySeverity::Review;
+        } else if matches!(severity, HistorySeverity::Normal)
+            && (row.kind == "notice" || outcome == Some("failed"))
+        {
+            severity = HistorySeverity::Failed;
+        }
+        let content = match row.kind.as_str() {
+            "tool" => HistoryContent::Tool {
+                // Imported names are display data, not evidence of a live shell receipt.
+                tool_kind: tool_history::ToolHistoryName::of(
+                    row.name.as_deref().unwrap_or_default(),
+                    None,
+                ),
+                name: row.name,
+                outcome: match outcome {
+                    Some("confirmed") => HistoryOutcome::Confirmed,
+                    Some("failed") => HistoryOutcome::Failed,
+                    Some("skipped") => HistoryOutcome::Skipped,
+                    Some("stopped") => HistoryOutcome::Stopped,
+                    _ => HistoryOutcome::Unconfirmed,
+                },
+                workspace: row.workspace,
+                call_id: row.call_id,
+                arguments: row.arguments,
+                result: row.result,
+                finished: row.finished,
+            },
+            "translated" => HistoryContent::Translated {
+                original: row.original.ok_or(Error::Storage)?,
+            },
+            "notice" => HistoryContent::Notice {
+                review: row.review,
+                text: row.text.ok_or(Error::Storage)?,
+            },
+            _ => HistoryContent::Other,
+        };
+        entries.push(HistoryDetail {
+            at: row.at,
+            translation: row.translation,
+            content,
+        });
+    }
+    Ok(HistoryDetails { severity, entries })
 }
 
 #[derive(Debug, Serialize)]
@@ -56,7 +186,7 @@ pub struct Transcript {
     pub lines: Vec<Line>,
     pub exports: Vec<super::attachments::Attachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub history_details: Option<serde_json::Value>,
+    pub history_details: Option<HistoryDetails>,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,7 +217,7 @@ pub struct Timeline {
     pub policy: i64,
     pub selection: i64,
     pub revision: i64,
-    pub next: Option<Cursor>,
+    pub next: Option<crate::chat::Cursor>,
     pub checkpoint: Option<Checkpoint>,
     /// A manual compression is a run, but never a question to edit.
     pub latest: Option<i64>,
@@ -127,15 +257,20 @@ pub(crate) fn project(db: &Connection, record: Record) -> Result<Transcript> {
     lines[0].attachments = super::attachments::list(db, record.seq, None)?;
     if let Some(run) = record.version {
         if review {
-            let mut name = None;
+            let mut call = None;
             for (index, message) in super::reply::prelude(run).into_iter().enumerate() {
                 let mut line = Line::new(format!("prelude:{run}:{index}"), started, message);
                 match &mut line.message {
                     Message::Assistant { text, calls, .. } => {
                         text.clear();
-                        name = Some(calls[0].name.clone());
+                        call = Some(calls[0].clone());
                     }
-                    Message::Tool { .. } => line.tool = name.take(),
+                    Message::Tool { value, .. } => {
+                        if let Some(call) = call.take() {
+                            line.tool_history = Some(tool_history::project(&call, value, false));
+                            line.tool = Some(call.name);
+                        }
+                    }
                     _ => return Err(Error::Storage),
                 }
                 lines.push(line);
@@ -180,12 +315,14 @@ pub(crate) fn project(db: &Connection, record: Record) -> Result<Transcript> {
                             continue;
                         }
                         let refused = history::refused_pair(db, run, &call, id, value)?;
+                        let tool_history = tool_history::project(&call, value, refused);
                         let mut line = Line::new(
                             format!("tool:{run}:{number}:{index}"),
                             batch.created_ms,
                             event,
                         );
                         line.tool = Some(call.name.clone());
+                        line.tool_history = Some(tool_history);
                         calls.push(call);
                         line.refused = refused;
                         receipts.push(line);
@@ -234,11 +371,7 @@ pub(crate) fn project(db: &Connection, record: Record) -> Result<Transcript> {
             None => false,
         },
         wrote_files: record.wrote_files,
-        history_details: details
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|_| Error::Storage)?,
+        history_details: details.as_deref().map(history_details).transpose()?,
         exports: match record.version {
             Some(run) => super::attachments::exports(db, run)?,
             None => vec![],

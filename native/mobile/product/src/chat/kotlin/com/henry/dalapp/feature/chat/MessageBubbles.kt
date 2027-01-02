@@ -33,6 +33,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.*
+import com.henry.dalapp.contract.resident.WireTranslation
+import com.henry.dalapp.contract.resident.WireTranslationOutcome
 import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.storage.*
 import com.henry.dalapp.ui.chat.*
@@ -235,8 +237,8 @@ private fun TranslationState(message: AgentMessage, isTranslating: Boolean) {
 }
 
 @Composable
-internal fun TranslationState(translation: MessageTranslation?, isTranslating: Boolean) {
-    if (isTranslating || translation?.outcome == "sent") {
+internal fun TranslationState(translation: WireTranslation?, isTranslating: Boolean) {
+    if (isTranslating || translation?.outcome == WireTranslationOutcome.Sent) {
         Row(modifier = Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
             Spacer(Modifier.width(6.dp))
@@ -247,7 +249,7 @@ internal fun TranslationState(translation: MessageTranslation?, isTranslating: B
             )
         }
     } else if (translation != null && translation.text == null) {
-        val reason = if (translation.outcome == "unknown") R.string.translation_unknown else R.string.translation_failed
+        val reason = if (translation.outcome == WireTranslationOutcome.Unknown) R.string.translation_unknown else R.string.translation_failed
         SelectionContainer {
             Text(listOfNotNull(stringResource(reason), translation.status?.let { stringResource(R.string.translation_status, it) },
                 translation.detail).joinToString("\n"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)

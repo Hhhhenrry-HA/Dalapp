@@ -23,10 +23,4 @@ data class MessageAttachment(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val imageIssue: ImageDeliveryIssue? = null,
-) {
-    companion object {
-        /** 单个附件上限：导入时拒绝，发送给模型时同样按此判定。 */
-        const val MAX_BYTES: Long = 20L * 1024 * 1024
-        const val MAX_BASE64_BYTES = ((MAX_BYTES + 2) / 3) * 4
-    }
-}
+)

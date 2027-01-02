@@ -7,6 +7,7 @@ mod http;
 mod images;
 mod model;
 mod network;
+mod providers;
 mod speech;
 mod updates;
 
@@ -273,6 +274,15 @@ fn credential(env: &JNIEnv, owner: &JByteArray) -> Bridge<Credential> {
     Ok(owner)
 }
 
+fn open_home(root: &std::path::Path, owner: &Credential, create: jboolean) -> Bridge<Home> {
+    if create == JNI_TRUE {
+        Home::create_with_starters(root, owner)
+    } else {
+        Home::open(root, owner)
+    }
+    .map_err(Code::from)
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_start(
     env: JNIEnv,
@@ -287,12 +297,7 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_start(
         slot.require_stopped()?;
         let root = path(env, &root)?;
         let owner = credential(env, &owner)?;
-        let home = if create == JNI_TRUE {
-            Home::create(&root, &owner)
-        } else {
-            Home::open(&root, &owner)
-        }
-        .map_err(Code::from)?;
+        let home = open_home(&root, &owner, create)?;
         let ports = assembly::assemble(env, &home, &owner, &vault)?;
         slot.start(home, owner, ports)
     })
@@ -315,12 +320,7 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_startWith(
         slot.require_stopped()?;
         let root = path(env, &root)?;
         let owner = credential(env, &owner)?;
-        let home = if create == JNI_TRUE {
-            Home::create(&root, &owner)
-        } else {
-            Home::open(&root, &owner)
-        }
-        .map_err(Code::from)?;
+        let home = open_home(&root, &owner, create)?;
         backup::clean_transfers(&root)?;
         let network = network::Network::restore(env, &resources_vault, &http_channel)?;
         let browser =
@@ -359,7 +359,7 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_portraits(
         let data = env
             .convert_byte_array(&request)
             .map_err(|_| Code::Invalid)?;
-        let (target, edit): (Target, serde_json::Value) =
+        let dalapp_kernel::resources::PortraitRequest { target, edit } =
             serde_json::from_slice(&data).map_err(|_| Code::Invalid)?;
         let raw = if bytes.is_null() {
             None
@@ -430,9 +430,23 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_speech(
     bytes: JByteArray,
     vault: JObject,
     channel: JObject,
+    failure: jni::objects::JObjectArray,
 ) -> jbyteArray {
     call(env, ptr::null_mut(), |env| {
-        speech::request(env, handle, &request, &bytes, &vault, &channel)
+        match speech::request(env, handle, &request, &bytes, &vault, &channel) {
+            Ok(data) => Ok(data),
+            Err(code) => {
+                // Preserve pending JVM exceptions. Audio never passes through JSON.
+                if env.exception_check().map_err(|_| Code::Storage)? {
+                    return Err(code);
+                }
+                let bytes = serde_json::to_vec(&speech::SpeechFailure::from(code))
+                    .map_err(|_| Code::Storage)?;
+                let issue = env.byte_array_from_slice(&bytes).map_err(|_| Code::Storage)?;
+                env.set_object_array_element(&failure, 0, issue).map_err(|_| Code::Storage)?;
+                Ok(ptr::null_mut())
+            }
+        }
     })
 }
 
@@ -452,7 +466,6 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_browser(
         let req = env
             .convert_byte_array(&request)
             .map_err(|_| Code::Invalid)?;
-        let req = serde_json::from_slice(&req).map_err(|_| Code::Invalid)?;
         let data = if bytes.is_null() {
             None
         } else {
@@ -466,12 +479,8 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_browser(
             current.resident(handle)?;
             current.browser.clone().ok_or(Code::Denied)?
         };
-        let req: serde_json::Value = req;
-        if req["action"] == "resource" {
-            return output(env, &browser.resource(&req)?);
-        }
-        let answer = browser.command(env, &vault, req, data)?;
-        output(env, answer.to_string().as_bytes())
+        let answer = browser.exchange(env, &vault, &req, data)?;
+        output(env, &answer)
     })
 }
 
@@ -791,6 +800,22 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_importDocument(
     })
 }
 
+/// Pure preview of the original phone or VPS snapshot. The destination still
+/// checks the plan stamp, policies, workspace and service revision on save.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_taskEditor(
+    env: JNIEnv,
+    _class: JClass,
+    data: JByteArray,
+) -> jbyteArray {
+    call(env, ptr::null_mut(), |env| {
+        let bytes = env.convert_byte_array(&data).map_err(|_| Code::Invalid)?;
+        let draft: dalapp_resident::TaskDraft = serde_json::from_slice(&bytes).map_err(|_| Code::Invalid)?;
+        let encoded = serde_json::to_vec(&draft.preview()).map_err(|_| Code::Storage)?;
+        output(env, &encoded)
+    })
+}
+
 /// Owner-only, offline rendering of bytes the UI has already read from a
 /// specific version. No attachment ids, paths, resident lock or model requests.
 #[unsafe(no_mangle)]
@@ -805,7 +830,8 @@ extern "system" fn Java_com_henry_dalapp_mobile_NativeBinding_documentPreview(
         }
         let bytes = env.convert_byte_array(&data).map_err(|_| Code::Invalid)?;
         let page = dalapp_resident::document_preview(&bytes)?;
-        output(env, page.to_string().as_bytes())
+        let encoded = serde_json::to_vec(&page).map_err(|_| Code::Storage)?;
+        output(env, &encoded)
     })
 }
 

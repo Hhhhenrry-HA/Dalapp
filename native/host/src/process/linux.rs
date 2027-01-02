@@ -225,6 +225,9 @@ pub(super) fn run(
     };
     let since = stopped.unwrap_or_else(Instant::now);
     loop {
+        // A dedicated SSH supervisor adopts its descendants. Reap only
+        // children in the command's own group after reaping its leader.
+        while unsafe { libc::waitpid(-group.id, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
         if group.gone() {
             return Ok(if stopped.is_some() {
                 Outcome::Stopped

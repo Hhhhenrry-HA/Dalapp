@@ -35,6 +35,8 @@
     <string name="resident_saved">文件已保存</string>
     <string name="resident_share">允许发到这条私聊</string>
     <string name="resident_grant_write">允许写入</string>
+    <string name="review_unsafe_material">内容包含可能改变显示顺序或隐藏文字的字符，无法安全核对。请拒绝这次请求，让助手重新提交。</string>
+    <string name="review_incomplete_material">无法完整核对这次操作。请拒绝请求，确认目标和内容后再让助手提交。</string>
     <string name="resident_preview">请核对以下内容</string>
     <string name="resident_previous">原内容</string>
     <string name="resident_replacement">写入后</string>

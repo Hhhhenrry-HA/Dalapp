@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
@@ -68,12 +70,12 @@ internal fun GroupChatScreen(
     val audio = com.henry.dalapp.speech.LocalAudio.current
     val media = rememberComposerMedia(draft) { focus.clearFocus(force = true) }
     var header by remember { mutableStateOf<GroupHeader?>(null) }
-    var events by remember { mutableStateOf(emptyList<GroupEvent>()) }
-    var work by remember { mutableStateOf<GroupActivity?>(null) }
-    var usage by remember { mutableStateOf<GroupUsage?>(null) }
+    var events by remember { mutableStateOf(emptyList<WireGroupPost>()) }
+    var work by remember { mutableStateOf<WireGroupWork?>(null) }
+    var usage by remember { mutableStateOf<WireGroupUsage?>(null) }
     var usageUpdate by remember { mutableIntStateOf(0) }
     var usageIssue by remember { mutableStateOf<Int?>(null) }
-    var older by remember { mutableStateOf(false) }
+    var older by remember { mutableStateOf<Long?>(null) }
     var query by remember { mutableStateOf("") }
     var search by remember { mutableStateOf(false) }
     var panel by rememberSaveable { mutableStateOf<String?>(null) }
@@ -104,13 +106,13 @@ internal fun GroupChatScreen(
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) { draft.flush() }
     val details = panel == "context"
     var readThroughId by remember(room, location) { mutableStateOf<Long?>(null) }
-    fun newReplies(recent: List<GroupEvent>) {
+    fun newReplies(recent: List<WireGroupPost>) {
         val last = readThroughId
         readThroughId = recent.lastOrNull()?.id
         if (last == null || search || panel != null) return
         for (event in recent) {
-            val sender = event.sender ?: continue
-            if (event.id > last) audio.readNew(event.spokenLine(), sender.id, event.speechDelivery(room))
+            val sender = event.author ?: continue
+            if (event.id > last) audio.readNew(event.spokenLine(), sender, event.speechDelivery(room))
         }
     }
     LaunchedEffect(room, refresh, location, details) {
@@ -119,13 +121,14 @@ internal fun GroupChatScreen(
             val prior = header
             header = current
             val initial = binding.activity(room)
-            val first = location?.let { binding.locate(room, it) } ?: binding.page(room)
+            val loaded = location?.let { binding.locate(room, it) } ?: binding.page(room)
+            val first = loaded.events
             if (location == null) newReplies(first)
             if (prior != current || location != null || events.isEmpty() || first.isEmpty() ||
                 events.last().id > first.last().id || events.last().id < first.first().id
             ) {
                 events = first
-                older = first.size == GroupBinding.PAGE
+                older = loaded.earlier
                 bottom++
             } else if (first != events.takeLast(first.size)) {
                 events = events.takeWhile { it.id < first.first().id } + first
@@ -139,7 +142,7 @@ internal fun GroupChatScreen(
                 // A quick summary can start and finish between two Compose frames.
                 if (!active.running || (details && active === initial)) usageUpdate++
                 if (location == null && (previous?.running == true || active.running)) {
-                    val recent = binding.page(room)
+                    val recent = binding.page(room).events
                     if (recent.isNotEmpty() && recent != events.takeLast(recent.size)) {
                         newReplies(recent)
                         events = events.takeWhile { it.id < recent.first().id } + recent
@@ -188,18 +191,24 @@ internal fun GroupChatScreen(
     val remoteIds = remote.map { it.id }
 
     val editable = !saving && !draft.importing && work?.editable == true
-    val editor = draft.group
-    val everyone = editor?.flag("everyone") == true
+    val everyone = draft.everyone
     val memberIds = profile.members.map { it.id }
-    val requested = if (everyone) memberIds else editor?.getValue("mentions")?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
-    val recipients = requested.filter { it in memberIds }
-    val invited = requested.filter { it in remoteIds }
-    // A saved local “everyone” can predate this binding. Never expand it to
-    // additional billable recipients, or silently send to only half the room.
-    val staleEveryone = everyone && peers.linked
-    val missing = requested.any { it !in memberIds && it !in remoteIds }
-    val unsupported = invited.isNotEmpty() && (draft.files.isNotEmpty() || draft.text.isBlank())
-    val disabled = staleEveryone || missing || unsupported || (invited.isNotEmpty() && (peers.problem != 0 || peers.waiting))
+    val requested = draft.mentions
+    val planQuery = WirePeerOperation.RoomPlan(room, shown.revision, requested, everyone,
+        draft.text.isNotBlank(), draft.files.isNotEmpty(), remoteIds.takeIf { peers.ready },
+        peers.bindingSnapshot?.server_revision, people.toList())
+    var plan by remember(planQuery, peers.bindingSnapshot, refresh, peers.wake) { mutableStateOf<WireRoomPlan?>(null) }
+    LaunchedEffect(planQuery, peers.bindingSnapshot, refresh, peers.wake) {
+        try {
+            plan = peers.plan(planQuery)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = vpsIssue(e.bindingCode())
+        }
+    }
+    val route = plan
+    val recipients = route?.local.orEmpty().map { it.assistant }
     LaunchedEffect(usageUpdate, work?.running, draft.text, draft.files, recipients) {
         if (usageUpdate == 0 || (!details && work?.running != false)) return@LaunchedEffect
         if (!details && usage != null) delay(175)
@@ -213,14 +222,7 @@ internal fun GroupChatScreen(
             usageIssue = R.string.group_context_unavailable
         }
     }
-    fun select(ids: List<String>, all: Boolean) {
-        draft.recipients(
-            buildJsonObject {
-                put("mentions", Json.encodeToJsonElement(ids))
-                put("everyone", all)
-            }
-        )
-    }
+    fun select(ids: List<String>, all: Boolean) = draft.recipients(ids, all)
     fun mention(id: String) {
         select(if (everyone) listOf(id) else (requested + id).distinct(), false)
     }
@@ -243,7 +245,7 @@ internal fun GroupChatScreen(
             dismissButton = { TextButton({ unlink = false }) { Text(stringResource(R.string.group_cancel)) } }
         )
         GroupDetailsScreen(
-            profile, memberCount, candidates, editable && !peers.waiting, saving, error?.let { stringResource(it) },
+            profile, memberCount, candidates, route, editable && !peers.waiting, saving, error?.let { stringResource(it) },
             { panel = null }, { next ->
                 submit {
                     binding.save(shown, next)
@@ -253,7 +255,7 @@ internal fun GroupChatScreen(
             {
                 submit {
                     draft.sending()
-                    binding.act(shown, "clear_group")
+                    binding.act(shown) { id, revision -> Command.ClearGroup(id, revision) }
                     location = null
                     refresh++
                 }
@@ -262,7 +264,7 @@ internal fun GroupChatScreen(
                 submit {
                     draft.sending()
                     withContext(NonCancellable) {
-                        binding.act(shown, "delete_group")
+                        binding.act(shown) { id, revision -> Command.DeleteGroup(id, revision) }
                         draft.detach()
                         try {
                             peers.disconnect(room, deleted = true)
@@ -291,10 +293,10 @@ internal fun GroupChatScreen(
             {
                 preferences()
                 SectionCard(stringResource(R.string.remote_members)) {
-                    peers.host?.let { Text(it.string("id")) }
+                    peers.host?.let { Text(it.id) }
                     if (former.isNotEmpty()) {
                         Text(stringResource(R.string.remote_members_historical))
-                        val names = former.map { it.member }
+                        val names = former.map { it.displayMember() }
                         names.forEach { Text(it.approvalLabel(names)) }
                     }
                     remote.forEach { Text(it.nameIn(remote)) }
@@ -338,7 +340,7 @@ internal fun GroupChatScreen(
     }
     LaunchedEffect(bottom, search) {
         if (search || events.isEmpty()) return@LaunchedEffect
-        val offset = if (older) 1 else 0
+        val offset = if (older != null) 1 else 0
         val anchor = location
         if (anchor == null) list.jumpToTranscriptEnd(events.lastIndex + offset)
         else {
@@ -350,7 +352,7 @@ internal fun GroupChatScreen(
         if (work != null && !draft.loading && panel == null) {
             com.henry.dalapp.integration.VisibleConversation(draft.address)
         }
-        val last = events.lastOrNull { it.profile == null }?.id
+        val last = events.lastOrNull { !it.profile }?.id
         ReadVisibleEnd(list, last, last, readThrough)
     }
     BoxWithConstraints(
@@ -392,16 +394,16 @@ internal fun GroupChatScreen(
             else Box(Modifier.weight(1f).fillMaxWidth()) {
                 GroupTranscript(
                     events, binding, room,
-                    if (older) (
+                    older?.let { before ->
                         {
                             submit {
-                                val page = binding.page(room, events.first().id)
-                                events = page + events
-                                older = page.size == GroupBinding.PAGE
+                                val page = binding.page(room, before)
+                                events = page.events + events
+                                older = page.earlier
                             }
                         }
-                        ) else null,
-                    list, Modifier.fillMaxSize(), memberIds, !saving && location == null,
+                    },
+                    list, Modifier.fillMaxSize(), memberIds, !saving && !draft.loading && !draft.importing && location == null,
                     ::locate, {
                         mention(it)
                         editorFocus.requestFocus()
@@ -422,17 +424,17 @@ internal fun GroupChatScreen(
                 if (former.isNotEmpty()) TextButton({ panel = "details" }) {
                     Text(stringResource(R.string.remote_members_reconnect, former.size))
                 }
-                if (peers.problem != 0 || peers.waiting) {
+                if (peers.problem != 0 || peers.waiting || route?.blocked == WireRoomBlock.Waiting) {
                     val message = if (peers.problem != 0) peers.problem else R.string.remote_members_waiting
                     TextButton({
                         if (peers.needsConfirmation) panel = "details" else peers.retry()
                     }) { Text(stringResource(message), color = MaterialTheme.colorScheme.error) }
                 }
-                if (staleEveryone) TextButton({ select(emptyList(), false) }) {
+                if (route?.blocked == WireRoomBlock.Changed) TextButton({ select(emptyList(), false) }) {
                     Text(stringResource(R.string.remote_members_all_changed))
-                } else if (missing) TextButton({ select(recipients + invited, false) }) {
+                } else if (route?.blocked == WireRoomBlock.Missing) TextButton({ select(route.retained, false) }) {
                     Text(stringResource(R.string.remote_members_stale))
-                } else if (unsupported) Text(stringResource(R.string.remote_members_text))
+                } else if (route?.blocked == WireRoomBlock.TextOnly) Text(stringResource(R.string.remote_members_text))
                 error?.let { issue ->
                     TextButton({
                         error = null
@@ -456,28 +458,28 @@ internal fun GroupChatScreen(
                     },
                     roster, people + remoteIds, candidates, requested, { select(it, false) },
                     everyone, {
-                        if (it && remote.isNotEmpty()) select(memberIds + remoteIds, false) else select(emptyList(), it)
+                        val all = route?.explicit_all
+                        if (it && all != null) select(all, false) else select(emptyList(), it)
                     }, editorFocus, ::mention, draft, saving || audio.capturing(),
                     chatComposerHeight(availableHeight, work?.running == true), { target ->
-                        GroupContextButton(profile.members, recipients, usage, work, Modifier.size(target, DalappSpacing.TouchTarget)) {
+                        GroupContextButton(profile.members, usage, work, Modifier.size(target, DalappSpacing.TouchTarget)) {
                             panel = "context"
                         }
                     }, {
                         draft.error = null
                         if (draft.loading) draft.restore() else draft.flush()
-                    }, !disabled,
+                    }, route != null && route.blocked == null,
                     media, onSpeech, draft::remove
                 ) {
+                    val dispatch = route ?: return@GroupMessageComposer
                     focus.clearFocus(force = true)
-                    if (editor == null) select(emptyList(), false)
-                    val request = checkNotNull(draft.group).string("request")
                     submit {
                         try {
-                            binding.send(shown, draft, request, recipients, peers, invited)
+                            binding.send(shown, draft, peers, dispatch)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            if (invited.isEmpty()) throw e
+                            if (dispatch.binding == null) throw e
                             error = vpsIssue(e.bindingCode())
                             peers.retry()
                             return@submit

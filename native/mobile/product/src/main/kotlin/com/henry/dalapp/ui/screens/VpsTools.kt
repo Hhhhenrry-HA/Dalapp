@@ -7,48 +7,50 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireHostAction
+import com.henry.dalapp.contract.resident.WireHostTool
+import com.henry.dalapp.contract.resident.WireHostToolKind as Tool
+import com.henry.dalapp.contract.resident.WireHostToolRow
+import com.henry.dalapp.contract.resident.WireProfile
+import com.henry.dalapp.contract.resident.WireTarget
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.serialization.json.*
 
-private enum class Tool(val label: Int, val kind: String, val type: String) {
-    Page(R.string.vps_web, "web", "web_fetch"),
-    Search(R.string.vps_search, "web", "web_search"),
-    Mcp(R.string.vps_mcp, "mcp", "mcp"),
-    Library(R.string.vps_retrieval, "retrieval", "retrieval"),
-    Command(R.string.vps_command, "command", "command"),
+private val Tool.label get() = when (this) {
+    Tool.Page -> R.string.vps_web
+    Tool.Search -> R.string.vps_search
+    Tool.Mcp -> R.string.vps_mcp
+    Tool.Library -> R.string.vps_retrieval
+    Tool.Command -> R.string.vps_command
 }
 
-internal fun Vps.tools(target: JsonObject) {
-    open(R.string.vps_tools, { intent("profile") { put("target", target) } }) { profile ->
-        SectionCard(profile.jsonObject.string("name"), stringResource(R.string.vps_tool_info)) {
-            Tool.entries.filterNot { windows && it == Tool.Command }.forEach { tool ->
+internal fun Vps.tools(target: WireTarget) {
+    open(R.string.vps_tools, { WireProfile.read(intent(Command.Profile(target))) }) { profile ->
+        SectionCard(profile.name, stringResource(R.string.vps_tool_info)) {
+            availableTools.forEach { tool ->
                 Menu(tool.label) { toolList(target, tool) }
             }
         }
     }
 }
 
-private fun Vps.toolList(target: JsonObject, tool: Tool) {
+private fun Vps.toolList(target: WireTarget, tool: Tool) {
     open(tool.label, {
-        intent("resources") { put("target", target); put("kind", tool.kind); put("query", "") }
-    }) { result ->
+        call(WireHostAction.ListTools(target, tool)).jsonArray.map(WireHostToolRow::read)
+    }) { items ->
         Action(R.string.vps_add_tool) { toolEditor(target, tool) }
-        val items = result.jsonArray.map { it.jsonObject }.filter {
-            tool.kind != "web" || it.string("body").startsWith("host_" + tool.type)
-        }
         if (items.isEmpty()) Text(stringResource(R.string.vps_empty))
         items.forEach { item ->
-            SectionCard(item.string("name")) {
-                if (item.text("owner") == target.string("assistant")) {
+            SectionCard(item.name) {
+                if (item.replaceable) {
                     Action(R.string.vps_replace) { toolEditor(target, tool, item) }
                 } else Text(stringResource(R.string.vps_shared_tool))
                 Action(R.string.ext_delete) {
-                    confirm(R.string.ext_delete, if (windows) R.string.pc_remove_tool else R.string.vps_remove_tool, item.string("name")) {
+                    confirm(R.string.ext_delete, if (windows) R.string.pc_remove_tool else R.string.vps_remove_tool, item.name) {
                         change {
-                            call("remove-resource", buildJsonObject {
-                                put("id", item.string("id")); put("revision", item.number("revision"))
-                            })
+                            call(WireHostAction.RemoveResource(item.id, item.revision))
                         }
                     }
                 }
@@ -57,11 +59,11 @@ private fun Vps.toolList(target: JsonObject, tool: Tool) {
     }
 }
 
-private fun Vps.toolEditor(target: JsonObject, tool: Tool, old: JsonObject? = null) {
+private fun Vps.toolEditor(target: WireTarget, tool: Tool, old: WireHostToolRow? = null) {
     open(tool.label, {
-        if (tool == Tool.Command) intent("project_permissions") { put("target", target) } else JsonNull
+        if (tool == Tool.Command) projectPermissions(target, intent(Command.ProjectPermissions(target))) else emptyList()
     }) { result ->
-        var name by remember { mutableStateOf(old?.string("name").orEmpty()) }
+        var name by remember { mutableStateOf(old?.name.orEmpty()) }
         var endpoint by remember { mutableStateOf("") }
         var token by remember { mutableStateOf("") }
         var document by remember { mutableStateOf("") }
@@ -79,10 +81,10 @@ private fun Vps.toolEditor(target: JsonObject, tool: Tool, old: JsonObject? = nu
                     PlainField(stringResource(R.string.vps_directory), directory) { directory = it }
                     MultilineField(stringResource(R.string.vps_args), args) { args = it }
                     Text(stringResource(R.string.vps_spaces))
-                    result.jsonArray.forEach { entry ->
-                        val item = entry.jsonObject.obj("item")
-                        FilterChip(selected = project == item.string("id"), onClick = { project = item.string("id") },
-                            label = { Text(item.string("name")) })
+                    result.forEach { permission ->
+                        val id = permission.space.project
+                        FilterChip(selected = project == id, onClick = { project = id },
+                            label = { Text(permission.name) })
                     }
                 }
                 Tool.Mcp, Tool.Search -> {
@@ -99,32 +101,16 @@ private fun Vps.toolEditor(target: JsonObject, tool: Tool, old: JsonObject? = nu
             }
             Action(R.string.ext_save, name.isNotBlank() && complete) {
                 confirm(R.string.ext_save, if (windows) R.string.pc_edit_info else R.string.vps_edit_info, name) {
-                    val data = buildJsonObject {
-                        if (old != null) {
-                            put("id", old.string("id")); put("revision", old.number("revision"))
-                        }
-                        put("owner", target); putJsonArray("grant") { add(target) }
-                        put("kind", tool.kind); put("name", name.trim())
-                        putJsonObject("spec") {
-                            put("type", tool.type)
-                            when (tool) {
-                                Tool.Page -> Unit
-                                Tool.Library -> putJsonArray("documents") {
-                                    addJsonObject { put("source", name.trim()); put("text", document) }
-                                }
-                                Tool.Command -> {
-                                    put("project", project); put("program", endpoint.trim())
-                                    put("cwd", directory.trim()); put("timeout_ms", 30000)
-                                    putJsonArray("args") { args.lines().filter { it.isNotEmpty() }.forEach { add(it) } }
-                                }
-                                Tool.Search, Tool.Mcp -> {
-                                    put("endpoint", endpoint.trim())
-                                    if (token.isNotBlank()) put("credential", token.trim())
-                                }
-                            }
-                        }
+                    val spec = when (tool) {
+                        Tool.Page -> WireHostTool.Page
+                        Tool.Library -> WireHostTool.Library(document)
+                        Tool.Command -> WireHostTool.Command(project, endpoint, directory, args)
+                        Tool.Search -> WireHostTool.Search(endpoint, token)
+                        Tool.Mcp -> WireHostTool.Mcp(endpoint, token)
                     }
-                    change(up = true) { call("configure-resource", data) }
+                    val edit = WireHostAction.ConfigureResource(target, old?.id,
+                        old?.revision, name, spec)
+                    change(up = true) { call(edit) }
                 }
             }
         }

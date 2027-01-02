@@ -36,6 +36,72 @@ pub enum Repeat {
     Monthly,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepeatChoice {
+    Once,
+    Daily,
+    Weekly,
+    Monthly,
+    Interval,
+}
+
+impl From<&Repeat> for RepeatChoice {
+    fn from(repeat: &Repeat) -> Self {
+        match repeat {
+            Repeat::Once => Self::Once,
+            Repeat::Daily => Self::Daily,
+            Repeat::Weekly { .. } => Self::Weekly,
+            Repeat::Monthly => Self::Monthly,
+            Repeat::Interval { .. } => Self::Interval,
+        }
+    }
+}
+
+impl Repeat {
+    pub(super) fn minutes(&self) -> Option<i64> {
+        match self {
+            Self::Interval { ms } => Some(ms / 60_000),
+            _ => None,
+        }
+    }
+}
+
+impl RepeatChoice {
+    pub fn edit(self, start: &str, minutes: &str, previous: Option<&Timing>) -> Option<Repeat> {
+        Some(match self {
+            Self::Once => Repeat::Once,
+            Self::Daily => Repeat::Daily,
+            Self::Weekly => {
+                let day = weekday(parse_start(start)?.days);
+                if let Some(previous) = previous
+                    && let Repeat::Weekly { days } = &previous.repeat
+                    && (days.len() > 1
+                        || parse_start(&previous.start).is_some_and(|old| weekday(old.days) == day))
+                {
+                    previous.repeat.clone()
+                } else {
+                    Repeat::Weekly { days: vec![day] }
+                }
+            }
+            Self::Monthly => Repeat::Monthly,
+            Self::Interval => {
+                let minutes = minutes.parse::<i64>().ok()?;
+                if let Some(previous) = previous
+                    && previous.repeat.minutes() == Some(minutes)
+                {
+                    previous.repeat.clone()
+                } else {
+                    let ms = minutes.checked_mul(60_000)?;
+                    if !(MIN_INTERVAL_MS..=LAST_DUE).contains(&ms) {
+                        return None;
+                    }
+                    Repeat::Interval { ms }
+                }
+            }
+        })
+    }
+}
+
 /// `start` is a local `YYYY-MM-DDTHH:MM[:SS]` in IANA `zone`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

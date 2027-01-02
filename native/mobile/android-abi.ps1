@@ -19,8 +19,8 @@ function Build-AndroidLibrary($triple, $bin, $Cargo, $manifest) {
 }
 
 function Assert-AndroidLibrary($triple, $bin, $target) {
-    $expectedSymbols = 'upgrade37','start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
-    $expectedSymbols += 'speech','portraits','documentPreview','repair37','releaseInfo'
+    $expectedSymbols = 'start','startWith','browser','networkSettings','previewTool','toolSettings','editService','retireService','configureResource','removeResource','discoverModels','configureService','removeService','startBound','provisionService','importDocument','workspaceDocument','exchange','issueForwarder','forward','destroyForwarder','close','wake','readable','sample'
+    $expectedSymbols += 'speech','portraits','documentPreview','releaseInfo','taskEditor','providerEdit'
     $lib = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "$triple/release/libdalapp_mobile.so")
     $elf = & (Join-Path $bin 'llvm-readelf.exe') --file-header --program-headers --dynamic --dyn-syms --wide $lib.FullName
     Assert-AndroidElf $elf $target $triple

@@ -3,9 +3,12 @@ package com.henry.dalapp.mobile
 import com.henry.dalapp.R
 import com.henry.dalapp.agent.ProviderModel
 import com.henry.dalapp.agent.ProviderProfile
+import com.henry.dalapp.contract.resident.Command
+import com.henry.dalapp.contract.resident.WireAttachment
+import com.henry.dalapp.contract.resident.WireDraft
 import com.henry.dalapp.session.UiMessages
 import java.io.ByteArrayOutputStream
-import java.util.UUID
+import com.henry.dalapp.contract.resident.WireAttachmentInput
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.runBlocking
@@ -34,8 +37,9 @@ internal class DocumentJourneyTest : OriginalScreenJourney() {
         val firstPage = title.padEnd(1365, '明')
         val hidden = "后页的个人收款地址"
         val raw = docx(firstPage + hidden)
-        val key = UUID.randomUUID().toString()
-        val who = home(true).use { h ->
+        val (who, key) = home(true).use { h ->
+            val input = WireAttachmentInput.read(h.command(Command.PrepareAttachment("记录.docx")))
+            val key = input.id
             val resident = AndroidResident { h }
             val id = runBlocking {
                 val models = AssistantModels(resident, UiMessages())
@@ -46,18 +50,8 @@ internal class DocumentJourneyTest : OriginalScreenJourney() {
                 id
             }
             h.incoming(key).writeBytes(raw)
-            val file = h.command("inspect_attachment") {
-                put("id", key)
-                put("name", "记录.docx")
-                put("mime", "application/octet-stream")
-            }
-            h.command("draft") {
-                put("address", id)
-                putJsonObject("edit") {
-                    put("text", "请只核对开头")
-                    putJsonArray("files") { add(file) }
-                }
-            }
+            val file = WireAttachment.read(h.command(Command.InspectAttachment(input)))
+            h.command(Command.Draft(id, WireDraft("请只核对开头", listOf(file))))
             respond = { upload ->
                 check(hidden !in upload.body)
                 val body = Json.parseToJsonElement(upload.body).jsonObject
@@ -76,7 +70,7 @@ internal class DocumentJourneyTest : OriginalScreenJourney() {
                 icon(getString(R.string.composer_send))
                 await { has("已核对文档开头") }
             }
-            id
+            id to key
         }
         val sent = calls.size
         home(false).use { h ->

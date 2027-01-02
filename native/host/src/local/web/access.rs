@@ -1,4 +1,8 @@
 use super::*;
+use dalapp_resident::{
+    generated::web::{ScannedLogin, WebStatus},
+    management::WebEdit,
+};
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Access {
@@ -85,24 +89,36 @@ impl Portal {
     pub(super) fn edit(&self, resident: &Resident, bytes: &[u8]) -> Result<Value> {
         let req: Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
         let home = resident.identity();
-        let edit = &req["edit"];
+        let edit: WebEdit =
+            serde_json::from_value(req["edit"].clone()).map_err(|_| Error::Invalid)?;
         let mut pending = self.pending.lock().map_err(|_| Error::Poisoned)?;
         let current = generation(&Root::open(&self.root)?, home)?;
         if req["home"] != home || req["generation"] != current {
             return Err(Error::Denied);
         }
         let mut state = self.load(home)?;
-        let op = field(edit, "op")?;
-        if op != "list" && edit["origin"] != state.origin {
-            return Err(Error::Stale);
+        use WebEdit::*;
+        match &edit {
+            List => {}
+            Enable { origin, .. }
+            | Disable { origin }
+            | Revoke { origin, .. }
+            | Scan { origin, .. }
+            | Approve { origin, .. }
+            | Reject { origin, .. }
+                if *origin != state.origin =>
+            {
+                return Err(Error::Stale);
+            }
+            _ => {}
         }
-        match op {
-            "list" => {}
-            "enable" => {
+        match &edit {
+            List => {}
+            Enable { url, .. } => {
                 if !self.online.load(Ordering::Acquire) {
                     return Err(Error::Busy);
                 }
-                let next = field(edit, "url")?.trim().trim_end_matches('/');
+                let next = url.trim().trim_end_matches('/');
                 let parsed = url::Url::parse(next).map_err(|_| Error::Invalid)?;
                 if parsed.scheme() != "https"
                     || parsed.origin().ascii_serialization() != next
@@ -119,19 +135,18 @@ impl Portal {
                 };
                 self.store(&state)?;
             }
-            "disable" => {
+            Disable { .. } => {
                 state.origin.clear();
                 state.sessions.clear();
                 self.store(&state)?;
                 pending.clear();
             }
-            "revoke" => {
-                let id = field(edit, "id")?;
-                state.sessions.retain(|_, s| s.id != id);
+            Revoke { id, .. } => {
+                state.sessions.retain(|_, s| s.id != *id);
                 self.store(&state)?;
             }
-            "scan" | "approve" | "reject" => {
-                let id = field(edit, "code")?
+            Scan { code, .. } | Approve { code, .. } | Reject { code, .. } => {
+                let id = code
                     .strip_prefix(&format!("dalapp:web:1:{home}:"))
                     .ok_or(Error::Denied)?;
                 let entry = pending
@@ -142,12 +157,16 @@ impl Portal {
                             && p.origin == state.origin
                     })
                     .ok_or(Error::Stale)?;
-                if op == "scan" {
-                    return Ok(json!({"check":&id[..8],"label":entry.label}));
+                if matches!(&edit, Scan { .. }) {
+                    return Ok(json!(ScannedLogin {
+                        check: id[..8].into(),
+                        label: entry.label.clone()
+                    }));
                 }
-                if op == "approve" {
-                    let rights: Rights = serde_json::from_value(edit["rights"].clone())
-                        .map_err(|_| Error::Invalid)?;
+                if let Approve { rights, .. } = &edit {
+                    let mut rights = rights.clone();
+                    rights.assistants.sort_unstable();
+                    rights.assistants.dedup();
                     if rights.assistants.is_empty()
                         || rights.write && !rights.files
                         || rights.assistants.len() > 128
@@ -184,13 +203,18 @@ impl Portal {
                 }
                 pending.remove(id);
             }
-            _ => return Err(Error::Invalid),
         }
-        let sessions = state.sessions.values().collect::<Vec<_>>();
-        Ok(
-            json!({"origin":state.origin,"sessions":sessions,"online":self.online.load(Ordering::Acquire),
-            "socket":self.root.join("web.sock")}),
-        )
+        Ok(json!(WebStatus {
+            origin: state.origin,
+            sessions: state.sessions.into_values().collect(),
+            online: self.online.load(Ordering::Acquire),
+            socket: self
+                .root
+                .join("web.sock")
+                .into_os_string()
+                .into_string()
+                .map_err(|_| Error::Format)?,
+        }))
     }
 
     pub(super) fn start(

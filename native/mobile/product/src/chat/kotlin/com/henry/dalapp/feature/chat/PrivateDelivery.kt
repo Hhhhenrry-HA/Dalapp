@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.contract.resident.*
+
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -51,11 +53,11 @@ import kotlinx.serialization.json.*
 
 @Composable
 internal fun ReleasedParts(
-    resident: AndroidResident, ref: TurnRef, audience: JsonElement, targets: Map<String, String>? = null,
+    resident: AndroidResident, ref: TurnRef, audience: WireAudience, targets: Map<String, String>? = null,
     withoutBody: AgentMessage? = null,
 ) = key(ref, audience) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    var receipt by remember { mutableStateOf<JsonObject?>(null) }
+    var receipt by remember { mutableStateOf<WireReply?>(null) }
     var failure by remember { mutableStateOf<Int?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     LaunchedEffect(ref, retry) {
@@ -68,9 +70,7 @@ internal fun ReleasedParts(
             failure = e.chatIssue()
         }
     }
-    val voice = receipt?.getValue("parts")?.jsonArray?.any {
-        (it.jsonObject["file"] as? JsonObject)?.string("kind") == "audio"
-    } == true
+    val voice = receipt?.parts?.any { (it as? WirePart.File)?.value?.kind == "audio" } == true
     if (!voice) TextButton({ if (failure != null) retry++ else expanded = !expanded }) {
         Icon(Icons.Rounded.AttachFile, null)
         Text(stringResource(if (failure != null) R.string.memory_retry else R.string.resident_released))
@@ -78,7 +78,7 @@ internal fun ReleasedParts(
     failure?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
     if (expanded || voice) {
         receipt?.let { current ->
-            if (withoutBody != null && current.getValue("parts").jsonArray.any { "text" in it.jsonObject }) {
+            if (withoutBody != null && current.parts.any { it is WirePart.Text }) {
                 val audio = com.henry.dalapp.speech.LocalAudio.current
                 val source = com.henry.dalapp.speech.SpeechDelivery(ref.run, audience)
                 IconButton({ audio.play(withoutBody, ref.owner, source) }) {
@@ -87,11 +87,12 @@ internal fun ReleasedParts(
                         stringResource(if (playing) R.string.chat_speech_stop else R.string.chat_media_read))
                 }
             }
-            for ((position, part) in current.getValue("parts").jsonArray.withIndex()) {
+            for ((position, part) in current.parts.withIndex()) {
                 key(position) {
-                    val file = part.jsonObject["file"] as? JsonObject
-                    if (file == null) SelectionContainer { Text(part.jsonObject.string("text")) }
-                    else DeliveryFile(resident, ref, file, current, position, targets)
+                    when (part) {
+                        is WirePart.Text -> SelectionContainer { Text(part.value) }
+                        is WirePart.File -> DeliveryFile(resident, ref, part.value, current, position, targets)
+                    }
                 }
             }
         }
@@ -104,15 +105,12 @@ internal fun WrittenVersions(chat: LocalChat, run: Long) = key(chat.address, run
     var expanded by rememberSaveable { mutableStateOf(false) }
     TextButton({ expanded = !expanded }) { Text(stringResource(R.string.resident_versions)) }
     if (expanded) {
-        var versions by remember { mutableStateOf<JsonArray?>(null) }
+        var versions by remember { mutableStateOf<List<WireFileVersion>?>(null) }
         var failure by remember { mutableStateOf<Int?>(null) }
         LaunchedEffect(ref) {
             try {
                 versions = chat.resident.read {
-                    command("written_files") {
-                        put("target", target(ref.owner))
-                        put("run", run)
-                    }.jsonArray
+                    command(Command.WrittenFiles(recipient(ref.owner), run)).jsonArray.map { WireFileVersion.read(it) }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -123,7 +121,7 @@ internal fun WrittenVersions(chat: LocalChat, run: Long) = key(chat.address, run
         failure?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
         versions?.let { files ->
             if (files.isEmpty()) Text(stringResource(R.string.resident_no_versions))
-            for (file in files) key(file) { DeliveryFile(chat.resident, ref, file.jsonObject, null, 0) }
+            for (file in files) key(file) { DeliveryFile(chat.resident, ref, file, null, 0) }
         }
     }
 }
@@ -132,22 +130,19 @@ internal fun WrittenVersions(chat: LocalChat, run: Long) = key(chat.address, run
 internal fun DeliveryFile(
     resident: AndroidResident,
     ref: TurnRef,
-    file: JsonObject,
-    receipt: JsonObject?,
+    file: WireFileVersion,
+    receipt: WireReply?,
     position: Int,
     targets: Map<String, String>? = null,
 ) {
     val drawing = remember(file) {
-        (file["image"] as? JsonObject)?.let { info ->
-            info.drawing(file.string("path"), file.number("size")).copy(id = file.string("id"), sha256 = file.string("digest"))
-        }
+        file.image?.drawing(file.path, file.size.toLong())?.copy(id = file.id, sha256 = file.digest)
     }
-    val name = drawing?.name ?: file.string("path")
+    val name = drawing?.name ?: file.path
     val context = LocalContext.current
-    if (file.string("kind") == "audio") {
-        val id = file.string("id")
-        val transcript = (receipt?.get("transcripts") as? JsonObject)?.get(id)?.jsonPrimitive?.content
-        VoicePill(id, name, file.number("size"), transcript) { resident.fileBytes(ref, file, receipt, position) }
+    if (file.kind == "audio") {
+        val transcript = receipt?.transcripts?.get(file.id)
+        VoicePill(file.id, name, file.size.toLong(), transcript) { resident.fileBytes(ref, file, receipt, position) }
         return
     }
     val scope = rememberCoroutineScope()
@@ -155,7 +150,7 @@ internal fun DeliveryFile(
     var saving by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<Int?>(null) }
     var preview by remember { mutableStateOf<List<Material>?>(null) }
-    val kind = file.string("kind")
+    val kind = file.kind
     val document = if (kind == "text" || kind == "image") null else documentMime(name, kind)
     val mime = drawing?.mimeType ?: document ?: if (kind == "text") "text/plain" else "application/octet-stream"
     val save = rememberLauncherForActivityResult(SaveLocalDocument(mime)) { result ->
@@ -177,7 +172,7 @@ internal fun DeliveryFile(
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
         Column(Modifier.fillMaxWidth().padding(12.dp)) {
-            Text(stringResource(R.string.resident_file_label, name, file.number("revision")))
+            Text(stringResource(R.string.resident_file_label, name, file.revision))
             if (drawing != null) {
                 com.henry.dalapp.ui.screens.DrawingWithPortrait(resident, drawing, if (targets == null) ref.owner else null, targets.orEmpty(), load = {
                     val bytes = resident.fileBytes(ref, file, receipt, position)

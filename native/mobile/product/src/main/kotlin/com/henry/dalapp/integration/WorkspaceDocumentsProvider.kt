@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.os.Bundle
@@ -42,24 +44,24 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
     override fun queryRoots(projection: Array<out String>?): Cursor = MatrixCursor(projection ?: rootColumns).apply {
         val grant = read { activeWorkspaceGrant() } ?: return@apply
         put(mapOf(
-            Root.COLUMN_ROOT_ID to grant.string("token"),
-            Root.COLUMN_DOCUMENT_ID to grant.getValue("root").jsonObject.string("id"),
+            Root.COLUMN_ROOT_ID to grant.token,
+            Root.COLUMN_DOCUMENT_ID to grant.root.id,
             Root.COLUMN_FLAGS to (Root.FLAG_LOCAL_ONLY or Root.FLAG_SUPPORTS_IS_CHILD),
             Root.COLUMN_TITLE to app.getString(R.string.integration_workspace_provider_title),
             Root.COLUMN_ICON to R.mipmap.ic_launcher,
         ))
     }
 
-    private fun stat(documentId: String) = read { systemDocuments("stat") { put("id", documentId) }.jsonObject }
+    private fun stat(documentId: String) = read { WireSharedDocument.read(systemDocuments(WireDocumentAction.Stat(documentId))) }
 
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor =
         MatrixCursor(projection ?: documentColumns).apply { addDocument(stat(documentId)) }
 
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
-        val result = read { systemDocuments("children") { put("id", parentDocumentId) }.jsonObject }
+        val result = read { WireSharedChildren.read(systemDocuments(WireDocumentAction.Children(parentDocumentId))) }
         return MatrixCursor(projection ?: documentColumns).apply {
-            result.getValue("entries").jsonArray.forEach { addDocument(it.jsonObject) }
-            if (result.flag("truncated")) extras = Bundle().apply {
+            result.entries.forEach { addDocument(it) }
+            if (result.truncated) extras = Bundle().apply {
                 putString(DocumentsContract.EXTRA_INFO, app.getString(R.string.integration_workspace_listing_limit))
             }
         }
@@ -67,10 +69,7 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean = try {
         read {
-            systemDocuments("child") {
-                put("parent", parentDocumentId)
-                put("id", documentId)
-            }.jsonPrimitive.boolean
+            systemDocuments(WireDocumentAction.Child(parentDocumentId, documentId)).jsonPrimitive.boolean
         }
     } catch (_: FileNotFoundException) { false }
 
@@ -81,12 +80,12 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         val released = AtomicBoolean(false)
         fun release() { if (released.compareAndSet(false, true)) slots.release() }
         try {
-            if (stat(documentId).flag("directory")) throw FileNotFoundException()
+            if (stat(documentId).directory) throw FileNotFoundException()
             val callback = object : ProxyFileDescriptorCallback() {
                 private fun <T> checked(block: () -> T): T = try { block() }
                 catch (_: FileNotFoundException) { throw ErrnoException("workspace", OsConstants.EACCES) }
 
-                override fun onGetSize() = checked { stat(documentId).number("size") }
+                override fun onGetSize() = checked { stat(documentId).size }
 
                 // A proxy can request more than one Rust chunk. Recheck the
                 // same grant and version before each chunk, including seeks.
@@ -112,18 +111,18 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         }
     }
 
-    private fun MatrixCursor.addDocument(entry: JsonObject) {
-        val name = entry.string("name")
-        val directory = entry.flag("directory")
+    private fun MatrixCursor.addDocument(entry: WireSharedDocument) {
+        val name = entry.name
+        val directory = entry.directory
         val mime = if (directory) Document.MIME_TYPE_DIR else
             MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
                 ?: "application/octet-stream"
         put(mapOf(
-            Document.COLUMN_DOCUMENT_ID to entry.string("id"),
+            Document.COLUMN_DOCUMENT_ID to entry.id,
             Document.COLUMN_DISPLAY_NAME to name,
             Document.COLUMN_MIME_TYPE to mime,
             Document.COLUMN_FLAGS to 0,
-            Document.COLUMN_SIZE to entry.number("size").takeUnless { directory },
+            Document.COLUMN_SIZE to entry.size.takeUnless { directory },
         ))
     }
 

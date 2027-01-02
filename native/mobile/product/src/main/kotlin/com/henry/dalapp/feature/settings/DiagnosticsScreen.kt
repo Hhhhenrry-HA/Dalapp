@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.settings
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -41,35 +43,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.material3.CircularProgressIndicator
 import com.henry.dalapp.R
 import com.henry.dalapp.feature.chat.explanation
-import com.henry.dalapp.storage.RequestFailure
 import com.henry.dalapp.mobile.AndroidResident
 import com.henry.dalapp.mobile.AssistantModels
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
-
-@Serializable
-private data class Counts(val input: Long? = null, val output: Long? = null,
-                          val cached: Long? = null, val reasoning: Long? = null)
-
-@Serializable
-private data class RequestLogEntry(
-    val id: String, val service: String, val model: String, val outcome: String, val summary: Boolean,
-    val createdAt: Long, val statusCode: Int?, val durationMs: Long?, val usage: Counts?,
-    val error: String? = null, val rejection: String? = null, val memory: Boolean = false,
-    val translation: Boolean = false,
-)
-
-@Serializable
-private data class UsageOverview(
-    val totalRequests: Int, val totalPromptTokens: Long?, val totalCompletionTokens: Long?,
-    val cacheHitRatio: Float?, val logs: List<RequestLogEntry>,
-)
 
 @Composable
 internal fun DiagnosticsPage(resident: AndroidResident, models: AssistantModels, back: () -> Unit) {
-    var snapshot by remember { mutableStateOf<UsageOverview?>(null) }
+    var snapshot by remember { mutableStateOf<WireDiagnosticsReport?>(null) }
     var names by remember { mutableStateOf(emptyMap<String,String>()) }
     var failed by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -80,8 +61,8 @@ internal fun DiagnosticsPage(resident: AndroidResident, models: AssistantModels,
         scope.launch {
             try {
                 failed = false
-                if (clear) resident.change { command("clear_diagnostics") }
-                snapshot = resident.read { Json.decodeFromJsonElement<UsageOverview>(command("diagnostics")) }
+                if (clear) resident.change { command(Command.ClearDiagnostics) }
+                snapshot = resident.read { WireDiagnosticsReport.read(command(Command.Diagnostics)) }
                 names = models.directory(null).first.associate { it.id to it.name }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { failed = true }
@@ -102,13 +83,13 @@ internal fun DiagnosticsPage(resident: AndroidResident, models: AssistantModels,
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DiagnosticsScreen(
-    usage: UsageOverview,
-    logs: List<RequestLogEntry>,
+    usage: WireDiagnosticsReport,
+    logs: List<WireDiagnosticsLogEntry>,
     names: Map<String, String>,
     onClearLogs: () -> Unit,
     onBack: () -> Unit,
 ) {
-    var selectedLog by remember { mutableStateOf<RequestLogEntry?>(null) }
+    var selectedLog by remember { mutableStateOf<WireDiagnosticsLogEntry?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
@@ -136,15 +117,16 @@ private fun DiagnosticsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val cacheHitRatio = usage.cache_hit_ratio?.toFloat()
                         Text("用量总览（最近 200 次请求）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(DalappSpacing.Page), verticalArrangement = Arrangement.spacedBy(DalappSpacing.Medium)) {
-                            StatCell("请求数", usage.totalRequests.toString())
-                            StatCell("输入 Tok", usage.totalPromptTokens?.toString() ?: "—")
-                            StatCell("输出 Tok", usage.totalCompletionTokens?.toString() ?: "—")
-                            StatCell("缓存命中", usage.cacheHitRatio?.let { "${(it * 100f).roundToInt()}%" } ?: "—")
+                            StatCell("请求数", usage.total_requests.toString())
+                            StatCell("输入 Tok", usage.total_prompt_tokens?.toString() ?: "—")
+                            StatCell("输出 Tok", usage.total_completion_tokens?.toString() ?: "—")
+                            StatCell("缓存命中", cacheHitRatio?.let { "${(it * 100f).roundToInt()}%" } ?: "—")
                         }
-                        if (usage.cacheHitRatio != null) LinearProgressIndicator(
-                            progress = { usage.cacheHitRatio },
+                        if (cacheHitRatio != null) LinearProgressIndicator(
+                            progress = { cacheHitRatio },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -190,17 +172,17 @@ private fun DiagnosticsScreen(
                                 Text(
                                     text = statusLine(log),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (log.outcome !in setOf("sent", "confirmed")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                    color = if (log.outcome !in setOf(WireLogOutcome.Sent, WireLogOutcome.Confirmed)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                                 )
                             }
                             Text(
-                                text = fmt.format(Date(log.createdAt)),
+                                text = fmt.format(Date(log.created_at)),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (log.outcome != "confirmed") {
+                            if (log.outcome != WireLogOutcome.Confirmed) {
                                 Text(resultLabel(log.outcome), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                             }
                         }
@@ -220,9 +202,9 @@ private fun DiagnosticsScreen(
                         Text(log.model, style = MaterialTheme.typography.titleMedium)
 
                         Text(statusLine(log), style = MaterialTheme.typography.bodySmall)
-                        if (log.error != null || log.rejection != null || log.outcome in setOf("failed", "unknown")) {
+                        if (log.error != null || log.rejection != null || log.outcome in setOf(WireLogOutcome.Failed, WireLogOutcome.Unknown)) {
                             SelectionContainer {
-                                Text(RequestFailure(log.model, log.summary, log.statusCode, log.error, log.rejection).explanation(),
+                                Text(WireFailure(log.model, log.summary, log.status_code, log.error, log.rejection).explanation(),
                                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                             }
                         }
@@ -267,17 +249,17 @@ private fun StatCell(label: String, value: String) {
 }
 
 @Composable
-private fun resultLabel(outcome: String) = stringResource(when (outcome) {
-    "confirmed" -> R.string.usage_confirmed
-    "unknown" -> R.string.usage_unknown
-    "reconciled" -> R.string.usage_reconciled
-    "sent" -> R.string.usage_pending
-    "superseded" -> R.string.usage_superseded
-    else -> R.string.usage_failed
+private fun resultLabel(outcome: WireLogOutcome) = stringResource(when (outcome) {
+    WireLogOutcome.Confirmed -> R.string.usage_confirmed
+    WireLogOutcome.Unknown -> R.string.usage_unknown
+    WireLogOutcome.Reconciled -> R.string.usage_reconciled
+    WireLogOutcome.Sent -> R.string.usage_pending
+    WireLogOutcome.Superseded -> R.string.usage_superseded
+    WireLogOutcome.Failed -> R.string.usage_failed
 })
 
 @Composable
-private fun statusLine(log: RequestLogEntry) = stringResource(
-    R.string.usage_status, log.statusCode?.toString() ?: "—",
-    log.durationMs?.let { stringResource(R.string.usage_duration, it) } ?: "—",
+private fun statusLine(log: WireDiagnosticsLogEntry) = stringResource(
+    R.string.usage_status, log.status_code?.toString() ?: "—",
+    log.duration_ms?.let { stringResource(R.string.usage_duration, it) } ?: "—",
 )

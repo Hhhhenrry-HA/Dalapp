@@ -1,44 +1,38 @@
-//! The same byte-for-byte application is available to both hosts.
-use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
-
-const HTML: &str = include_str!("index.html");
+//! Windows and Linux serve exactly the same versioned web build.
+use contract::Request;
+pub use dalapp_resident::generated::web as contract;
+include!(concat!(env!("OUT_DIR"), "/web.rs"));
+const HTML: &str = include_str!("../../../../web/dist/index.html");
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-const CSS: &str = "text/css; charset=utf-8";
-const JS: &str = "text/javascript; charset=utf-8";
-const FILES: &[(&str, &str, &str)] = &[
-    ("/desk.css", CSS, include_str!("desk.css")),
-    ("/app.js", JS, include_str!("app.js")),
-    ("/desktop.js", JS, include_str!("desktop.js")),
-    ("/conversation.js", JS, include_str!("conversation.js")),
-    ("/tasks.js", JS, include_str!("tasks.js")),
-    ("/state.js", JS, include_str!("state.js")),
-    ("/view.js", JS, include_str!("view.js")),
-    ("/session.js", JS, include_str!("session.js")),
-    ("/workspace.js", JS, include_str!("workspace.js")),
-    ("/settings.js", JS, include_str!("settings.js")),
-    ("/strings.js", JS, include_str!("strings.js")),
-];
-static VERSION: LazyLock<String> = LazyLock::new(|| {
-    let mut hash = Sha256::new();
-    hash.update(HTML);
-    for (path, _, body) in FILES {
-        hash.update(path.as_bytes());
-        hash.update(body.as_bytes());
+
+/// Session paths do not allow payloads. A normal use case can never
+/// execute a native window action, even if a caller bypasses the page.
+pub fn request(path: &str, body: &[u8]) -> Option<Request> {
+    let empty = || serde_json::from_slice::<contract::Empty>(body).ok();
+    match path {
+        "/api/session" => Some(Request::Session(empty()?)),
+        "/api/start" => Some(Request::Start(empty()?)),
+        "/api/logout" => Some(Request::Logout(empty()?)),
+        "/api/use" | "/api/shell" => {
+            let command: Request = serde_json::from_slice(body).ok()?;
+            match (path, command.operation().mode()) {
+                ("/api/use", "read" | "write") | ("/api/shell", "shell") => Some(command),
+                _ => None,
+            }
+        }
+        _ => None,
     }
-    crate::hex_digest(&hash.finalize())
-});
-static PAGE: LazyLock<String> = LazyLock::new(|| HTML.replace("@VERSION@", version()));
+}
+
 pub fn version() -> &'static str {
-    VERSION.as_str()
+    VERSION
 }
 pub fn asset(path: &str) -> Option<(&'static str, &'static str)> {
     if path == "/" {
-        return Some(("text/html; charset=utf-8", PAGE.as_str()));
+        return Some(("text/html; charset=utf-8", HTML));
     }
-    let file = path.strip_prefix('/')?.strip_prefix(version())?;
     FILES
         .iter()
-        .find(|(key, _, _)| *key == file)
+        .find(|(key, _, _)| *key == path)
         .map(|(_, kind, body)| (*kind, *body))
 }

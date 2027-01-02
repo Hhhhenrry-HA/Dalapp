@@ -7,16 +7,32 @@ use serde_json::{Value, json};
 
 const MAX_FIELD: usize = 64 * 1024;
 
+// These names are also the saved profile keys in the device vault.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TtsProvider {
+    SYSTEM,
+    FISH_AUDIO,
+    OPENAI,
+    DISABLED,
+}
+
+impl TtsProvider {
+    pub fn cloud(self) -> bool {
+        matches!(self, Self::FISH_AUDIO | Self::OPENAI)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ContactVoice {
-    pub provider: String,
+    pub provider: TtsProvider,
     pub voice_id: String,
 }
 
 impl ContactVoice {
     fn valid(&self) -> bool {
-        matches!(self.provider.as_str(), "FISH_AUDIO" | "OPENAI")
+        self.provider.cloud()
             && self.voice_id.trim() == self.voice_id
             && !self.voice_id.is_empty()
             && self.voice_id.encode_utf16().count() <= 128
@@ -55,7 +71,8 @@ pub struct Profile {
     pub revision: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
     pub body: String,
     pub revision: i64,
@@ -200,11 +217,29 @@ fn save(db: &Connection, assistant: &str, next: &Profile) -> Result<i64> {
     Ok(revision)
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileField {
+    Name,
+    Identity,
+    Soul,
+    Gender,
+    Appearance,
+    User,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileDifference {
+    field: ProfileField,
+    before: String,
+    after: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProfileChange {
     friend: Option<Profile>,
     user: Option<OwnerProfile>,
-    pub(crate) preview: Value,
+    pub(crate) preview: Vec<ProfileDifference>,
 }
 
 impl ProfileChange {
@@ -216,30 +251,36 @@ impl ProfileChange {
         let mut fields = Vec::new();
         for (name, value) in arguments.as_object().ok_or(Error::Invalid)? {
             let text = value.as_str().ok_or(Error::Invalid)?;
-            let next = if name == "name" || text.trim().is_empty() {
+            let field = ProfileField::deserialize(serde::de::value::StrDeserializer::<
+                serde::de::value::Error,
+            >::new(name))
+            .map_err(|_| Error::Invalid)?;
+            let next = if matches!(field, ProfileField::Name) || text.trim().is_empty() {
                 text.trim()
             } else {
                 text
             };
-            let previous = match name.as_str() {
-                "name" => &mut friend.name,
-                "identity" => &mut friend.persona,
-                "soul" => &mut friend.style,
-                "gender" => &mut friend.gender,
-                "appearance" => &mut friend.appearance,
-                "user" => &mut user.body,
-                _ => return Err(Error::Invalid),
+            let previous = match field {
+                ProfileField::Name => &mut friend.name,
+                ProfileField::Identity => &mut friend.persona,
+                ProfileField::Soul => &mut friend.style,
+                ProfileField::Gender => &mut friend.gender,
+                ProfileField::Appearance => &mut friend.appearance,
+                ProfileField::User => &mut user.body,
             };
             if previous == next {
                 continue;
             }
-            if name == "user" {
+            if matches!(field, ProfileField::User) {
                 shared = true;
             } else {
                 changed = true;
             }
-            fields.push(json!({"field":name,"before":previous,"after":next}));
-            *previous = next.into();
+            fields.push(ProfileDifference {
+                field,
+                before: std::mem::replace(previous, next.into()),
+                after: next.into(),
+            });
         }
         if fields.is_empty() || user.body.encode_utf16().count() > MAX_FIELD {
             return Err(Error::Invalid);
@@ -248,7 +289,7 @@ impl ProfileChange {
         Ok(Self {
             friend: changed.then_some(friend),
             user: shared.then_some(user),
-            preview: json!({"kind":"profile","fields":fields}),
+            preview: fields,
         })
     }
 

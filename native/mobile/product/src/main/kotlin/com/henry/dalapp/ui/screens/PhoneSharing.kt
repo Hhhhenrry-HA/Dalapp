@@ -18,13 +18,20 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireGuestRow
+import com.henry.dalapp.contract.resident.WirePhoneReply
+import com.henry.dalapp.contract.resident.WireVisitPage
+import com.henry.dalapp.contract.resident.WireVisitReply
+import com.henry.dalapp.contract.resident.WireDeviceCommand
+import com.henry.dalapp.contract.resident.WirePhoneAction
+import com.henry.dalapp.contract.resident.WirePhoneProblem
+import com.henry.dalapp.contract.resident.WirePhoneRecovery
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import java.net.Inet4Address
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.*
 
 @Suppress("DEPRECATION")
 private fun Context.localAddress(): String? {
@@ -46,158 +53,166 @@ private class PhoneSharing(val context: Context, val devices: DeviceList, val sc
     private val connection = Mutex()
     var busy by mutableStateOf(false)
     var error by mutableIntStateOf(0)
-    var book by mutableStateOf<JsonObject?>(null)
+    var hosting by mutableStateOf<WirePhoneReply.Hosting?>(null)
+    var clients by mutableStateOf<List<WireGuestRow>>(emptyList())
     var letter by mutableStateOf("")
     var login by mutableStateOf<String?>(null)
-    var chat by mutableStateOf<JsonObject?>(null)
-    var latest by mutableStateOf(true)
-        private set
+    var chat by mutableStateOf<WireVisitPage?>(null)
     var draft by mutableStateOf("")
     var invitation by mutableStateOf("")
-    var uncertain by mutableStateOf(false)
+    var pending by mutableStateOf<String?>(null)
+        private set
+    private var received by mutableStateOf(false)
 
-    private suspend fun request(method: String, id: String?, fields: JsonObjectBuilder.() -> Unit): JsonObject? {
-        val data = buildJsonObject {
-            put("method", method)
-            if (method == "open" || method == "invite" || method == "status") put("ip", context.localAddress())
-            if (id != null) put("id", id)
-            fields()
+    private suspend fun request(input: WirePhoneAction, interactive: Boolean = true) =
+        connection.withLock { devices.phone(WireDeviceCommand.PhoneLink(input), interactive) }
+
+    private fun display(method: WirePhoneAction, result: WirePhoneReply) {
+        when (result) {
+            is WirePhoneReply.Permission -> error = R.string.share_lan_permission
+            is WirePhoneReply.Failed -> {
+                error = result.problem.label
+                result.pending?.let { pending = it }
+                when (result.recovery) {
+                    WirePhoneRecovery.CloseDialog -> chat = null
+                    WirePhoneRecovery.ClearDraft -> draft = ""
+                    WirePhoneRecovery.StopHosting -> { hosting = null; letter = "" }
+                    WirePhoneRecovery.Keep -> Unit
+                }
+            }
+            is WirePhoneReply.Reopen -> {
+                clients = result.clients
+                received = result.received
+                if (received) draft = ""
+                pending = null
+                chat = null
+            }
+            is WirePhoneReply.Hosting -> {
+                hosting = result
+                if (!result.offered) letter = ""
+                result.letter?.let { letter = it }
+                error = if (result.lan_changed) R.string.share_lan_changed else 0
+            }
+            is WirePhoneReply.Guests -> {
+                clients = result.clients
+                error = 0
+                when (method) {
+                    is WirePhoneAction.Join -> invitation = ""
+                    is WirePhoneAction.ForgetVisit -> if (login == method.id) {
+                        login = null; chat = null; draft = ""; pending = null
+                    }
+                    is WirePhoneAction.Visit -> {
+                        val page = requireNotNull(result.page)
+                        if (login != method.id) draft = ""
+                        login = method.id
+                        pending = page.pending
+                        chat = page
+                        received = false
+                    }
+                    else -> Unit
+                }
+            }
         }
-        val reply = connection.withLock { devices.connect("phone_link", data) } ?: return null
-        val status = reply.string("status")
-        if (status != "ok") throw ShareProblem(status)
-        return reply
     }
 
-    fun call(method: String, id: String? = null, after: JsonElement? = null, fields: JsonObjectBuilder.() -> Unit = {}) {
+    fun call(method: WirePhoneAction) {
         if (busy) return
         busy = true
         error = 0
+        received = false
         scope.launch {
-            var step = method
             try {
-                val result = request(method, id) {
-                    if (after != null) put("after", after)
-                    fields()
-                } ?: return@launch
-                book = result
-                if (result["offered"] == JsonPrimitive(false)) letter = ""
-                if (result["lan_changed"] == JsonPrimitive(true)) {
-                    letter = ""
-                    error = R.string.share_lan_changed
-                    return@launch
-                }
-                if (method == "invite") letter = result.string("letter")
-                if (method == "join") invitation = ""
-                if (method == "forget_visit" && login == id) { login = null; chat = null; draft = "" }
-                if (method in setOf("send", "receipt", "dismiss")) {
-                    uncertain = false
-                    if (method != "dismiss") draft = ""
-                    step = "visit"
-                    val current = request("visit", id) {} ?: return@launch
-                    latest = true
-                    chat = current.getValue("page").jsonObject
-                    login = id
-                }
-                if (method == "visit") {
-                    if (id != login) draft = ""
-                    login = id
-                    latest = after == null
-                    chat = result.getValue("page").jsonObject
-                    uncertain = result.rows("clients").any { it.string("id") == id && it.flag("pending") }
-                }
+                val result = request(method)
+                display(method, result)
+                if (result !is WirePhoneReply.Reopen) return@launch
+                // A failed page read cannot undo the confirmed result.
+                val refresh = WirePhoneAction.Visit(result.id)
+                display(refresh, request(refresh, interactive = false))
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                report(e, step)
+            catch (_: Exception) {
+                if (!received && method is WirePhoneAction.Send) {
+                    chat = null
+                    error = R.string.share_lan_reopen
+                } else error = R.string.share_lan_failed
             } finally { busy = false }
-        }
-    }
-
-    private fun report(e: Exception, method: String) {
-        val status = (e as? ShareProblem)?.reason ?: e.bindingCode()
-        if (method == "send" && status !in setOf("offline", "denied", "stale", "busy", "invalid")) uncertain = true
-        if (status == "denied") chat = null
-        error = when (status) {
-            "offline", "no_lan" -> R.string.share_lan_offline
-            "denied" -> R.string.share_lan_denied
-            "busy" -> R.string.share_lan_busy
-            "stale" -> R.string.share_lan_stale
-            "invalid" -> if (method == "join") R.string.share_lan_invalid else R.string.share_lan_failed
-            "unconfirmed", "missing" -> if (method == "send" || method == "receipt") R.string.share_lan_unknown
-                else R.string.share_lan_failed
-            else -> R.string.share_lan_failed
         }
     }
 
     // Only the foreground dialog may poll. A page turn, dismissal or explicit
     // operation takes precedence over a read that was already on the wire.
     suspend fun follow(id: String) {
+        val read = WirePhoneAction.Visit(id)
         while (true) {
             delay(if (error == 0) 3500L else 12000L)
             val page = chat ?: return
-            if (busy || uncertain || !latest || login != id) return
-            if (!context.localDevicesAllowed()) {
-                error = R.string.share_lan_failed
-                return
-            }
+            if (busy || pending != null || !page.waiting || login != id) return
             try {
-                val result = request("visit", id) {} ?: return
-                if (busy || chat !== page || !latest || login != id) return
-                chat = result.getValue("page").jsonObject
-                error = 0
+                val result = request(read, interactive = false)
+                if (busy || chat !== page || login != id) return
+                display(read, result)
+                if (result is WirePhoneReply.Permission) return
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                if (busy || chat !== page || !latest || login != id) return
-                report(e, "visit")
+            catch (_: Exception) {
+                if (busy || chat !== page || login != id) return
+                error = R.string.share_lan_failed
             }
         }
     }
 
     @Composable fun Feedback() {
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (error != 0) Text(stringResource(error), color = MaterialTheme.colorScheme.error)
+        if (error != 0) {
+            if (received) Text(stringResource(R.string.share_lan_received))
+            Text(stringResource(error), color = MaterialTheme.colorScheme.error)
+        }
     }
 }
 
-private class ShareProblem(val reason: String) : Exception()
-
-private enum class VisitorReply(val label: Int, val pending: Boolean = false) {
-    Waiting(R.string.peer_wait, true),
-    Approval(R.string.peer_approval, true),
-    Stopped(R.string.peer_stopped),
-    Unknown(R.string.peer_receipt_issue),
+private val WirePhoneProblem.label get() = when (this) {
+    WirePhoneProblem.Offline -> R.string.share_lan_offline
+    WirePhoneProblem.Identity -> R.string.share_lan_identity
+    WirePhoneProblem.Denied -> R.string.share_lan_denied
+    WirePhoneProblem.Busy -> R.string.share_lan_busy
+    WirePhoneProblem.Stale -> R.string.share_lan_stale
+    WirePhoneProblem.InvalidInvite -> R.string.share_lan_invalid
+    WirePhoneProblem.InvalidMessage -> R.string.share_lan_invalid_message
+    WirePhoneProblem.NotSent -> R.string.share_lan_not_sent
+    WirePhoneProblem.Pending -> R.string.share_lan_unknown
+    WirePhoneProblem.SaveReceipt -> R.string.share_lan_save_receipt
+    WirePhoneProblem.ClearReceipt -> R.string.share_lan_clear_receipt
+    WirePhoneProblem.SaveAccess -> R.string.share_lan_save_access
+    WirePhoneProblem.Other -> R.string.share_lan_failed
 }
 
-private fun JsonObject.visitorReply() = when (text("phase")) {
-    "Accepted", "Requesting", "Writing", "Stopping" -> VisitorReply.Waiting
-    "AwaitingApproval" -> VisitorReply.Approval
-    "Failed", "Stopped", "Rejected", "Interrupted", "Suspended", "Changed" -> VisitorReply.Stopped
-    "Unconfirmed" -> VisitorReply.Unknown
-    else -> null
+private val WireVisitReply.label get() = when (this) {
+    WireVisitReply.Waiting -> R.string.peer_wait
+    WireVisitReply.Approval -> R.string.peer_approval
+    WireVisitReply.Stopped -> R.string.peer_stopped
+    WireVisitReply.Unknown -> R.string.peer_receipt_issue
 }
 
 @Composable
-private fun rememberSharing(resident: AndroidResident, initial: String): PhoneSharing {
+private fun rememberSharing(resident: AndroidResident, host: Boolean): PhoneSharing {
     val devices = rememberDevices(resident, load = false)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state = remember(devices) { PhoneSharing(context, devices, scope) }
-    LaunchedEffect(state) { state.call(initial) }
+    LaunchedEffect(state) { state.call(if (host) WirePhoneAction.Status(context.localAddress()) else WirePhoneAction.Clients) }
     return state
 }
 
 @Composable
 internal fun PhoneHostEntry(resident: AndroidResident, inbox: Inbox) {
-    val state = rememberSharing(resident, "status")
-    val active = state.book?.flag("active") == true
+    val state = rememberSharing(resident, host = true)
+    val active = state.hosting?.active == true
     var confirm by remember { mutableStateOf<InboxRow?>(null) }
     SectionCard(stringResource(R.string.share_lan_title), stringResource(R.string.share_lan_intro)) {
         state.Feedback()
         Row {
-            FilledTonalButton(onClick = { state.call(if (active) "close" else "open") }, enabled = !state.busy) {
+            FilledTonalButton(onClick = { state.call(if (active) WirePhoneAction.Close else WirePhoneAction.Open(state.context.localAddress())) }, enabled = !state.busy) {
                 Text(stringResource(if (active) R.string.share_lan_close else R.string.share_lan_open))
             }
-            TextButton(onClick = { state.call("status") }, enabled = !state.busy) { Text(stringResource(R.string.share_lan_refresh)) }
+            TextButton(onClick = { state.call(WirePhoneAction.Status(state.context.localAddress())) }, enabled = !state.busy) { Text(stringResource(R.string.share_lan_refresh)) }
         }
         if (active) {
             for (friend in inbox.friends) {
@@ -205,31 +220,31 @@ internal fun PhoneHostEntry(resident: AndroidResident, inbox: Inbox) {
                     Text(stringResource(R.string.share_lan_invite, friend.name))
                 }
             }
-            if (state.book?.flag("offered") == true) {
+            if (state.hosting?.offered == true) {
                 LaunchedEffect(state) {
-                    while (state.book?.flag("offered") == true) {
+                    while (state.hosting?.offered == true) {
                         delay(5000)
-                        if (!state.busy && state.error == 0) state.call("status")
+                        if (!state.busy && state.error == 0) state.call(WirePhoneAction.Status(state.context.localAddress()))
                     }
                 }
                 Text(stringResource(if (state.letter.isNotEmpty()) R.string.share_lan_letter
                     else R.string.share_lan_pending_invite))
                 if (state.letter.isNotEmpty()) SelectionContainer { Text(state.letter) }
-                TextButton(onClick = { state.call("cancel_invite") }, enabled = !state.busy) {
+                TextButton(onClick = { state.call(WirePhoneAction.CancelInvite) }, enabled = !state.busy) {
                     Text(stringResource(R.string.share_lan_withdraw))
                 }
             }
         }
-        for (v in state.book?.rows("visitors").orEmpty()) {
-            val assistant = v.string("assistant")
+        for (v in state.hosting?.visitors.orEmpty()) {
+            val assistant = v.assistant
             val label = inbox.friends.find { it.key == assistant }?.name ?: assistant.takeLast(6)
-            Text(stringResource(R.string.share_lan_client, label, v.string("peer").takeLast(8)))
+            Text(stringResource(R.string.share_lan_client, label, v.peer.takeLast(8)))
             Row {
-                val send = v.flag("send")
-                TextButton(enabled = !state.busy, onClick = { state.call("rights", v.string("id")) { put("send", !send) } }) {
+                val send = v.send
+                TextButton(enabled = !state.busy, onClick = { state.call(WirePhoneAction.Rights(v.id, !send)) }) {
                     Text(stringResource(if (send) R.string.share_lan_limit else R.string.share_lan_allow))
                 }
-                TextButton(enabled = !state.busy, onClick = { state.call("rights", v.string("id")) { put("revoke", true) } }) {
+                TextButton(enabled = !state.busy, onClick = { state.call(WirePhoneAction.Revoke(v.id)) }) {
                     Text(stringResource(R.string.share_lan_revoke))
                 }
             }
@@ -241,7 +256,7 @@ internal fun PhoneHostEntry(resident: AndroidResident, inbox: Inbox) {
             text = { Text(stringResource(R.string.share_lan_disclosure)) },
             confirmButton = { TextButton(onClick = {
                 confirm = null
-                state.call("invite") { put("assistant", friend.key) }
+                state.call(WirePhoneAction.Invite(state.context.localAddress(), friend.key))
             }) { Text(stringResource(R.string.share_lan_create)) } },
             dismissButton = { TextButton({ confirm = null }) { Text(stringResource(android.R.string.cancel)) } })
     }
@@ -249,7 +264,18 @@ internal fun PhoneHostEntry(resident: AndroidResident, inbox: Inbox) {
 
 @Composable
 internal fun PhoneGuestEntry(resident: AndroidResident) {
-    val state = rememberSharing(resident, "clients")
+    val state = rememberSharing(resident, host = false)
+    var removing by remember { mutableStateOf<WireGuestRow?>(null) }
+    removing?.let { item ->
+        AlertDialog(onDismissRequest = { removing = null },
+            title = { Text(stringResource(R.string.share_lan_forget)) },
+            text = { Text(stringResource(R.string.share_lan_forget_pending, requireNotNull(item.pending))) },
+            confirmButton = { TextButton(onClick = {
+                removing = null
+                state.call(WirePhoneAction.ForgetVisit(item.id, item.pending))
+            }) { Text(stringResource(R.string.share_lan_forget)) } },
+            dismissButton = { TextButton({ removing = null }) { Text(stringResource(android.R.string.cancel)) } })
+    }
     SectionCard(stringResource(R.string.share_lan_guest), stringResource(R.string.share_lan_receive)) {
         state.Feedback()
         OutlinedTextField(state.invitation, { if (it.length <= 4096) state.invitation = it },
@@ -257,22 +283,24 @@ internal fun PhoneGuestEntry(resident: AndroidResident) {
             label = { Text(stringResource(R.string.share_lan_paste)) })
         Row {
             FilledTonalButton(enabled = !state.busy && state.invitation.isNotBlank(),
-                onClick = { state.call("join") { put("letter", state.invitation.trim()) } }) {
+                onClick = { state.call(WirePhoneAction.Join(state.invitation.trim())) }) {
                 Text(stringResource(R.string.share_lan_join))
             }
-            TextButton(onClick = { state.call("clients") }, enabled = !state.busy) {
+            TextButton(onClick = { state.call(WirePhoneAction.Clients) }, enabled = !state.busy) {
                 Text(stringResource(R.string.share_lan_refresh))
             }
         }
-        for (item in state.book?.rows("clients").orEmpty()) {
-            val id = item.string("id")
-            Text(stringResource(R.string.share_lan_client, item.string("assistant").takeLast(6),
-                item.string("home").takeLast(8)))
+        for (item in state.clients) {
+            val id = item.id
+            Text(stringResource(R.string.share_lan_client, item.assistant.takeLast(6), item.home.takeLast(8)))
+            item.pending?.let { Text(stringResource(R.string.share_lan_request, it)) }
             Row {
-                TextButton(onClick = { state.call("visit", id) }, enabled = !state.busy) {
-                    Text(stringResource(if (item.flag("joined")) R.string.share_lan_chat else R.string.share_lan_refresh))
+                TextButton(onClick = { state.call(WirePhoneAction.Visit(id)) }, enabled = !state.busy) {
+                    Text(stringResource(if (item.joined) R.string.share_lan_chat else R.string.share_lan_refresh))
                 }
-                TextButton(onClick = { state.call("forget_visit", id) }, enabled = !state.busy) {
+                TextButton(onClick = {
+                    if (item.pending == null) state.call(WirePhoneAction.ForgetVisit(id)) else removing = item
+                }, enabled = !state.busy) {
                     Text(stringResource(R.string.share_lan_forget))
                 }
             }
@@ -280,8 +308,10 @@ internal fun PhoneGuestEntry(resident: AndroidResident) {
     }
     val page = state.chat ?: return
     val id = state.login ?: return
-    val records = page.rows("records")
-    if (state.latest && !state.busy && !state.uncertain && records.any { it.visitorReply()?.pending == true }) {
+    val pending = state.pending
+    val send = page.send
+    val following = page.waiting && pending == null && state.context.localDevicesAllowed()
+    if (!state.busy && following) {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         LaunchedEffect(state, lifecycle, id, page) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { state.follow(id) }
@@ -292,44 +322,44 @@ internal fun PhoneGuestEntry(resident: AndroidResident) {
             Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
                 state.Feedback()
                 Row {
-                    TextButton(onClick = { state.call("visit", id) }, enabled = !state.busy) {
-                        Text(stringResource(if (state.latest) R.string.share_lan_refresh else R.string.remote_search_latest))
+                    TextButton(onClick = { state.call(WirePhoneAction.Visit(id)) }, enabled = !state.busy) {
+                        Text(stringResource(if (page.latest) R.string.share_lan_refresh else R.string.remote_search_latest))
                     }
-                    if (page["next"] != null && page["next"] != JsonNull) TextButton(onClick = {
-                        state.call("visit", id, after = page.getValue("next"))
-                    }, enabled = !state.busy) { Text(stringResource(R.string.peer_older)) }
+                    page.next?.let { next ->
+                        TextButton(onClick = { state.call(WirePhoneAction.Visit(id, next)) }, enabled = !state.busy) {
+                            Text(stringResource(R.string.peer_older))
+                        }
+                    }
                 }
-                for (turn in records) {
-                    for (line in turn.rows("lines")) {
-                        Text(stringResource(if (line["user"] == JsonPrimitive(true)) R.string.share_lan_question
+                for (turn in page.records) {
+                    for (line in turn.lines) {
+                        Text(stringResource(if (line.user) R.string.share_lan_question
                             else R.string.share_lan_answer), style = MaterialTheme.typography.labelMedium)
-                        SelectionContainer { Text(line.string("text"), Modifier.padding(bottom = 8.dp)) }
+                        SelectionContainer { Text(line.text, Modifier.padding(bottom = 8.dp)) }
                     }
-                    turn.visitorReply()?.let { reply ->
-                        Text(stringResource(if (reply == VisitorReply.Waiting && (!state.latest || state.uncertain))
+                    turn.reply?.let { reply ->
+                        Text(stringResource(if (reply == WireVisitReply.Waiting && !following)
                             R.string.peer_active else reply.label), color = MaterialTheme.colorScheme.primary)
                     }
                 }
-                if (!state.latest) {
-                    TextButton(onClick = { state.call("visit", id) }, enabled = !state.busy) {
+                if (!page.latest) {
+                    TextButton(onClick = { state.call(WirePhoneAction.Visit(id)) }, enabled = !state.busy) {
                         Text(stringResource(R.string.remote_search_latest))
                     }
-                } else if (state.uncertain) {
-                    Text(stringResource(R.string.share_lan_unknown))
-                    TextButton(onClick = { state.call("receipt", id) }, enabled = !state.busy) {
+                } else if (pending != null) {
+                    if (state.error == 0) Text(stringResource(R.string.share_lan_unknown))
+                    SelectionContainer { Text(stringResource(R.string.share_lan_request, pending)) }
+                    TextButton(onClick = { state.call(WirePhoneAction.Receipt(id, pending)) }, enabled = !state.busy) {
                         Text(stringResource(R.string.share_lan_receipt))
                     }
-                    TextButton(onClick = { state.call("dismiss", id) }, enabled = !state.busy) {
+                    TextButton(onClick = { state.call(WirePhoneAction.Dismiss(id, pending)) }, enabled = !state.busy) {
                         Text(stringResource(R.string.share_lan_checked))
                     }
-                } else if (page.flag("send") && page.flag("ready")) {
+                } else if (send != null) {
                     OutlinedTextField(state.draft, { state.draft = it }, enabled = !state.busy,
                         label = { Text(stringResource(R.string.peer_message)) })
                     Button(onClick = {
-                        state.call("send", id) {
-                            put("text", state.draft)
-                            for (name in listOf("selection", "policy", "history")) put(name, page.getValue(name))
-                        }
+                        state.call(WirePhoneAction.Send(id, state.draft, send))
                     }, enabled = !state.busy && state.draft.isNotBlank()) {
                         Text(stringResource(R.string.peer_send))
                     }

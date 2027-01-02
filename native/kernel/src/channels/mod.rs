@@ -4,10 +4,12 @@ mod approvals;
 pub(crate) use groups::leave_all;
 mod background;
 mod background_tools;
-pub use background::{WorkCompression, WorkHead, WorkPage, WorkSubmission};
+mod remote_jobs;
+pub use background::{WorkCompression, WorkHead, WorkListing, WorkPage, WorkSubmission};
 pub(crate) use background::{input_key as work_input_key, queue_work, work_thread};
 pub(crate) use background_tools::work_summary;
 pub use background_tools::{RemoteJobs, WorkHost};
+pub use remote_jobs::{AssignmentStatus, CommissionView, RecordedJobResult, RemoteJobResult};
 mod delegation;
 mod groups;
 mod journal;
@@ -16,7 +18,10 @@ mod notices;
 mod phone;
 use notices::mark_seen;
 pub(crate) use notices::{MemoryCounts, check_reply, memory_counts};
-pub use phone::{PhoneControls, WidgetAction};
+pub use phone::{
+    PendingPhoneReply, PhoneCard, PhoneControls, PhoneRun, PhoneSignals, PhoneWidget, QuickAnswer,
+    ReplyDraftReceipt, WidgetAction,
+};
 mod tasks;
 mod tools;
 pub use tools::ChannelTools;

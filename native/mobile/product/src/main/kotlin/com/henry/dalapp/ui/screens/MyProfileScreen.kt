@@ -15,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.CancellationException
@@ -27,7 +28,7 @@ internal fun MyProfileScreen(
     onBack: () -> Unit,
 ) {
     var retry by remember { mutableIntStateOf(0) }
-    var profile by remember { mutableStateOf<OwnerProfile?>(null) }
+    var profile by remember { mutableStateOf<WireOwnerProfile?>(null) }
     var failed by remember { mutableStateOf(false) }
     var conflict by remember { mutableStateOf(false) }
     var reading by rememberSaveable { mutableStateOf(false) }

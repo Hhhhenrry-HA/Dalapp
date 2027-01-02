@@ -91,9 +91,21 @@ struct Entry {
     size: usize,
     sha: String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ReviewedAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: usize,
+}
 impl Entry {
-    fn view(&self) -> Value {
-        json!({"id":self.id,"name":self.name,"mime":self.mime,"size":self.size})
+    fn view(self) -> ReviewedAttachment {
+        ReviewedAttachment {
+            id: self.id,
+            name: self.name,
+            mime: self.mime,
+            size: self.size,
+        }
     }
 }
 
@@ -149,7 +161,7 @@ fn find(db: &Connection, run: i64, id: &str) -> Result<Entry> {
     files(db, run, Some(id), None)?.pop().ok_or(Error::Denied)
 }
 
-pub(crate) fn metadata(db: &Connection, run: i64, id: &str) -> Result<Value> {
+pub(crate) fn metadata(db: &Connection, run: i64, id: &str) -> Result<ReviewedAttachment> {
     Ok(find(db, run, id)?.view())
 }
 
@@ -189,7 +201,9 @@ pub(crate) fn read(db: &Connection, run: i64, sel: Selector) -> Result<Value> {
             return Err(Error::Invalid);
         }
         let items = files(db, run, None, None)?;
-        return Ok(json!({"ok":true,"files":items.iter().map(Entry::view).collect::<Vec<_>>()}));
+        return Ok(
+            json!({"ok":true,"files":items.into_iter().map(Entry::view).collect::<Vec<_>>()}),
+        );
     };
     let entry = find(db, run, &id)?;
     let offset = sel.offset.unwrap_or(0);

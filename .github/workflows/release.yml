@@ -30,135 +30,8 @@ jobs:
     with:
       target: joint-candidate
 
-  # Retain original regression suites through the one-time handover.
-  # Their build products are never published.
-  legacy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      ORG_GRADLE_PROJECT_verifyUnsigned: 'true'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26.x'
-          cache: false
-      - name: Prepare server isolation tests
-        run: bash .github/scripts/prepare-server-isolation-tests.sh
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Accept Android SDK licenses
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          mkdir -p "$SDK_ROOT/licenses"
-          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Cache Robolectric SDK jars
-        uses: actions/cache@v4
-        with:
-          path: ~/.m2/repository/org/robolectric
-          key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
-          restore-keys: robolectric-${{ runner.os }}-
-
-      - name: Verify WebView notification events
-        run: node --test app/src/test/js/dsh-task-notifications.test.mjs
-
-      - name: Run unit tests
-        run: |
-          chmod +x gradlew
-          ./gradlew test --continue --stacktrace
-
-      - name: Upload test reports including skips
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: failed-test-reports
-          path: |
-            **/build/test-results/**/TEST-*.xml
-            **/build/reports/tests/**
-          retention-days: 7
-
-  legacy-windows:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.26.x'
-          cache: false
-
-      - name: Set up bundled Java 21 runtime
-        id: runtime
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-          java-package: jre
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Set up WiX 5
-        shell: pwsh
-        run: |
-          dotnet tool install --global wix --version 5.0.2
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      # The default TEMP is an 8.3 alias (RUNNER~1), which Dalapp rejects as an aliased path.
-      - name: Use a long temporary path
-        shell: pwsh
-        run: |
-          "TEMP=$env:RUNNER_TEMP", "TMP=$env:RUNNER_TEMP" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-
-      - name: Run Windows host and window tests
-        shell: pwsh
-        run: |
-          . .github/scripts/windows-user-owner.ps1
-          ./gradlew.bat :server:test :desktop:test --continue --stacktrace
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-
-      - name: Build and verify installer
-        env:
-          RUNTIME_HOME: ${{ steps.runtime.outputs.path }}
-        shell: pwsh
-        run: |
-          . .github/scripts/windows-user-owner.ps1
-          ./gradlew.bat :server:windowsInstallerTest "-PwindowsRuntimeHome=$env:RUNTIME_HOME" --stacktrace
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-
-      - name: Upload Windows test reports including skips
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-test-reports
-          path: |
-            **/build/test-results/**/TEST-*.xml
-            **/build/reports/tests/**
-          retention-days: 7
-
   sign:
-    needs: [product, legacy, legacy-windows]
+    needs: product
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     permissions:
@@ -175,7 +48,7 @@ jobs:
           java-version: '21'
       - uses: actions/download-artifact@v4
         with:
-          name: android-upgrade-${{ github.sha }}
+          name: android-package-${{ github.sha }}
           path: unsigned
       - uses: actions/download-artifact@v4
         with:
@@ -187,11 +60,11 @@ jobs:
           path: checks
       - uses: actions/download-artifact@v4
         with:
-          name: android-pair-${{ github.sha }}
+          name: android-fresh-${{ github.sha }}
           path: checks
       - uses: actions/download-artifact@v4
         with:
-          name: android-handover-${{ github.sha }}
+          name: android-update-${{ github.sha }}
           path: checks
       - uses: actions/download-artifact@v4
         with:
@@ -200,37 +73,38 @@ jobs:
       - name: Match the exact installed payloads and previous signing identity
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ needs.product.outputs.previous }}
           MANIFEST: ${{ needs.product.outputs.manifest }}
         run: |
           set -euo pipefail
           [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           jq -e '.commit == env.GITHUB_SHA and .linux_manifest == env.MANIFEST and
-              ("v"+.version) == env.TAG_NAME and .windows_reinstall and .independent_homes' checks/joint.json
-          jq -e --slurpfile joint checks/joint.json '.revision == env.GITHUB_SHA and
-              .packages["com.henry.dalapp.localcandidate"].sha256 == $joint[0].apk.sha256 and
-              .guest_recovery.reopened and .legacy_export' checks/android-pair.json
-          jq -e --slurpfile joint checks/joint.json '.revision == env.GITHUB_SHA and
-              .upgrade_apk == $joint[0].upgrade_apk and
-              ([.handover, .repair38, .repair39] | all(.[];
-                .upgrade and .reopened and .backup and .original and .notes and .ssh and
-                .updater_offline and .translation))' checks/android-handover.json
-          mapfile -t apk < <(find unsigned -type f -name dalapp-upgrade-unsigned-aligned.apk)
+              ("v"+.version) == env.TAG_NAME and .previous == env.PREVIOUS and
+              .windows_upgrade and .windows_reinstall and .independent_homes' checks/joint.json
+          for suite in fresh update; do
+            jq -e --slurpfile joint checks/joint.json '.revision == env.GITHUB_SHA and
+              .apk.sha256 == $joint[0].apk.sha256 and .reopened' "checks/android-$suite.json"
+          done
+          jq -e --slurpfile joint checks/joint.json '.guest_recovery.reopened and
+              .guest_recovery.archive_sha256 == $joint[0].archive_sha256' checks/android-fresh.json
+          jq -e '.upgrade and .updater_offline' checks/android-update.json
+          mapfile -t apk < <(find unsigned -type f -name dalapp-unsigned-aligned.apk)
           [[ ${#apk[@]} == 1 ]]
-          echo "$(jq -er .upgrade_apk checks/joint.json)  ${apk[0]}" | sha256sum --check
+          echo "$(jq -er .apk.sha256 checks/joint.json)  ${apk[0]}" | sha256sum --check
           echo "$(jq -er .msi.sha256 checks/joint.json)  dist/dalapp-$TAG_NAME-windows-x64.msi" | sha256sum --check
           jq -ec --argjson size "$(stat -c%s "dist/dalapp-$TAG_NAME-windows-x64.msi")" \
             '{version, size: $size, sha256: .msi.sha256}' checks/joint.json > dist/dalapp-windows-x64.json
           echo "UNSIGNED=${apk[0]}" >> "$GITHUB_ENV"
-          python3 -I -B linux/manager/release.py verify-assets linux/apk "$MANIFEST" --evidence linux/evidence
-          tar -C linux -czf "dist/dalapp-$TAG_NAME-linux.tar.gz" apk manager evidence
+          python3 -I -B native/distribution/release.py verify-assets linux/apk "$MANIFEST" --evidence linux/evidence
+          tar -C linux -czf "dist/dalapp-$TAG_NAME-linux.tar.gz" apk evidence
           echo "$MANIFEST" > "dist/dalapp-$TAG_NAME-linux.manifest.sha256"
           tools=$(jq -er .BuildTools gradle/android-targets.json)
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;$tools"
           signer="$ANDROID_HOME/build-tools/$tools/apksigner"
           echo "SIGNER=$signer" >> "$GITHUB_ENV"
-          gh release download v0.0.37 -p dalapp-v0.0.37.apk -O "$RUNNER_TEMP/old.apk"
+          gh release download "$PREVIOUS" -p "dalapp-$PREVIOUS.apk" -O "$RUNNER_TEMP/old.apk"
           "$signer" verify --print-certs "$RUNNER_TEMP/old.apk" | grep -E '^Signer #1 certificate SHA-256 digest: [a-f0-9]{64}$' > "$RUNNER_TEMP/cert"
-      - name: Sign the inspected upgrade APK
+      - name: Sign the installed and inspected APK
         env:
           KEY_BASE64: ${{ secrets.KEY_BASE64 }}
           SIGNING_CONFIG: ${{ secrets.SIGNING_CONFIG }}

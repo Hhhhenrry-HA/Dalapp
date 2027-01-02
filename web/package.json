@@ -1,0 +1,16 @@
+{
+  "name": "@dalapp/web",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.build.json",
+    "build": "tsc --noEmit -p tsconfig.build.json && node build.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.17",
+    "typescript": "5.9.3"
+  }
+}

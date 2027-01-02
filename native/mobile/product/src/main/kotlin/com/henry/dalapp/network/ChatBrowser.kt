@@ -1,5 +1,16 @@
 package com.henry.dalapp.network
 
+import com.henry.dalapp.contract.resident.WireAudience
+import com.henry.dalapp.contract.resident.WireBrowserMode
+import com.henry.dalapp.contract.resident.WireBrowserNext
+import com.henry.dalapp.contract.resident.WireBrowserWork
+import com.henry.dalapp.contract.resident.WireNativeAction
+import com.henry.dalapp.contract.resident.WireBrowserCommand as Browser
+import com.henry.dalapp.contract.resident.WireBrowserGesture as Gesture
+import com.henry.dalapp.contract.resident.WirePageGesture
+import com.henry.dalapp.contract.resident.WireWebGateway
+import com.henry.dalapp.contract.resident.WireWebResourceHeader
+
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
@@ -44,9 +55,8 @@ private fun JsonObject.flag(name: String) = this[name]?.jsonPrimitive?.booleanOr
 
 private class Tab(
     val id: String, val assistant: String, val run: Long, val view: WebView,
-    val mode: String, val resources: WebResources, val width: Int, val height: Int,
+    val mode: WireBrowserMode, val online: Boolean, val resources: WebResources, val width: Int, val height: Int,
 ) {
-    val online get() = mode == "interactive" || mode == "incognito"
     var revision by mutableLongStateOf(0L)
     var origin by mutableStateOf<String?>(null)
     private var held by mutableStateOf(false)
@@ -62,12 +72,12 @@ private class Tab(
     var blocked by mutableIntStateOf(0)
     private var disposed = false
 
-    fun address(): String = if (mode == "offline") "offline" else
+    fun address(): String = if (mode == WireBrowserMode.Offline) "offline" else
         view.url?.toHttpUrlOrNull()?.newBuilder()?.query(null)?.fragment(null)?.build()?.toString().orEmpty()
 
     fun describe() = buildJsonObject {
         put("page", id)
-        put("mode", mode)
+        put("mode", mode.key)
         put("title", view.title.orEmpty().take(300))
         put("address", address())
     }
@@ -100,7 +110,7 @@ internal fun Uri.externalDocument(context: Context): Boolean {
     return provider.packageName != context.packageName
 }
 
-private class BrowserOperation(val id: JsonElement) :
+private class BrowserOperation(val id: String) :
     kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<BrowserOperation>
 }
@@ -108,8 +118,8 @@ private class BrowserOperation(val id: JsonElement) :
 private class Window(private val resident: AndroidResident, private val context: Context, private val scope: CoroutineScope) {
     val tabs = mutableStateMapOf<String, Tab>()
     var active by mutableStateOf<Tab?>(null)
-    private val requests = mutableStateMapOf<String, JsonObject>()
-    val request: JsonObject? get() = requests.values.firstOrNull { it.flag("consent") }
+    private val requests = mutableStateMapOf<String, WireBrowserWork>()
+    val request: WireBrowserWork? get() = requests.values.firstOrNull { it.consent }
     val busy get() = tabs.isNotEmpty() || requests.isNotEmpty()
     fun running(tab: Tab) = tab.id in requests
     var confirmation by mutableStateOf<CompletableDeferred<String>?>(null)
@@ -125,14 +135,13 @@ private class Window(private val resident: AndroidResident, private val context:
     private var token = 0L
     private var appliedRoute: String? = null
     private var outbound: AndroidProxy.Lease? = null
-    private suspend fun command(action: String, bytes: ByteArray? = null, fields: JsonObjectBuilder.() -> Unit = {}): JsonElement {
-        val operation = currentCoroutineContext()[BrowserOperation]?.id
-        return resident.browserCall(action, bytes) {
-            put("window", token)
-            operation?.let { put("operation", it) }
-            fields()
-        }
-    }
+    private suspend fun operation() = checkNotNull(currentCoroutineContext()[BrowserOperation]).id
+
+    private suspend fun current() = resident.browserCall(Browser.Current(token.toULong(), operation()))
+
+    private suspend fun finish(
+        failed: Boolean = false, bytes: ByteArray? = null, revision: Long? = null, result: JsonElement? = null
+    ) = resident.browserCall(Browser.Finish(token.toULong(), operation(), failed, revision?.toULong(), result), bytes)
 
     private fun release(tab: Tab, rendererGone: Boolean = false) {
         transfer?.takeIf { it.tab === tab }?.let { finishUpload(it, false) }
@@ -145,45 +154,40 @@ private class Window(private val resident: AndroidResident, private val context:
 
     private fun navigated(tab: Tab, address: String?) {
         tab.revision++
-        tab.origin = if (tab.mode == "offline") null else address?.origin()
+        tab.origin = if (tab.mode == WireBrowserMode.Offline) null else address?.origin()
         transfer?.takeIf { it.tab === tab }?.let { finishUpload(it, false) }
     }
 
-    fun gesture(tab: Tab, action: String, file: Transfer? = null) {
+    fun gesture(tab: Tab, action: Gesture, file: Transfer? = null) {
         if (tab.changing || tabs[tab.id] !== tab) return
         val seen = tab.revision
-        val ticket = requests[tab.id]?.get("operation")
+        val ticket = requests[tab.id]?.operation
         tab.changing = true
         scope.launch {
             try {
-                val result = command(action) {
-                    put("assistant", tab.assistant)
-                    put("run", tab.run)
-                    put("page", tab.id)
-                    put("revision", seen)
-                    ticket?.let { put("operation", it) }
-                }
+                val input = WirePageGesture(action, tab.assistant, tab.run, tab.id, seen.toULong(), ticket)
+                val result = resident.browserCall(Browser.Gesture(token.toULong(), input))
                 if (tabs[tab.id] !== tab) return@launch
                 when (action) {
-                    "close_page", "close_task" -> result.jsonArray.forEach { id -> tabs[id.jsonPrimitive.content]?.let { release(it) } }
-                    "take" -> {
+                    Gesture.ClosePage, Gesture.CloseTask -> result.jsonArray.forEach { id -> tabs[id.jsonPrimitive.content]?.let { release(it) } }
+                    Gesture.Take -> {
                         check(tab === active && tab.revision == seen && tab.visible())
                         tab.revision = result.jsonPrimitive.long
                         tab.manual = true
                     }
-                    "give" -> {
+                    Gesture.Give -> {
                         tab.manual = false
                         tab.view.clearFocus()
                         tab.handoff?.complete(true)
                         active = null
                     }
-                    "upload" -> finishUpload(checkNotNull(file), true)
+                    Gesture.Upload -> finishUpload(checkNotNull(file), true)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 file?.let { finishUpload(it, false) }
-                if ((action == "take" || action == "give") && tabs[tab.id] === tab) release(tab)
+                if ((action == Gesture.Take || action == Gesture.Give) && tabs[tab.id] === tab) release(tab)
                 android.widget.Toast.makeText(context, e.webIssue().message(context), android.widget.Toast.LENGTH_SHORT).show()
             } finally {
                 tab.changing = false
@@ -202,54 +206,40 @@ private class Window(private val resident: AndroidResident, private val context:
     }
 
     suspend fun serve(address: Route) {
-        token = resident.browserCall("attach") {
-            when (address) {
-                is Route.Chat -> {
-                    put("assistant", address.id)
-                    if (address.thread == null) put("audience", "private")
-                    else putJsonObject("audience") { put("work", address.thread.id) }
-                }
-                is Route.Group -> putJsonObject("audience") { put("group", address.room) }
-                else -> error("invalid")
-            }
-        }.jsonPrimitive.long
+        val attach = when (address) {
+            is Route.Chat -> Browser.Attach(address.thread?.let { WireAudience.Work(it.id) } ?: WireAudience.Private, address.id)
+            is Route.Group -> Browser.Attach(WireAudience.Group(checkNotNull(address.room)))
+            else -> error("invalid")
+        }
+        token = resident.browserCall(attach).jsonPrimitive.long
         try {
             coroutineScope {
                 while (currentCoroutineContext().isActive) {
                     if (requests.isEmpty() && appliedRoute != null && tabs.values.none { it.online }) resetRoute()
-                    val open = tabs.mapValues { it.value.revision }
-                    val running = requests.values.map { it.getValue("operation") }
-                    val work = command("next") {
-                        putJsonArray("running") { running.forEach { add(it) } }
-                        putJsonArray("tabs") { open.keys.forEach { add(it) } }
-                        putJsonObject("revisions") { open.forEach { (id, revision) -> put(id, revision) } }
-                    } as? JsonObject
-                    if (work == null) { delay(250); continue }
-                    val closed = work["closed"] as? JsonArray
-                    if (closed != null) {
-                        closed.forEach { id -> tabs[id.jsonPrimitive.content]?.let { release(it) } }
-                        continue
+                    val open = tabs.mapValues { it.value.revision.toULong() }
+                    val running = requests.values.map { it.operation }
+                    val work = when (val next = WireBrowserNext.read(resident.browserCall(Browser.Next(token.toULong(), running, open)))) {
+                        WireBrowserNext.Idle -> { delay(250); continue }
+                        is WireBrowserNext.Closed -> { next.pages.forEach { id -> tabs[id]?.let { release(it) } }; continue }
+                        is WireBrowserNext.Retired -> { next.profiles.forEach { retireBrowserProfile(it) }; continue }
+                        is WireBrowserNext.Work -> next.work
                     }
-                    val retired = work["retired"] as? JsonArray
-                    if (retired != null) {
-                        retired.forEach { retireBrowserProfile(it.jsonPrimitive.content) }
-                        continue
-                    }
-                    val id = work.string("page")
+                    val id = work.page
                     // Rust has admitted this operation for this page. Keep its
                     // receipt in the coroutine across WebView callbacks and IO.
                     check(id !in requests)
                     requests[id] = work
-                    launch(BrowserOperation(work.getValue("operation"))) {
+                    launch(BrowserOperation(work.operation)) {
                         try {
                             withTimeout(280_000) { execute(work) }
                         } catch (e: Exception) {
                             currentCoroutineContext().ensureActive()
                             try {
-                                command("finish") { put("failed", true) }
+                                finish(failed = true)
                             } catch (failure: Exception) {
                                 if (failure.bindingCode() != "stale") throw failure
-                                return@launch
+                                // Rust records download errors before returning them to this view.
+                                if (!work.download || e.bindingCode() == "stale") return@launch
                             }
                             android.widget.Toast.makeText(context, e.webIssue().message(context), android.widget.Toast.LENGTH_SHORT).show()
                         } finally {
@@ -267,7 +257,7 @@ private class Window(private val resident: AndroidResident, private val context:
             tabs.values.toList().forEach { release(it) }
             withContext(NonCancellable) {
                 try {
-                    command("detach").jsonArray.forEach { retireBrowserProfile(it.jsonPrimitive.content) }
+                    resident.browserCall(Browser.Detach(token.toULong())).jsonArray.forEach { retireBrowserProfile(it.jsonPrimitive.content) }
                 } finally {
                     resetRoute()
                 }
@@ -277,17 +267,17 @@ private class Window(private val resident: AndroidResident, private val context:
 
     private suspend fun <T> await(result: CompletableDeferred<T>): T {
         while (!result.isCompleted) {
-            command("current")
+            current()
             delay(200)
         }
-        command("current")
+        current()
         return result.await()
     }
 
     private suspend fun visible(tab: Tab) {
         withTimeout(5000) {
             while (!tab.visible()) delay(50)
-            command("current")
+            current()
             check(tab.visible())
         }
     }
@@ -295,7 +285,7 @@ private class Window(private val resident: AndroidResident, private val context:
     private suspend fun runPage(tab: Tab, script: String, waitMs: Long? = null): JsonObject {
         val started = android.os.SystemClock.elapsedRealtime()
         val revision = tab.revision
-        val address = if (tab.mode == "offline") "null" else JsonPrimitive(tab.view.url).toString()
+        val address = if (tab.mode == WireBrowserMode.Offline) "null" else JsonPrimitive(tab.view.url).toString()
         while (true) {
             visible(tab)
             check(revision == tab.revision)
@@ -314,44 +304,38 @@ private class Window(private val resident: AndroidResident, private val context:
         }
     }
 
-    private suspend fun execute(work: JsonObject) {
-        val args = work.getValue("args").jsonObject
-        val id = work.string("page")
-        val tool = work.string("tool")
-        if (work.flag("download")) {
-            val transferRequest = buildJsonObject {
-                put("action", "download")
-                put("page", id)
-                put("window", token)
-                put("operation", work.getValue("operation"))
-            }
+    private suspend fun execute(work: WireBrowserWork) {
+        val id = work.page
+        val tool = work.tool
+        if (work.download) {
+            val transferRequest = Browser.Download(token.toULong(), id, operation())
             withContext(Dispatchers.IO) { resident.webResource(transferRequest) }
             return
         }
-        if (work.flag("consent")) {
+        if (work.consent) {
             val answer = CompletableDeferred<String>()
             confirmation = answer
             val selected = await(answer)
             confirmation = null
             check(selected != "deny")
-            if (args.flag("privateNetwork") && !context.localDevicesAllowed()) {
+            if (work.private_network && !context.localDevicesAllowed()) {
                 val granted = CompletableDeferred<Boolean>()
-                permission = work.getValue("site").jsonObject.string("origin") to granted
+                permission = checkNotNull(work.site).origin to granted
                 try { check(await(granted)) } finally { permission = null }
             }
-            command("allow") { put("remember", selected == "always") }
+            resident.browserCall(Browser.Allow(token.toULong(), operation(), selected == "always"))
         }
-        command("current")
-        val created = work.flag("create")
-        val tab = if (created) open(work, args).also { tabs[id] = it } else tabs.getValue(id)
+        current()
+        val created = work.create
+        val tab = if (created) open(work).also { tabs[id] = it } else tabs.getValue(id)
         val blocked = tab.blocked
         var keep = !created
         try {
-            check(created || (!tab.manual && tab.revision == work.number("revision")))
+            check(created || (!tab.manual && tab.revision == work.revision.toLong()))
             withTimeout(45_000) {
                 await(tab.loaded)
                 visible(tab)
-                if (created && work.field("asset") != null) {
+                if (created && work.asset != null) {
                     withTimeout(5000) {
                         while (true) {
                             val state = runPage(tab, "() => ({state:document.body?.dataset.dalappChart})")
@@ -361,13 +345,13 @@ private class Window(private val resident: AndroidResident, private val context:
                         }
                     }
                 }
-                if (created) work.field("readyScript")?.let {
+                if (created) work.ready_script?.let {
                     check(runPage(tab, it, 4000).flag("matched"))
                 }
             }
-            check(created || tab.revision == work.number("revision"))
+            check(created || tab.revision == work.revision.toLong())
             val view = tab.view
-            val action = work.field("native")
+            val action = work.native
             val revision = tab.revision
             val result = when {
                 tool == "browser_close" -> {
@@ -375,20 +359,20 @@ private class Window(private val resident: AndroidResident, private val context:
                     buildJsonObject { put("closed", id) }
                 }
                 tool == "browser_capture" -> {
-                    val bounds = work.field("script")?.let { runPage(tab, it) }
-                    view.capture(args.field("format") == "pdf", bounds, work.getValue("budget").jsonObject, current = {
+                    val bounds = work.script?.let { runPage(tab, it) }
+                    view.capture(work.pdf, bounds, checkNotNull(work.budget), current = {
                         visible(tab)
                         check(tab.revision == revision && tab.blocked == blocked)
-                    }) { bytes -> command("finish", bytes) }
+                    }) { bytes -> finish(bytes = bytes) }
                     return
                 }
-                action == "diagnostics" -> tab.resources.diagnostics()
-                action == "handoff" || action == "upload" -> {
+                action == WireNativeAction.Diagnostics -> tab.resources.diagnostics()
+                action == WireNativeAction.Handoff || action == WireNativeAction.Upload -> {
                     val returned = CompletableDeferred<Boolean>()
                     tab.handoff = returned
                     try {
                         if (!await(returned)) {
-                            command("finish") { put("failed", true) }
+                            finish(failed = true)
                             return
                         }
                     } finally {
@@ -402,24 +386,24 @@ private class Window(private val resident: AndroidResident, private val context:
                         put("address", tab.address())
                     }
                 }
-                action == "back" || action == "forward" || action == "reload" -> {
-                    check(action != "back" || view.canGoBack())
-                    check(action != "forward" || view.canGoForward())
+                action == WireNativeAction.Back || action == WireNativeAction.Forward || action == WireNativeAction.Reload -> {
+                    check(action != WireNativeAction.Back || view.canGoBack())
+                    check(action != WireNativeAction.Forward || view.canGoForward())
                     tab.loaded = CompletableDeferred()
                     when (action) {
-                        "back" -> view.goBack()
-                        "forward" -> view.goForward()
+                        WireNativeAction.Back -> view.goBack()
+                        WireNativeAction.Forward -> view.goForward()
                         else -> view.reload()
                     }
                     withTimeout(45_000) { await(tab.loaded) }
                     tab.describe()
                 }
                 tool == "browser_open" -> tab.describe()
-                else -> runPage(tab, work.string("script"), work["waitMs"]?.jsonPrimitive?.long)
+                else -> runPage(tab, checkNotNull(work.script), work.wait_ms)
             }
-            check(action == "handoff" || action == "upload" || tab.blocked == blocked)
+            check(action == WireNativeAction.Handoff || action == WireNativeAction.Upload || tab.blocked == blocked)
             val revisionAfter = tab.revision
-            command("finish") { put("result", result); put("revision", revisionAfter) }
+            finish(revision = revisionAfter, result = result)
             keep = tool == "browser_open" || !created
         } finally {
             if (!keep && tabs[id] === tab) release(tab)
@@ -427,36 +411,36 @@ private class Window(private val resident: AndroidResident, private val context:
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun open(work: JsonObject, args: JsonObject): Tab {
-        val url = args.field("url")
-        val mode = work.string("mode")
-        val native = mode == "interactive" || mode == "incognito"
+    private suspend fun open(work: WireBrowserWork): Tab {
+        val url = work.url
+        val mode = work.mode
+        val native = work.native_session
         if (url != null) {
             check(context.checkSelfPermission(android.Manifest.permission.INTERNET) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED)
         }
         if (!profileSupport()) throw WebIssue("profile")
-        val resources = WebResources(context, resident, token, work.string("page"), work.field("asset"), url == null)
+        val resources = WebResources(context, resident, token, work.page, work.asset, url == null)
         val view = WebView(context)
-        val tab = Tab(work.string("page"), work.string("assistant"), work.number("run"), view, mode, resources,
-            work.number("width").toInt(), work.number("height").toInt())
+        val tab = Tab(work.page, work.assistant, work.run, view, mode, native, resources,
+            checkNotNull(work.width).toInt(), checkNotNull(work.height).toInt())
         try {
-            WebViewCompat.setProfile(view, work.string("profile"))
+            WebViewCompat.setProfile(view, checkNotNull(work.profile))
             view.isSaveEnabled = false
             view.isSaveFromParentEnabled = false
             val first = if (url == null) null else {
                 val agent = view.settings.userAgentString
                 withContext(Dispatchers.IO) { resources.prepare(url, agent) }
             }
-            command("current")
+            current()
             if (native) {
-                val config = checkNotNull(first)
-                check(config.flag("native"))
-                val route = config.string("id")
+                check(first is WireWebResourceHeader.Native)
+                val config = first.route
+                val route = config.routeId
                 if (tabs.values.any { it.online }) check(appliedRoute == route)
                 else {
                     resetRoute()
-                    if (config.string("mode") != "system") {
+                    if (config is WireWebGateway.Core) {
                         val job = currentCoroutineContext().job
                         withContext(Dispatchers.IO) {
                             outbound = AndroidProxy.acquire(context, config) { !job.isActive }
@@ -464,7 +448,7 @@ private class Window(private val resident: AndroidResident, private val context:
                         applyWebRoute(outbound)
                     }
                     appliedRoute = route
-                    command("current")
+                    current()
                 }
             }
             view.settings.apply {
@@ -479,12 +463,12 @@ private class Window(private val resident: AndroidResident, private val context:
                 setGeolocationEnabled(false)
                 useWideViewPort = true
                 loadWithOverviewMode = true
-                loadsImagesAutomatically = args["images"] != JsonPrimitive(false)
-                if (args.flag("desktop")) {
+                loadsImagesAutomatically = work.images
+                if (work.desktop) {
                     userAgentString = userAgentString.replace(Regex("\\(Linux; Android[^)]*\\)"),
                         "(X11; Linux x86_64)").replace(" Mobile", "")
                 }
-                if (android.os.Build.VERSION.SDK_INT >= 33) isAlgorithmicDarkeningAllowed = args.flag("dark")
+                if (android.os.Build.VERSION.SDK_INT >= 33) isAlgorithmicDarkeningAllowed = work.dark
             }
             view.webViewClient = object : WebViewClient() {
                 override fun onReceivedHttpAuthRequest(v: WebView, handler: HttpAuthHandler, host: String, realm: String) {
@@ -580,8 +564,8 @@ private class Window(private val resident: AndroidResident, private val context:
                     return true
                 }
             }
-            if (url == null) view.loadDataWithBaseURL(work.string("base"), work.string("document"), "text/html", "UTF-8", null)
-            else view.loadUrl(if (native) url else checkNotNull(first).string("url"))
+            if (url == null) view.loadDataWithBaseURL(work.base, checkNotNull(work.document), "text/html", "UTF-8", null)
+            else view.loadUrl(if (native) url else (first as WireWebResourceHeader.Response).url)
             return tab
         } catch (e: Exception) {
             tab.dispose()
@@ -698,7 +682,7 @@ internal fun BrowserEntry(onEnter: () -> Unit = {}) {
                             Text(who, style = MaterialTheme.typography.labelMedium)
                             Text(stringResource(R.string.web_page_number, tab.id))
                             if (tab in pending) Text(stringResource(R.string.web_pending), color = MaterialTheme.colorScheme.primary)
-                            Text(tab.origin ?: stringResource(if (tab.mode == "offline") R.string.web_offline_preview else R.string.web_tab), style = MaterialTheme.typography.bodySmall)
+                            Text(tab.origin ?: stringResource(if (tab.mode == WireBrowserMode.Offline) R.string.web_offline_preview else R.string.web_tab), style = MaterialTheme.typography.bodySmall)
                         }
                     }, onClick = {
                         expanded = false
@@ -712,7 +696,7 @@ internal fun BrowserEntry(onEnter: () -> Unit = {}) {
                     }
                 }, onClick = {
                     expanded = false
-                    window.gesture(first, "close_task")
+                    window.gesture(first, Gesture.CloseTask)
                 })
             }
         }
@@ -782,26 +766,26 @@ internal fun ChatBrowser(
     }
     window.permission?.let { (host, answer) -> LocalDeviceAccess(host, answer) }
     val operation = window.request
-    val who = operation?.string("assistant")?.let(menu::name).orEmpty()
+    val who = operation?.assistant?.let(menu::name).orEmpty()
     val ask = window.confirmation
     if (ask != null && operation != null) {
-        val origin = operation.getValue("site").jsonObject.string("origin")
+        val origin = checkNotNull(operation.site).origin
         AlertDialog(
             onDismissRequest = { ask.complete("deny") },
             title = { Text(who) },
             text = {
                 Column {
                     Text(origin)
-                    Text(if (operation.flag("shared")) stringResource(R.string.browser_confirm_network, origin)
+                    Text(if (operation.shared) stringResource(R.string.browser_confirm_network, origin)
                     else stringResource(R.string.browser_confirm_incognito))
-                    if (operation.getValue("args").jsonObject.flag("privateNetwork")) Text(stringResource(R.string.browser_confirm_private))
+                    if (operation.private_network) Text(stringResource(R.string.browser_confirm_private))
                     Text(stringResource(R.string.browser_confirm_native))
                 }
             },
             confirmButton = {
                 Column {
                     TextButton(onClick = { ask.complete("once") }) { Text(stringResource(R.string.web_once)) }
-                    if (operation.flag("rememberable")) TextButton(onClick = { ask.complete("always") }) {
+                    if (operation.rememberable) TextButton(onClick = { ask.complete("always") }) {
                         Text(stringResource(R.string.browser_always_allow))
                     }
                 }
@@ -842,7 +826,7 @@ internal fun ChatBrowser(
                 }
             },
             confirmButton = { TextButton(
-                onClick = { window.gesture(data.tab, "upload", data) },
+                onClick = { window.gesture(data.tab, Gesture.Upload, data) },
                 enabled = data.valid(current) && !data.tab.changing
             ) { Text(stringResource(R.string.web_upload_allow)) } },
             dismissButton = { TextButton(onClick = { window.finishUpload(data, false) }) {
@@ -858,12 +842,12 @@ private fun BrowserToolbar(window: Window, tab: Tab, who: String) {
     val ready = !tab.changing && window.transfer == null
     val working = window.running(tab) && waiting == null
     fun back() {
-        if (tab.manual) window.gesture(tab, "close_page") else window.active = null
+        if (tab.manual) window.gesture(tab, Gesture.ClosePage) else window.active = null
     }
     BackHandler { if (ready) back() }
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         Text(who, style = MaterialTheme.typography.labelLarge)
-        Text(tab.origin ?: stringResource(if (tab.mode == "offline") R.string.web_offline_preview else R.string.web_tab))
+        Text(tab.origin ?: stringResource(if (tab.mode == WireBrowserMode.Offline) R.string.web_offline_preview else R.string.web_tab))
         if (tab.blocked > 0) Text(stringResource(R.string.web_cross_origin),
             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         if (tab.manual || waiting != null) Text(stringResource(R.string.web_warning), style = MaterialTheme.typography.bodySmall)
@@ -874,19 +858,19 @@ private fun BrowserToolbar(window: Window, tab: Tab, who: String) {
             }
             when {
                 tab.manual -> TextButton(onClick = {
-                    if (tab.visible()) window.gesture(tab, "give")
+                    if (tab.visible()) window.gesture(tab, Gesture.Give)
                 }, enabled = ready) { Text(stringResource(R.string.web_return)) }
                 waiting != null -> TextButton(onClick = {
                     waiting.complete(false)
                     window.active = null
                 }, enabled = ready) { Text(stringResource(R.string.web_decline)) }
                 working -> Text(stringResource(R.string.web_working), style = MaterialTheme.typography.bodySmall)
-                else -> TextButton(onClick = { window.gesture(tab, "close_page") }, enabled = ready) {
+                else -> TextButton(onClick = { window.gesture(tab, Gesture.ClosePage) }, enabled = ready) {
                     Text(stringResource(R.string.web_stop))
                 }
             }
             if (tab.online && !tab.manual) TextButton(onClick = {
-                if (tab.visible()) window.gesture(tab, "take")
+                if (tab.visible()) window.gesture(tab, Gesture.Take)
             }, enabled = ready && !working && tab.origin != null) { Text(stringResource(R.string.web_hold)) }
         }
     }

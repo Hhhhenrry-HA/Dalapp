@@ -1,14 +1,19 @@
 //! WebView and anonymous resource loads share the selected phone route.
 //! A tab cannot change its outbound under an existing site approval.
-use super::{Bridge, Code, Network, Node, dns};
+use super::{
+    Bridge, Code, Network, Node, TransportRoute, WebGateway, WebRoute, dns, route::Selection,
+    transport::ProxyServer,
+};
 use dalapp_resident::HttpRequest;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     io::Read,
     net::{IpAddr, ToSocketAddrs},
     sync::{Arc, atomic::AtomicBool},
 };
 use url::Url;
+
+const TIMEOUT_MS: u32 = 20_000;
 
 fn public_name(host: &str) -> bool {
     host.contains('.')
@@ -35,21 +40,20 @@ fn public_name(host: &str) -> bool {
 impl Network {
     /// Validate the entire answer before accepting any address. Only Android's
     /// own proxy or VPN may supply synthetic addresses for public DNS names.
-    fn system_route(&self, url: &Url, host: &str, native: bool, private: bool) -> Bridge<Value> {
+    fn system_route(&self, url: &Url, host: &str, native: bool, private: bool) -> Bridge<WebRoute> {
         let system = self.channel()?.web_system(url.as_str())?;
-        let proxy = match system["type"].as_str() {
-            Some("DIRECT") => false,
-            Some("HTTP") => true,
-            Some("SOCKS") if native => true,
-            Some("SOCKS") => return Err(Code::WebSocks),
+        let proxy = match system.r#type.as_str() {
+            "DIRECT" => false,
+            "HTTP" => true,
+            "SOCKS" if native => true,
+            "SOCKS" => return Err(Code::WebSocks),
             _ => return Err(Code::Denied),
         };
         let public = host.parse::<IpAddr>().is_err()
-            && system["registrable"] == true
+            && system.registrable
             && public_name(host.trim_end_matches('.'));
-        let synthetic = public && (proxy || system["vpn"] == true);
-        let ips: Vec<IpAddr> =
-            serde_json::from_value(system["addresses"].clone()).map_err(|_| Code::Content)?;
+        let synthetic = public && (proxy || system.vpn);
+        let ips = system.addresses;
         if ips.is_empty() && !(proxy && public) {
             return Err(Code::WebDns);
         }
@@ -63,28 +67,59 @@ impl Network {
             }
             return Err(Code::Denied);
         }
-        let identity = json!([
+        // The network identity, including explicit nulls, is also the WebView
+        // sharing key. Never replace it with a display name or just a server.
+        let id = json!([
             "system",
-            system["network"],
-            system["vpn"],
-            system["type"],
-            system["server"],
-            system["port"]
-        ]);
-        let mut result = json!({"mode":if native{"system"}else if proxy{"system_http"}else{"direct"},
-            "id":identity.to_string(),"host":host,"addresses":ips,"network":system["network"]});
-        if proxy && !native {
-            let server = system["server"]
-                .as_str()
+            system.network,
+            system.vpn,
+            system.r#type,
+            system.server,
+            system.port
+        ])
+        .to_string();
+        let host = host.to_owned();
+        let network = system.network;
+        if native {
+            return Ok(WebRoute::Native(WebGateway::System {
+                id,
+                host,
+                addresses: ips,
+                network,
+            }));
+        }
+        Ok(WebRoute::Anonymous(if proxy {
+            let server = system
+                .server
                 .filter(|s| !s.is_empty())
                 .ok_or(Code::Invalid)?;
-            let port = system["port"]
-                .as_u64()
-                .filter(|p| (1..=65535).contains(p))
+            let port = system
+                .port
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&p| p != 0)
                 .ok_or(Code::Invalid)?;
-            result["config"] = json!({"server":server,"port":port});
-        }
-        Ok(result)
+            TransportRoute::SystemHttp {
+                id,
+                host,
+                network,
+                addresses: ips,
+                timeout_ms: TIMEOUT_MS,
+                config: ProxyServer {
+                    server,
+                    port,
+                    username: None,
+                    password: None,
+                },
+            }
+        } else {
+            TransportRoute::SystemDirect {
+                id,
+                host,
+                network,
+                addresses: ips,
+                timeout_ms: TIMEOUT_MS,
+            }
+        }))
     }
 
     pub(crate) fn route_epoch(&self) -> Bridge<u64> {
@@ -142,7 +177,7 @@ impl Network {
         native: bool,
         route_epoch: u64,
         cancel: &Arc<AtomicBool>,
-    ) -> Bridge<Value> {
+    ) -> Bridge<WebRoute> {
         if self.route_epoch()? != route_epoch {
             return Err(Code::Stale);
         }
@@ -151,7 +186,7 @@ impl Network {
             .ok_or(Code::Invalid)?
             .trim_matches(['[', ']']);
         let route = self
-            .proxy(url.as_str(), None, cancel)
+            .select(url.as_str(), cancel)
             .map_err(|_| Code::Unavailable)?;
         let Some(route) = route else {
             let result = self.system_route(url, host, native, private)?;
@@ -160,31 +195,28 @@ impl Network {
             }
             return Ok(result);
         };
-        let mut target: Value = serde_json::from_str(&route).map_err(|_| Code::Invalid)?;
-        let direct = target["mode"] == "direct";
-        let ips: Vec<IpAddr> = if let Ok(ip) = host.parse() {
+        let ips = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![ip]
-        } else if !direct {
-            let mut resolver = target.clone();
-            resolver["timeoutMs"] = json!(20_000);
-            self.remote_ips(
-                host.trim_end_matches('.'),
-                &resolver.to_string(),
-                route_epoch,
-                cancel,
-            )
-            .map_err(|e| match e {
-                Code::Unavailable => Code::WebDns,
-                other => other,
-            })?
-        } else if target["addresses"].is_array() {
-            serde_json::from_value(target["addresses"].clone()).map_err(|_| Code::Invalid)?
         } else {
-            (host, 0)
-                .to_socket_addrs()
-                .map_err(|_| Code::WebDns)?
-                .map(|a| a.ip())
-                .collect()
+            match &route {
+                Selection::Node(node, learned) => {
+                    let resolver = node
+                        .transport(*learned, Some(TIMEOUT_MS))
+                        .and_then(|r| r.encode())
+                        .map_err(|_| Code::Invalid)?;
+                    self.remote_ips(host.trim_end_matches('.'), &resolver, route_epoch, cancel)
+                        .map_err(|e| match e {
+                            Code::Unavailable => Code::WebDns,
+                            other => other,
+                        })?
+                }
+                Selection::Direct(Some((_, addresses))) => addresses.clone(),
+                Selection::Direct(None) => (host, 0)
+                    .to_socket_addrs()
+                    .map_err(|_| Code::WebDns)?
+                    .map(|a| a.ip())
+                    .collect(),
+            }
         };
         if ips.is_empty() {
             return Err(Code::WebDns);
@@ -195,29 +227,40 @@ impl Network {
         if self.route_epoch()? != route_epoch {
             return Err(Code::Stale);
         }
-        if direct && !native {
-            return Ok(json!({"mode":"direct","host":host,"addresses":ips}));
-        }
-        // A single selected gateway serves all anonymous origins. Their sockets
-        // CONNECT by IP; Chromium's native stack uses the approved override.
-        let mut config = match target["mode"].as_str() {
-            Some("core") => target["config"].take(),
-            Some("direct") => Node::listener(None),
-            Some("http" | "socks") => {
-                let mut node = target["config"].take();
-                node["name"] = json!("selected");
-                Node::listener(Some(node))
+        // Anonymous calls pin the destination and CONNECT by IP. Chromium can
+        // only use the exact gateway approved for the initial native document.
+        let (id, config) = match route {
+            Selection::Direct(_) if !native => {
+                return Ok(WebRoute::Anonymous(TransportRoute::Direct {
+                    host: Some(host.to_owned()),
+                    addresses: Some(ips),
+                    timeout_ms: Some(TIMEOUT_MS),
+                }));
             }
-            _ => return Err(Code::Denied),
+            Selection::Direct(_) => {
+                let mut config = Node::listener(None);
+                if host.parse::<IpAddr>().is_err() {
+                    config["hosts"] = json!({(host):ips});
+                }
+                (format!("web:direct:{host}:{ips:?}"), config)
+            }
+            Selection::Node(node, learned) => (node.route_id(learned), node.core(learned)),
         };
-        let id = if direct {
-            if host.parse::<IpAddr>().is_err() {
-                config["hosts"] = json!({(host):ips});
-            }
-            format!("web:direct:{host}:{ips:?}")
+        if native {
+            Ok(WebRoute::Native(WebGateway::Core {
+                id,
+                config,
+                host: host.into(),
+                addresses: ips,
+            }))
         } else {
-            target["id"].as_str().ok_or(Code::Invalid)?.to_owned()
-        };
-        Ok(json!({"mode":"core","config":config,"id":id,"host":host,"addresses":ips}))
+            Ok(WebRoute::Anonymous(TransportRoute::Core {
+                id,
+                config,
+                host: Some(host.into()),
+                addresses: Some(ips),
+                timeout_ms: Some(TIMEOUT_MS),
+            }))
+        }
     }
 }

@@ -14,7 +14,7 @@ use std::{
 
 pub(super) const PENDING: &str = "user_input_pending";
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(serde::Serialize, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub request: String,

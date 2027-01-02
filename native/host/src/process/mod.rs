@@ -35,6 +35,53 @@ pub enum Outcome {
 
 const POLL: Duration = Duration::from_millis(10);
 
+/// After an SSH MCP handshake only the selected Node process may speak
+/// JSON-RPC on the channel. Keep stderr separate and reap its process group.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_stdio(
+    command: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Outcome> {
+    if !prepare(command, cancelled)? {
+        return Ok(Outcome::Stopped);
+    }
+    command.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+    platform::run(
+        command,
+        timeout,
+        Duration::from_secs(2),
+        cancelled,
+        None,
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_streaming(
+    command: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    sink: &dyn Fn(bool, &[u8]),
+) -> io::Result<Outcome> {
+    if !prepare(command, cancelled)? {
+        return Ok(Outcome::Stopped);
+    }
+    let mut capture = Capture::streaming(command, sink)?;
+    let outcome = platform::run(
+        command,
+        timeout,
+        Duration::from_secs(2),
+        cancelled,
+        Some(&mut capture),
+        None,
+    )?;
+    if capture.finish().is_none() {
+        return Ok(Outcome::Unknown);
+    }
+    Ok(outcome)
+}
+
 /// A reliable spawn failure is an I/O error. Once a command can have run, an
 /// inability to confirm its exit is `Unknown`, never a reason to send again.
 /// The registered program and working directory must be absolute. Only explicit

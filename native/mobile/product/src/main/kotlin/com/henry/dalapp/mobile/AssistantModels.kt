@@ -1,44 +1,35 @@
 package com.henry.dalapp.mobile
 
+import com.henry.dalapp.contract.resident.*
+
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.session.UiMessages
 import com.henry.dalapp.storage.ChatStamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.jsonArray
 
 internal const val READ_FAILED = "部分模型服务暂时无法读取，请重新打开模型设置。"
 private const val SAVED_ONLY = "服务已保存，模型未切换。请核对后重新选择。"
 
-internal data class ChatModel(
-    val revision: Long, val record: String?, val effort: ReasoningLevel,
-    val policy: Long, val mode: ApprovalMode, val service: String?, val inputLimit: Int, val trigger: Int?,
-)
-
 private val ApprovalMode.wire get() = when (this) {
-    ApprovalMode.ASK -> "Ask"
-    ApprovalMode.AUTO -> "Automatic"
+    ApprovalMode.ASK -> WireApprovalMode.Ask
+    ApprovalMode.AUTO -> WireApprovalMode.Automatic
 }
 
-internal fun PhoneHome.selection(owner: String): ChatModel {
-    val state = command("models") { put("target", target(owner)) }.jsonObject
-    val mode = ApprovalMode.entries.single { it.wire == state.string("mode") }
-    val selected = state.getValue("selected") as? JsonObject
-    fun chosen(id: String?, effort: ReasoningLevel, limit: Int) =
-        ChatModel(state.number("revision"), id, effort, state.number("policy"), mode, selected?.string("service"),
-            limit, state.getValue("trigger").jsonPrimitive.intOrNull)
-    if (selected == null) return chosen(null, ReasoningLevel.AUTO, 0)
-    val model = selected.getValue("model").jsonObject
-    val effort = if (model.flag("reasoning")) ReasoningLevel.valueOf(model.string("reasoning_effort").uppercase())
-        else ReasoningLevel.OFF
-    return chosen(model.getValue("record").jsonObject.string("id"), effort, state.number("input_limit").toInt())
-}
+internal val WireComposer.approvalMode get() = ApprovalMode.entries.single { it.wire == mode }
+internal val WireComposer.record get() = selected?.model?.let { checkNotNull(it.record).id }
+internal val WireComposer.effort get() = selected?.model?.let { model ->
+    if (model.reasoning) checkNotNull(model.reasoning_effort).level else ReasoningLevel.OFF
+} ?: ReasoningLevel.AUTO
+
+internal fun PhoneHome.selection(owner: String) = WireComposer.read(command(Command.Models(recipient(owner))))
 
 private data class ServiceRecord(val revision: Long, val profile: ProviderProfile?)
 
 private fun PhoneHome.service(id: String): ServiceRecord {
-    val item = command("service_definition") { put("service", id) }.jsonObject
-    return ServiceRecord(item.number("revision"), (item["definition"] as? JsonObject)?.let(slots::restore))
+    val item = WireServiceEntry.read(command(Command.ServiceDefinition(id)))
+    return ServiceRecord(item.revision, item.definition?.let(slots::restore))
 }
 
 private fun PhoneHome.save(profile: ProviderProfile, current: ServiceRecord): Boolean {
@@ -52,13 +43,7 @@ private fun PhoneHome.save(profile: ProviderProfile, current: ServiceRecord): Bo
 private fun PhoneHome.chooseRecord(owner: String, expected: Long, preset: ModelPreset, current: ServiceRecord) {
     val profile = checkNotNull(current.profile)
     check(profile.toPresets().single { it.id == preset.id } == preset)
-    command("choose_preset") {
-        put("target", target(owner))
-        put("expected", expected)
-        put("service", profile.id)
-        put("service_revision", current.revision)
-        put("model", preset.model)
-    }
+    command(Command.ChoosePreset(recipient(owner), expected, profile.id, current.revision, preset.model))
 }
 
 /** The directory supplies choices. Only a private conversation owns a choice. */
@@ -69,13 +54,13 @@ class AssistantModels(
     val changes: StateFlow<Long> get() = resident.changes
 
     suspend fun create(name: String): String = resident.change {
-        command("create") { put("name", name) }.jsonObject.string("assistant")
+        WireTarget.read(command(Command.Create(name))).assistant
     }
 
     internal suspend fun directory(owner: String?) = resident.read {
-        val profiles = command("provider_catalog").jsonObject.getValue("services").jsonArray.mapNotNull {
+        val profiles = WireServiceCatalog.read(command(Command.ProviderCatalog)).services.mapNotNull {
             try {
-                slots.restore(it.jsonObject)
+                slots.restore(it)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -91,20 +76,13 @@ class AssistantModels(
     }
 
     suspend fun think(expected: ChatStamp, level: ReasoningLevel) = resident.change {
-        command("choose_effort") {
-            put("target", target(expected.owner))
-            put("expected", expected.selection)
-            put("effort", level.name.lowercase())
-        }
+        command(Command.ChooseEffort(recipient(expected.owner), expected.selection,
+            level.wire))
         Unit
     }
 
     suspend fun permissions(expected: ChatStamp, mode: ApprovalMode) = resident.change {
-        command("set_channel_mode") {
-            put("target", target(expected.owner))
-            put("policy", expected.policy)
-            put("mode", mode.wire)
-        }
+        command(Command.SetChannelMode(recipient(expected.owner), expected.policy, mode.wire))
         Unit
     }
 
@@ -124,8 +102,9 @@ class AssistantModels(
                 // write can enter this transaction between validation and use.
                 val saved = if (changed) service(profile.id) else current
                 val revision = if (changed) selection(owner).revision else expected
-                val stamp = checkNotNull(saved.profile).updatedAt
-                chooseRecord(owner, revision, profile.toPreset(model).copy(updatedAt = stamp), saved)
+                val definition = checkNotNull(saved.profile)
+                val selected = definition.models.single { it.id == model.id }
+                command(Command.ChoosePreset(recipient(owner), revision, definition.id, saved.revision, selected.modelId))
             } catch (failure: Exception) {
                 if (changed) messages.toast(SAVED_ONLY)
                 throw failure
@@ -141,15 +120,8 @@ class AssistantModels(
     internal suspend fun fetch(profile: ProviderProfile) = resident.read { discover(profile) }
 
     suspend fun suggest(ids: List<String>): List<ProviderModel> = resident.read {
-        command("suggest_models") { put("ids", Json.encodeToJsonElement(ids)) }.jsonArray.map {
-            val row = it.jsonObject
-            ProviderModel(
-                modelId = row.string("name"),
-                supportsVision = row.flag("vision"),
-                supportsTools = row.flag("tools"),
-                supportsReasoning = row.flag("reasoning"),
-                reasoningLevel = ReasoningLevel.valueOf(row.string("reasoning_effort").uppercase()),
-            )
+        command(Command.SuggestModels(ids)).jsonArray.map {
+            WireModelSuggestion.read(it).editorModel()
         }
     }
 }

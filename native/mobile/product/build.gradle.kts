@@ -1,3 +1,4 @@
+import java.nio.file.Files
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.result.ResolvedComponentResult
@@ -5,16 +6,11 @@ import org.gradle.api.artifacts.result.ResolvedDependencyResult
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.android.library) apply false
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
 
-val candidateRoot = layout.projectDirectory.dir("../target/product")
-layout.buildDirectory.set(candidateRoot.dir("app"))
-subprojects {
-    layout.buildDirectory.set(candidateRoot.dir(path.removePrefix(":").replace(':', '/')))
-}
+val productRoot = layout.buildDirectory.get().dir("..")
 
 // Resolve the real production graphs, including transitive project dependencies.
 // Only the shell and its presentation library belong in the APK.
@@ -22,7 +18,7 @@ val checkProductGraph = tasks.register("checkProductGraph") {
     val graphs = listOf("releaseCompileClasspath", "releaseRuntimeClasspath").map { name ->
         name to configurations.named(name).map { it.incoming.resolutionResult }
     }
-    val report = candidateRoot.dir("graphs")
+    val report = productRoot.dir("graphs")
     doLast {
         report.asFile.mkdirs()
         for ((name, graph) in graphs) {
@@ -33,7 +29,7 @@ val checkProductGraph = tasks.register("checkProductGraph") {
             val components = result.allComponents.map { it.id }
             report.file("$name.txt").asFile.writeText(components.map { it.displayName }.sorted().joinToString("\n", postfix = "\n"))
             val projects = components.filterIsInstance<org.gradle.api.artifacts.component.ProjectComponentIdentifier>()
-            val rejected = projects.filter { it.projectPath !in setOf(":", ":core:designsystem") }
+            val rejected = projects.filter { it.projectPath !in setOf(":app", ":design") }
             check(rejected.isEmpty()) { "Business project in Android shell: $rejected" }
             check(components.filterIsInstance<ModuleComponentIdentifier>()
                 .none { it.group.startsWith("androidx.navigation3") }) {
@@ -58,37 +54,22 @@ val checkProductGraph = tasks.register("checkProductGraph") {
     }
 }
 
-val bridge = tasks.register<Sync>("residentBridge") {
-    from("../android/src") {
-        for (part in listOf("NativeBinding", "ResidentSession", "ServiceConnections", "ModelBinding",
-                "HttpChannel", "ConnectionVault", "OwnerVault", "LinuxPackageAssets", "AndroidLinuxPackages")) include("**/$part.java")
-    }
-    into(candidateRoot.dir("bridge"))
-}
-val original = layout.projectDirectory.dir("../../../app/src/main")
-val originalViews = tasks.register<Sync>("originalViews") {
-    from("../../../feature/settings/src/main/kotlin") {
-        include("**/AppearanceScreen.kt")
-    }
-    from(original.dir("kotlin")) {
-        include("**/DeviceList.kt", "**/DshFileDownload.kt", "**/integration/FloatingAssistantService.kt")
-    }
-    into(candidateRoot.dir("original-ui"))
-}
 val mobileInput = providers.gradleProperty("mobileInput")
+// android.ps1 generates only the Linux asset index. Do not compile extra
+// Java or Kotlin from the staging tree alongside the product sources.
+val catalogPath = "com/henry/dalapp/mobile/LinuxAssetCatalog.java"
 val proxyInput = mobileInput.orNull?.let { file(it).resolve("assets") }?.takeIf { it.isDirectory }
 val withNetwork = providers.gradleProperty("withNetwork").orNull == "true"
-val releaseFloor = "0.0.38"
-val productVersion = providers.gradleProperty("handoverVersion").orNull
-val productCode = providers.gradleProperty("handoverCode").orNull?.toInt()
+val productVersion = providers.gradleProperty("releaseVersionName").orNull
+val productCode = providers.gradleProperty("releaseVersionCode").orNull?.toInt()
+val appId = "com.henry.dalapp"
 require((productVersion == null) == (productCode == null))
-require(productVersion == null || productVersion.substringBeforeLast('.') == releaseFloor.substringBeforeLast('.'))
 require(!withNetwork || proxyInput != null) { "Network builds require the verified network core." }
 android {
-    namespace = "com.henry.dalapp"
+    namespace = appId
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig {
-        applicationId = if (productVersion == null) "com.henry.dalapp.localcandidate" else "com.henry.dalapp"
+        applicationId = appId
         minSdk = 26
         targetSdk = 37
         // Exact ABI set is selected and checked by android.ps1. Never silently
@@ -102,28 +83,25 @@ android {
             }
             ndk.abiFilters.addAll(targets)
         }
-        versionCode = productCode ?: 1
-        versionName = productVersion ?: "0.0.1-local"
+        versionCode = productCode
+        versionName = productVersion
     }
     sourceSets.getByName("main") {
         kotlin.directories.add(file("src/chat/kotlin").absolutePath)
         kotlin.directories.add(file("src/data/kotlin").absolutePath)
-        kotlin.directories.add(candidateRoot.dir("original-ui").asFile.absolutePath)
-        res.directories.add(file("../../../feature/chat/src/main/res").absolutePath)
-        res.directories.add(file("../../../feature/memory/src/main/res").absolutePath)
-        res.directories.add(file("../../../feature/extensions/src/main/res").absolutePath)
-        res.directories.add(file("../../../feature/environment/src/main/res").absolutePath)
-        res.directories.add(file("../../../feature/providers/src/main/res").absolutePath)
-        res.directories.add(file("../../../feature/settings/src/main/res").absolutePath)
         res.directories.add(file("src/providers/res").absolutePath)
-        java.directories.add(candidateRoot.dir("bridge").asFile.absolutePath)
-        res.directories.add(original.dir("res").asFile.absolutePath)
-        assets.directories.add(original.dir("assets").asFile.absolutePath)
-        assets.directories.add(file("../../../feature/chat/src/main/assets").absolutePath)
+        java.directories.add(file("../android/src").absolutePath)
         if (!mobileInput.isPresent) java.directories.add(file("src/noBundle/java").absolutePath)
         mobileInput.orNull?.let { input ->
             jniLibs.directories.add(file(input).resolve("lib").absolutePath)
-            java.directories.add(file(input).resolve("generated").absolutePath)
+            val generated = file(input).resolve("generated")
+            val catalog = generated.resolve(catalogPath).toPath()
+            require(Files.isRegularFile(catalog) && Files.walk(generated.toPath()).use { paths ->
+                paths.allMatch { !Files.isSymbolicLink(it) && (Files.isDirectory(it) || it == catalog) }
+            }) {
+                "Expected only the Linux asset catalog in generated mobile sources."
+            }
+            java.directories.add(generated.absolutePath)
             val linux = file(input).resolve("candidate-input/apk/assets")
             if (linux.isDirectory) assets.directories.add(linux.absolutePath)
         }
@@ -133,7 +111,10 @@ android {
     if (proxyInput != null) {
         sourceSets.getByName("main").assets.directories.add(proxyInput.absolutePath)
     }
-    buildTypes.getByName("release").signingConfig = null
+    buildTypes.getByName("release") {
+        signingConfig = null
+        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
     packaging.jniLibs {
         // The proxy must be extracted into nativeLibraryDir. Let AGP compress
         // the extracted libraries; direct-load packages still use stored entries.
@@ -149,11 +130,17 @@ android {
     }
     testOptions.unitTests.isIncludeAndroidResources = true
 }
-tasks.named("preBuild") { dependsOn(checkProductGraph, bridge, originalViews) }
-// JVM tests use the desktop bridge. android.ps1 -Product checks every Android ABI.
+tasks.named("preBuild") { dependsOn(checkProductGraph) }
+// The UI compile check needs no binaries; APKs use the inputs staged by android.ps1.
 tasks.matching { it.name == "packageRelease" }.configureEach {
     doFirst {
-        check(mobileInput.isPresent) { "Build the original Android candidate with android.ps1 -Product." }
+        val input = mobileInput.orNull?.let { file(it) }
+        val linux = input?.resolve("candidate-input/apk/assets/dalapp-host-linux")
+        check(input != null && productVersion != null && linux != null &&
+            listOf("manifest.json", "dalapp-host-linux-amd64", "dalapp-host-linux-arm64").all { linux.resolve(it).isFile } &&
+            input.resolve("generated").resolve(catalogPath).isFile) {
+            "Use android.ps1 with the release version and verified native inputs."
+        }
     }
 }
 androidComponents.beforeVariants { variant ->
@@ -169,7 +156,7 @@ dependencies {
         testImplementation("androidx.tracing:tracing:2.0.5")
     }
     coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
-    implementation(project(":core:designsystem"))
+    implementation(project(":design"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.work.runtime)
@@ -192,8 +179,6 @@ dependencies {
     implementation(libs.bouncycastle.bcprov)
     implementation("org.yaml:snakeyaml:2.7")
     implementation("androidx.webkit:webkit:1.14.0")
-
-    debugImplementation(libs.androidx.ui.tooling)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
@@ -218,7 +203,7 @@ tasks.withType<Test>().configureEach {
     systemProperty("java.library.path", jni.asFile.absolutePath)
     // The desktop library must be loaded by only one class loader per process.
     forkEvery = 1
-    systemProperty("productPreview", candidateRoot.dir("previews").asFile.absolutePath)
+    systemProperty("productPreview", productRoot.dir("previews").asFile.absolutePath)
     maxHeapSize = "900m"
     testLogging { events("passed", "failed", "skipped"); exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
 }

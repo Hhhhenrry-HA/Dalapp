@@ -1,5 +1,7 @@
 package com.henry.dalapp.feature.chat
 
+import com.henry.dalapp.contract.resident.*
+
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -23,52 +25,47 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.core.content.FileProvider
 import com.henry.dalapp.R
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.put
 import com.henry.dalapp.agent.MessageAttachment
 import com.henry.dalapp.integration.assistantDeviceUnlocked
 import com.henry.dalapp.mobile.PhoneHome
-import com.henry.dalapp.mobile.bindingCode
+import com.henry.dalapp.mobile.attachmentIssue
+import com.henry.dalapp.mobile.copyOwnerInput
+import com.henry.dalapp.mobile.prepareAttachment
+import com.henry.dalapp.storage.attachment
 import java.io.File
 import java.io.InputStream
-import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 
 /** Android grants may expire on process death. Finish the private copy before
  * exposing an attachment to the editor. Labels are never filesystem paths. */
-private fun stage(home: PhoneHome, label: String, type: String, input: InputStream, shared: Boolean = false): MessageAttachment {
-    val id = UUID.randomUUID().toString()
-    val file = home.incoming(id)
+private suspend fun stage(
+    home: PhoneHome, label: String?, type: String?, shared: Boolean = false, open: () -> InputStream,
+): MessageAttachment {
+    val prepared = home.prepareAttachment(label, type)
+    val file = home.incoming(prepared.id)
     require(file.createNewFile())
     return try {
-        var size = 0L
-        file.outputStream().use { stream ->
-            val block = ByteArray(32 * 1024)
-            while (true) {
-                val count = input.read(block)
-                if (count < 0) break
-                size += count
-                require(size <= MessageAttachment.MAX_BYTES)
-                stream.write(block, 0, count)
+        open().use { input ->
+            file.outputStream().use { stream ->
+                input.copyOwnerInput(stream)
+                stream.fd.sync()
             }
-            stream.fd.sync()
         }
-        val info = home.command("inspect_attachment") {
-            put("id", id)
-            put("name", label)
-            put("mime", type)
-            put("shared", shared)
-        }
-        Json.decodeFromJsonElement<MessageAttachment>(info).copy(localPath = file.path)
+        val info = home.command(Command.InspectAttachment(prepared, shared))
+        WireAttachment.read(info).attachment().copy(localPath = file.path)
     } catch (e: Exception) {
-        if (!file.delete()) e.addSuppressed(java.io.IOException())
+        try {
+            home.command(Command.DiscardShare(listOf(prepared.id)))
+        } catch (cleanup: Exception) {
+            // The device store retains the reservation for recovery on reopen.
+            e.addSuppressed(cleanup)
+        }
         throw e
     }
 }
 
-private fun Context.import(home: PhoneHome, uri: Uri): MessageAttachment {
+private suspend fun Context.import(home: PhoneHome, uri: Uri): MessageAttachment {
     require(uri.scheme == "content" && uri.authority != "$packageName.fileprovider")
     return readAttachment(home, uri)
 }
@@ -76,17 +73,27 @@ private fun Context.import(home: PhoneHome, uri: Uri): MessageAttachment {
 internal suspend fun EditorDraft.attachWorkspace(context: Context, uri: Uri) {
     require(uri.scheme == "content" && uri.authority == "${context.packageName}.fileprovider")
     val home = resident.read { this }
-    attachDocument { withContext(Dispatchers.IO) { context.readAttachment(home, uri) } }
+    var unclaimed: MessageAttachment? = null
+    try {
+        attachDocument {
+            withContext(Dispatchers.IO) { context.readAttachment(home, uri).also { unclaimed = it } }
+                .also { unclaimed = null }
+        }
+    } finally {
+        // Cancellation can discard the IO result before it reaches the editor.
+        unclaimed?.let { copy -> withContext(NonCancellable) {
+            resident.read { command(Command.DiscardShare(listOf(copy.id))) }
+        } }
+    }
 }
 
-internal fun Context.readAttachment(home: PhoneHome, uri: Uri, shared: Boolean = false): MessageAttachment {
+internal suspend fun Context.readAttachment(home: PhoneHome, uri: Uri, shared: Boolean = false): MessageAttachment {
     val resolver = contentResolver
     val label = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
         if (it.moveToFirst()) it.getString(0) else null
     }
-    val mime = resolver.getType(uri) ?: "application/octet-stream"
-    return checkNotNull(resolver.openInputStream(uri)).use {
-        stage(home, requireNotNull(label).checkedLabel(), mime, it, shared)
+    return stage(home, label, resolver.getType(uri), shared) {
+        checkNotNull(resolver.openInputStream(uri))
     }
 }
 
@@ -104,22 +111,32 @@ internal fun rememberComposerMedia(draft: EditorDraft, leave: () -> Unit): Compo
         if (!accept() || (uris.isEmpty() && capture == null)) return
         draft.importing = true
         draft.scope.launch {
+            val staged = mutableListOf<MessageAttachment>()
             try {
                 val home = draft.resident.read { this }
                 withContext(Dispatchers.IO) {
-                    val files = if (capture != null) listOf(
-                        capture.inputStream().use {
-                            stage(home, capture.name, "image/jpeg", it)
-                        }
-                    ) else uris.distinct().map { context.import(home, it) }
-                    withContext(Dispatchers.Main) { draft.attach(files) }
+                    if (capture != null) {
+                        staged.add(stage(home, capture.name, "image/jpeg") { capture.inputStream() })
+                    } else for (uri in uris.distinct()) {
+                        ensureActive()
+                        staged.add(context.import(home, uri))
+                    }
                 }
+                draft.attach(staged)
+                // The editor owns these files now, even before its asynchronous save.
+                staged.clear()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                draft.error = if (e.bindingCode() == "denied") R.string.integration_incoming_sensitive
-                    else R.string.composer_retry_attachment_capture
+                draft.error = e.attachmentIssue(R.string.composer_retry_attachment_capture)
             } finally {
+                if (staged.isNotEmpty()) withContext(NonCancellable) {
+                    try {
+                        draft.resident.read { command(Command.DiscardShare(staged.map { it.id })) }
+                    } catch (_: Exception) {
+                        draft.error = R.string.resident_failed
+                    }
+                }
                 if (capture != null && !capture.delete()) draft.error = R.string.resident_failed
                 draft.importing = false
             }

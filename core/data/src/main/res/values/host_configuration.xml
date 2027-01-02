@@ -1,4 +1,0 @@
-<resources>
-    <string name="skill_pairing_unavailable">暂时无法核对配对记录，请稍后重试。</string>
-    <string name="skill_legacy_pairing">旧设备仍在使用原技能「%1$s」。请到设备管理确认自动同步，或为新技能换个编号。</string>
-</resources>

@@ -6,6 +6,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.henry.dalapp.contract.resident.WireHostAction
+import com.henry.dalapp.contract.resident.WireWebEdit
+import com.henry.dalapp.contract.resident.WireContactRow
+import com.henry.dalapp.contract.web.DeskRights
+import com.henry.dalapp.contract.web.ScannedLogin
+import com.henry.dalapp.contract.web.WebStatus
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
@@ -29,55 +35,40 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private val webRights = listOf(
-    "send" to R.string.web_send,
-    "stop" to R.string.web_access_stop,
-    "groups" to R.string.web_groups,
-    "tasks" to R.string.web_tasks,
-    "files" to R.string.web_files,
-    "write" to R.string.web_write,
-    "review" to R.string.web_review,
-)
-
-private suspend fun Vps.web(
-    op: String, origin: String = "", fields: JsonObjectBuilder.() -> Unit = {},
-) = try {
-    call("web-admin", buildJsonObject {
-        put("op", op)
-        put("origin", origin)
-        fields()
-    }).jsonObject
-} catch (failure: HomeFailure) {
-    when {
-        op == "enable" && failure.code == "invalid" -> throw HomeFailure("WEB_SITE")
-        op == "scan" && failure.code == "denied" -> throw HomeFailure("WEB_WRONG_SITE")
-        op in setOf("scan", "approve", "reject") && failure.code == "stale" -> throw HomeFailure("WEB_EXPIRED")
-        else -> throw failure
-    }
+private enum class Permission(val label: Int, val selected: (DeskRights) -> Boolean) {
+    Send(R.string.web_send, DeskRights::send),
+    Stop(R.string.web_access_stop, DeskRights::stop),
+    Groups(R.string.web_groups, DeskRights::groups),
+    Tasks(R.string.web_tasks, DeskRights::tasks),
+    Files(R.string.web_files, DeskRights::files),
+    Write(R.string.web_write, DeskRights::write),
+    Review(R.string.web_review, DeskRights::review),
 }
 
+private suspend fun Vps.web(edit: WireWebEdit) = call(WireHostAction.Web(edit))
+
 internal fun Vps.webAccess() {
-    open(R.string.web_access, { web("list") }) { response ->
-        WebPanel(response.jsonObject)
+    open(R.string.web_access, { Json.decodeFromJsonElement<WebStatus>(web(WireWebEdit.List)) }) { response ->
+        WebPanel(response)
     }
 }
 
 @Composable
-private fun Vps.WebPanel(status: JsonObject) {
-    val site = status.string("origin")
-    val online = status.on("online")
+private fun Vps.WebPanel(status: WebStatus) {
+    val site = status.origin
+    val online = status.online
     if (!online) Text(stringResource(R.string.web_access_offline), color = MaterialTheme.colorScheme.error)
     if (site.isEmpty()) {
         var url by remember { mutableStateOf("") }
         SectionCard(stringResource(R.string.web_site), stringResource(R.string.web_setup)) {
-            SelectionContainer { Text(status.string("socket")) }
+            SelectionContainer { Text(status.socket) }
             OutlinedTextField(value = url, onValueChange = { url = it }, enabled = ready,
                 modifier = Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text(stringResource(R.string.web_url)) })
             val address = url.trim().trimEnd('/')
             Action(R.string.web_enable, online && address.startsWith("https://") && address.length > 8) {
                 confirm(R.string.web_enable, R.string.web_enable_note, address) {
-                    change { web("enable") { put("url", address) } }
+                    change { web(WireWebEdit.Enable(site, address)) }
                 }
             }
         }
@@ -87,27 +78,27 @@ private fun Vps.WebPanel(status: JsonObject) {
         if (online) ScanCode(R.string.web_scan, R.string.web_rescan) { webRequest(site, it) }
         Action(R.string.web_disable) {
             confirm(R.string.web_disable, R.string.web_disable_note, site) {
-                change { web("disable", site) }
+                change { web(WireWebEdit.Disable(site)) }
             }
         }
     }
 
-    val sessions = status.rows("sessions")
+    val sessions = status.sessions
     if (sessions.isEmpty()) Text(stringResource(R.string.web_none))
     sessions.forEach { entry ->
-        val session = entry.string("id")
-        val rights = entry.obj("rights")
-        val scope = webRights.filter { rights.on(it.first) }.map { stringResource(it.second) }
+        val session = entry.id
+        val rights = entry.rights
+        val scope = Permission.entries.filter { it.selected(rights) }.map { stringResource(it.label) }
         val expires = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
-            .format(Date(entry.number("expires") * 1000L))
+            .format(Date(entry.expires.toLong() * 1000L))
         val title = stringResource(R.string.web_session, session.take(8))
         SectionCard(title, stringResource(R.string.web_expiry, expires)) {
-            Text(entry.string("label"))
-            Text(stringResource(R.string.web_range, rights.getValue("assistants").jsonArray.size))
+            Text(entry.label)
+            Text(stringResource(R.string.web_range, rights.assistants.size))
             if (scope.isNotEmpty()) Text(scope.joinToString("、"))
             Action(R.string.web_revoke) {
                 confirm(R.string.web_revoke, R.string.web_revoke_note, title) {
-                    change { web("revoke", site) { put("id", session) } }
+                    change { web(WireWebEdit.Revoke(site, session)) }
                 }
             }
         }
@@ -183,53 +174,50 @@ internal fun Vps.ScanCode(label: Int, invalid: Int, scanned: (String) -> Unit) {
 
 private fun Vps.webRequest(site: String, value: String) {
     open(R.string.web_scan, {
-        val request = web("scan", site) { put("code", value) }
-        val contacts = people(true)
-        buildJsonObject { put("request", request); put("contacts", contacts) }
-    }) { result ->
-        val request = result.jsonObject.obj("request")
-        val check = request.string("check")
-        val contacts = result.jsonObject.rows("contacts")
+        val request = Json.decodeFromJsonElement<ScannedLogin>(web(WireWebEdit.Scan(site, value)))
+        request to people(true)
+    }) { (request, contacts) ->
+        val check = request.check
         val chosen = remember(check) { mutableStateListOf<String>() }
-        val grants = remember(check) { mutableStateListOf<String>() }
+        val grants = remember(check) { mutableStateListOf<Permission>() }
         SectionCard(site, stringResource(R.string.web_verify, check)) {
-            Text(request.string("label"))
-            Action(R.string.web_reject) { change(up = true) { web("reject", site) { put("code", value) } } }
+            Text(request.label)
+            Action(R.string.web_reject) { change(up = true) { web(WireWebEdit.Reject(site, value)) } }
         }
         SectionCard(stringResource(R.string.web_pick), stringResource(R.string.web_private)) {
             if (contacts.isEmpty()) Text(stringResource(R.string.web_empty))
             contacts.forEach { contact ->
-                val assistant = contact.obj("target").string("assistant")
+                val assistant = contact.target.assistant
                 Row {
                     Checkbox(assistant in chosen, { on ->
                         if (on) chosen.add(assistant) else chosen.remove(assistant)
                     }, enabled = ready)
-                    Text(contact.string("name"), Modifier.padding(top = 12.dp))
+                    Text(contact.name, Modifier.padding(top = 12.dp))
                 }
             }
         }
         SectionCard(stringResource(R.string.web_permissions), stringResource(R.string.web_cost)) {
-            webRights.forEach { (key, label) ->
+            Permission.entries.forEach { key ->
                 Row {
                     Checkbox(key in grants, { on ->
                         if (on) grants.add(key) else grants.remove(key)
-                        if (key == "files" && !on) grants.remove("write")
-                    }, enabled = ready && (key != "write" || "files" in grants))
-                    Text(stringResource(label), Modifier.padding(top = 12.dp))
+                        if (key == Permission.Files && !on) grants.remove(Permission.Write)
+                    }, enabled = ready && (key != Permission.Write || Permission.Files in grants))
+                    Text(stringResource(key.label), Modifier.padding(top = 12.dp))
                 }
             }
-            val selected = contacts.filter { it.obj("target").string("assistant") in chosen }
+            val selected = contacts.filter { it.target.assistant in chosen }
             Action(R.string.web_approve, selected.isNotEmpty()) {
-                val scope = buildJsonObject {
-                    putJsonArray("assistants") {
-                        selected.forEach { add(it.obj("target").string("assistant")) }
-                    }
-                    webRights.forEach { (key, _) -> put(key, key in grants) }
-                }
-                val names = selected.joinToString("、") { it.string("name") }
+                val scope = DeskRights(
+                    assistants = selected.map { it.target.assistant },
+                    send = Permission.Send in grants, stop = Permission.Stop in grants, write = Permission.Write in grants,
+                    review = Permission.Review in grants, files = Permission.Files in grants,
+                    tasks = Permission.Tasks in grants, groups = Permission.Groups in grants,
+                )
+                val names = selected.joinToString("、") { it.name }
                 confirm(R.string.web_approve, R.string.web_approve_note, "$site\n$check\n$names") {
                     change(up = true) {
-                        web("approve", site) { put("code", value); put("rights", scope) }
+                        web(WireWebEdit.Approve(site, value, scope))
                     }
                 }
             }

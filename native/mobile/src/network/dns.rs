@@ -5,7 +5,7 @@ use dalapp_resident::{
     Dispatch::{self, NotSent},
     HttpRequest,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
@@ -29,10 +29,6 @@ pub(crate) fn lan(ip: IpAddr) -> bool {
 pub(crate) fn browser_address(ip: IpAddr, private: bool) -> bool {
     let ip = ip.to_canonical();
     public(ip) || private && (lan(ip) || ip.is_loopback())
-}
-
-pub(super) fn pinned(host: &str, addresses: &[IpAddr], timeout: Option<u32>) -> String {
-    json!({"mode":"direct","host":host,"addresses":addresses,"timeoutMs":timeout}).to_string()
 }
 
 fn name(input: &str) -> Result<String, Dispatch> {
@@ -135,14 +131,15 @@ pub(super) fn resolve(
         const MAX: usize = 32768;
         let host = name(host)?;
         let resolver = "dns.alidns.com";
-        let route = pinned(
-            resolver,
-            &[
+        let route = super::TransportRoute::Direct {
+            host: Some(resolver.into()),
+            addresses: Some(vec![
                 IpAddr::from([223, 5, 5, 5]),
                 IpAddr::from([0x2400u16, 0x3200, 0, 0, 0, 0, 0, 1]),
-            ],
-            Some(4000),
-        );
+            ]),
+            timeout_ms: Some(4000),
+        }
+        .encode()?;
         for kind in [1, 28] {
             let url = format!("https://{resolver}/resolve?name={host}&type={kind}");
             let (status, meta, body) = network
@@ -160,7 +157,7 @@ pub(super) fn resolve(
                     (network, epoch),
                 )
                 .map_err(|_| NotSent)?;
-            if status != 200 || meta["mime"] != "application/json" {
+            if status != 200 || meta.mime.as_deref() != Some("application/json") {
                 return Err(NotSent);
             }
             let mut bytes = Vec::new();

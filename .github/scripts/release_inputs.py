@@ -15,28 +15,30 @@ SHA = ENV["GITHUB_SHA"]
 ROOT = Path(ENV["RUNNER_TEMP"]) / "release-inputs"
 # Only these changes have narrower ownership. Unknown inputs invalidate all tasks.
 JOBS = {"linux": "linux-host", "windows": "windows-candidate", "jni": "native-offline",
-        "candidate": "android-isolated", "upgrade": "android-upgrade"}
-APKS = {"candidate", "upgrade"}
+        "android": "android-package"}
 # These checks run against the selected packages on each push. Linux service
-# checks, by contrast, produce the recovery sample consumed by both APKs.
+# checks, by contrast, produce the recovery sample used for Android and Windows.
 POST_BUILD_CHECKS = {
-    "native/distribution/verify_phone_upgrade.py", "native/windows/verify_joint.py",
+    "native/distribution/verify_phone_management.py", "native/windows/verify_joint.py",
     "native/windows/verify_window.ps1", "tools/cutover/android_pair.py",
-    "tools/cutover/legacy_inventory.py", "tools/cutover/recovery_faults.py",
+    "tools/cutover/recovery_faults.py",
 }
 LINUX_CHECKS = {f"native/distribution/{name}" for name in (
     "verify_browser.py", "verify_live.py", "verify_web.py", "Scan.java",
-    "verify_user_unit.py", "test_distribution.py", "test_relay.py", "rehearsal.py",
+    "verify_user_unit.py", "test_distribution.py",
 )}
 
 
 def native_inputs():
-    # Keep unknown native files, the embedded manager, build recipes and SDK
+    # Keep unknown native files, the shared UI, build recipes and SDK
     # pins. The desktop shell and Android UI do not enter the Rust libraries.
     return [
-        "native", ":!native/mobile/product", ":!native/mobile/EVIDENCE.md", ":!native/windows",
+        "native", ":!native/mobile/product/design", ":!native/mobile/product/src/chat",
+        ":!native/mobile/product/src/data", ":!native/mobile/product/src/test",
+        ":!native/mobile/product/src/providers", ":!native/mobile/product/src/main/kotlin",
+        ":!native/mobile/product/src/main/res", ":!native/mobile/EVIDENCE.md", ":!native/windows",
         ".cargo", ".gitattributes", "rust-toolchain*", "gradle/android-targets.json",
-        "app/src/main/assets/china-rules", ".github/scripts/native-artifact.py",
+        "contracts", "web", ".github/scripts/native-artifact.py",
         ".github/workflows/verify.yml", ".github/workflows/linux-host.yml",
         ".github/workflows/release.yml", ".github/scripts/release_inputs.py",
         *(f":!{path}" for path in sorted(LINUX_CHECKS | POST_BUILD_CHECKS)),
@@ -58,9 +60,10 @@ def eligible(delta):
             keep.discard("linux")
         elif path.startswith("native/windows/"):
             keep.discard("windows")
-        elif path.startswith(("native/mobile/product/", "feature/", "app/src/main/kotlin/",
-                              "app/src/main/res/", "core/designsystem/src/")):
-            keep -= APKS
+        elif path.startswith("native/mobile/product/src/main/assets/china-rules/"):
+            return set()
+        elif path.startswith("native/mobile/product/"):
+            keep.discard("android")
         else:
             return set()
     return keep
@@ -137,7 +140,7 @@ def build_record(jobs):
         if job["result"] == "success":
             groups[key] = {"origin": SHA, "run": ENV["GITHUB_RUN_ID"],
                            "created": datetime.now(timezone.utc).isoformat()}
-            if key in APKS:
+            if key == "android":
                 groups[key]["report"] = json.loads(job["outputs"]["report"])
             elif key == "linux":
                 groups[key]["manifest"] = job["outputs"]["manifest"]
@@ -168,7 +171,7 @@ def restore():
         return {}
     files = {"linux": {"linux": "dalapp-host-linux", "exchange": "linux-synthetic-backup"},
              "windows": {"windows": "dalapp-windows-candidate"}, "jni": {"jni": "android-jni"},
-             "candidate": {"candidate": "android-candidate"}, "upgrade": {"upgrade": "android-upgrade"}}
+             "android": {"android": "android-package"}}
     for run, allowed, artifacts, record in sources():
         base = run["head_sha"]
         # Forwarding an unchanged input must not renew its eligibility indefinitely.
@@ -178,7 +181,7 @@ def restore():
                  and all(f"{prefix}-{base}" in artifacts for prefix in files[key].values())}
         # Never mix phone receipts with a regenerated Linux sample or untested JNI.
         if not {"linux", "jni"} <= ready:
-            ready -= APKS
+            ready.discard("android")
         if not ready:
             continue
         plan = {}
@@ -197,10 +200,10 @@ def restore():
             if (sample["commit"] != plan["linux"]["origin"] or sample["manifest"] != plan["linux"]["manifest"]
                     or archive != sample["receipt"]["archive_sha256"]):
                 raise ValueError("Mismatched Linux recovery fixture")
-            for key in APKS & ready:
-                report = plan[key]["report"]
-                apk, = (ROOT / key).rglob("*.apk")
-                expected = report["upgrade_apk"] if key == "upgrade" else report["apk"]["sha256"]
+            if "android" in ready:
+                report = plan["android"]["report"]
+                apk, = (ROOT / "android").rglob("*.apk")
+                expected = report["apk"]["sha256"]
                 if (hashlib.sha256(apk.read_bytes()).hexdigest() != expected
                         or report["archive_sha256"] != archive or report["frontend"] != sample["frontend"]):
                     raise ValueError("Mismatched phone build receipt")

@@ -47,6 +47,7 @@ import com.henry.dalapp.speech.PlaybackState
 import com.henry.dalapp.speech.RecordingPhase
 import com.henry.dalapp.speech.RecordingState
 import com.henry.dalapp.speech.SpeechError
+import com.henry.dalapp.feature.settings.settingsMessage
 import com.henry.dalapp.ui.components.DalappIconButton
 import kotlin.math.roundToLong
 import androidx.activity.compose.BackHandler
@@ -57,12 +58,13 @@ import com.henry.dalapp.speech.LocalAudio
 import com.henry.dalapp.speech.PhoneAudio
 import com.henry.dalapp.speech.SpeechDelivery
 import com.henry.dalapp.storage.PrivateTurn
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import com.henry.dalapp.contract.resident.WireAudience
+import com.henry.dalapp.contract.resident.WireGroupPost
 
-internal fun GroupEvent.spokenLine() = AgentMessage(id.toString(), MessageRole.ASSISTANT, text)
-internal fun GroupEvent.speechDelivery(room: Long) = delivery?.let {
-    SpeechDelivery(it, buildJsonObject { put("group", room) })
+
+internal fun WireGroupPost.spokenLine() = AgentMessage(id.toString(), MessageRole.ASSISTANT, body)
+internal fun WireGroupPost.speechDelivery(room: Long) = released_run?.let {
+    SpeechDelivery(it, WireAudience.Group(room))
 }
 internal fun PrivateTurn.speechDelivery() = audience?.let { SpeechDelivery(checkNotNull(version), it) }
 
@@ -285,16 +287,11 @@ private fun SpeechLevelMeter(level: Float) {
 }
 
 private fun SpeechError?.chatMessage(fallback: Int): Int = when (this) {
-    SpeechError.WRONG_VOICE -> R.string.chat_read_voice_channel
-    SpeechError.NOT_CONFIGURED -> R.string.speech_settings_error_config
-    SpeechError.INVALID_ENDPOINT -> R.string.chat_speech_error_endpoint
-    SpeechError.INVALID_CREDENTIALS -> R.string.chat_speech_error_credentials
-    SpeechError.NETWORK -> R.string.chat_speech_error_network
-    SpeechError.AUDIO_FOCUS -> R.string.chat_speech_error_audio_focus
     SpeechError.PERMISSION_DENIED -> R.string.chat_speech_error_mic_permission
     SpeechError.MICROPHONE_UNAVAILABLE -> R.string.chat_speech_error_mic_unavailable
     SpeechError.NO_AUDIO -> if (fallback == R.string.chat_speech_recording_error) R.string.chat_speech_error_no_recording else fallback
-    else -> fallback
+    null, SpeechError.PLAYBACK -> fallback
+    else -> settingsMessage()
 }
 
 @Composable

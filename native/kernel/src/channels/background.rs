@@ -10,7 +10,7 @@ pub(crate) fn input_key(request: &str) -> String {
     format!("{INPUT_PREFIX}{request}")
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(serde::Serialize, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkSubmission {
     pub id: i64,
@@ -22,7 +22,7 @@ pub struct WorkSubmission {
     pub compaction: crate::chat::CompactionChoice,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(serde::Serialize, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkCompression {
     pub id: i64,
@@ -45,6 +45,12 @@ pub struct WorkHead {
     pub approval: bool,
     pub handoff: Option<i64>,
     pub issuer: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkListing {
+    pub items: Vec<WorkHead>,
+    pub more: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -503,7 +509,7 @@ impl Home {
         target: &Target,
         before: Option<i64>,
         limit: usize,
-    ) -> Result<Vec<WorkHead>> {
+    ) -> Result<WorkListing> {
         let state = self.state()?;
         let db = &state.db;
         Grant::owner(db, key)?;
@@ -511,13 +517,16 @@ impl Home {
         if !(1..=100).contains(&limit) {
             return Err(Error::Invalid);
         }
-        list(
+        let mut items = list(
             db,
             &target.assistant,
             before.unwrap_or(i64::MAX),
-            limit,
+            limit + 1,
             true,
-        )
+        )?;
+        let more = (items.len() > limit).then(|| items[limit - 1].run);
+        items.truncate(limit);
+        Ok(WorkListing { items, more })
     }
 
     pub fn work_page(
@@ -654,19 +663,26 @@ impl Home {
         key: &Credential,
         target: &Target,
         request: &str,
-    ) -> Result<(Phase, Option<String>, bool)> {
+    ) -> Result<Option<(i64, CommissionView)>> {
         let state = self.state()?;
         Grant::owner(&state.db, key)?;
         self.check_target(&state.db, target)?;
-        let id = commissioned(&state.db, &target.assistant, request)?
-            .ok_or(Error::Missing)?
-            .0;
+        let Some((id, _, _)) = commissioned(&state.db, &target.assistant, request)? else {
+            return Ok(None);
+        };
         let (phase, answer): (Phase, Option<String>) = state.db.query_row(
             "SELECT r.phase,c.answer FROM runs r JOIN ch_runs c ON c.run=r.id WHERE r.id=?",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok((phase, answer, phase.occupies_slot()))
+        Ok(Some((
+            id,
+            CommissionView {
+                phase,
+                answer,
+                active: phase.occupies_slot(),
+            },
+        )))
     }
 
     pub fn commission_receipt(

@@ -4,6 +4,7 @@ mod text;
 use super::{Message, ToolCall, ToolResult, ToolSpec, Tools};
 use crate::{Credential, Error, Grant, Home, Result, Target};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
 use serde_json::{Value, json};
 use text::*;
 
@@ -13,14 +14,34 @@ const DELIVER: &str = "deliver_response";
 pub(super) const REMINDER: &str = DELIVERY_FINAL_STEP;
 pub(super) const INVALID_BODY: &str = "reply_body_required";
 
-fn current(db: &Connection) -> Result<Value> {
-    Ok(db.query_row("SELECT revision,enabled,requirements FROM chat_delivery ORDER BY revision DESC LIMIT 1",[],|r|
-        Ok(json!({"revision":r.get::<_,i64>(0)?,"enabled":r.get::<_,bool>(1)?,"workRequirements":r.get::<_,Option<String>>(2)?,"defaults":DEFAULT})))
-        .optional()?.unwrap_or_else(||json!({"revision":0,"enabled":false,"workRequirements":null,"defaults":DEFAULT})))
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplySettings {
+    pub revision: i64,
+    pub enabled: bool,
+    pub work_requirements: Option<String>,
+    pub defaults: String,
+}
+
+fn current(db: &Connection) -> Result<ReplySettings> {
+    let (revision, enabled, work_requirements) = db
+        .query_row(
+            "SELECT revision,enabled,requirements FROM chat_delivery ORDER BY revision DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((0, false, None));
+    Ok(ReplySettings {
+        revision,
+        enabled,
+        work_requirements,
+        defaults: DEFAULT.into(),
+    })
 }
 
 impl Home {
-    pub fn reply_settings(&self, owner: &Credential) -> Result<Value> {
+    pub fn reply_settings(&self, owner: &Credential) -> Result<ReplySettings> {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
         current(&state.db)
@@ -31,7 +52,7 @@ impl Home {
         revision: i64,
         enabled: bool,
         requirements: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<ReplySettings> {
         if requirements.is_some_and(|v| v.len() > 64 * 1024 || v.contains('\0')) {
             return Err(Error::Invalid);
         }
@@ -39,11 +60,11 @@ impl Home {
         let tx = state.db.transaction()?;
         Grant::owner(&tx, owner)?;
         let prior = current(&tx)?;
-        if prior["revision"] != revision {
+        if prior.revision != revision {
             return Err(Error::Stale);
         }
         let rules = requirements.filter(|s| *s != DEFAULT);
-        if prior["enabled"] == enabled && prior["workRequirements"] == json!(rules) {
+        if prior.enabled == enabled && prior.work_requirements.as_deref() == rules {
             return Ok(prior);
         }
         tx.execute(

@@ -1,93 +1,150 @@
 use super::super::peers;
 use super::*;
+use dalapp_resident::{
+    ContactRow, Intent,
+    desktop_link::{JobCall, JobKey, SshEndpoint},
+    management::FamilyJobCall,
+};
+
+#[derive(Serialize)]
+struct JobFrame<'a> {
+    home: &'a str,
+    secret: &'a str,
+    generation: &'a str,
+    #[serde(flatten)]
+    call: JobCall,
+}
+
+fn value(body: impl Serialize) -> Result<Value> {
+    serde_json::to_value(body).map_err(|_| Error::Content)
+}
 
 pub(super) fn manage(
     s: &mut Settings<'_, '_, '_>,
     device: &mut Device,
-    req: &Value,
+    generation: &str,
+    input: PcJob,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Value> {
-    let generation = &req["seen"]["generation"];
-    let data = &req["data"];
-    let call = |s: &mut Settings<'_, '_, '_>, device: &mut Device, method: &str, data: Value| {
-        let frame = json!({"method":method,"home":device.grant.home,"secret":device.grant.secret,"generation":generation,"data":data});
+    let call = |s: &mut Settings<'_, '_, '_>, device: &mut Device, call: JobCall| {
+        let frame = value(JobFrame {
+            home: &device.grant.home,
+            secret: &device.grant.secret,
+            generation,
+            call,
+        })?;
         device.route(s, &frame, cancel)
     };
-    let op = field(data, "op")?;
-    if op == "list" {
-        return call(s, device, "job_links", Value::Null);
-    }
-    let id = if op == "remove" {
-        let id = field(data, "id")?;
-        if !hex(id, 32) {
-            return Err(Error::Invalid);
+    let source = match &input {
+        PcJob::List => return call(s, device, JobCall::JobLinks(())),
+        PcJob::Contacts { source } | PcJob::Remove { source, .. } | PcJob::Link { source, .. } => {
+            source
         }
-        id.to_owned()
-    } else {
-        peers::id()?
     };
-    let account = s
-        .accounts
-        .get(field(data, "account")?)
-        .filter(|v| v.verified(&v.id()) && data["pin"] == v.pin)
-        .cloned()
-        .ok_or(Error::Denied)?;
+    let account = s.account(&source.account, &source.pin)?.clone();
     let home = &account.management.as_ref().ok_or(Error::Denied)?.home;
+    if *home != source.server {
+        return Err(Error::Stale);
+    }
     if !hex(home, 32) {
         return Err(Error::Denied);
     }
-    let manager = |s: &Settings<'_, '_, '_>, method: &str, body: Value| {
+    let manager = |s: &mut Settings<'_, '_, '_>, method: Method, body: Value| {
         relay::manager(s, &account, method, body, cancel)
     };
-    if op == "contacts" {
+    let family = |s: &mut Settings<'_, '_, '_>, body: FamilyJobCall<'_>| {
+        manager(s, Method::Family, value(body)?)
+    };
+    if matches!(input, PcJob::Contacts { .. }) {
+        const PAGE: usize = 40;
         let mut people = Vec::new();
         let mut after = String::new();
         loop {
-            let (reply, _) = manager(
-                s,
-                "request",
-                json!({"action":"contacts","after":after,"limit":40}),
-            )?;
+            let contacts = Intent::Contacts {
+                after: Some(after),
+                limit: PAGE,
+            };
+            let (mut reply, _) = manager(s, Method::Request, value(contacts)?)?;
             if reply["status"] != "ok" {
                 return Ok(reply);
             }
-            let batch = reply["value"].as_array().ok_or(Error::Content)?;
-            people.extend(batch.iter().cloned());
-            if batch.len() < 40 {
-                break;
-            }
-            after = field(&batch[39]["target"], "assistant")?.into();
+            let batch: Vec<ContactRow> =
+                serde_json::from_value(reply["value"].take()).map_err(|_| Error::Content)?;
+            let next = batch
+                .get(PAGE - 1)
+                .map(|row| row.contact.target.assistant.clone());
+            people.extend(batch);
+            let Some(next) = next else { break };
+            after = next;
         }
-        return Ok(ok(Value::Array(people)));
+        return Ok(ok(value(people)?));
     }
-    if op == "remove" {
-        if data["server"] != *home {
-            return Err(Error::Stale);
+    if let PcJob::Remove { id, .. } = input {
+        if !hex(&id, 32) {
+            return Err(Error::Invalid);
         }
-        let (reply, _) = manager(s, "family", json!({"op":"remove","id":id}))?;
+        let (reply, _) = family(s, FamilyJobCall::Remove { id: &id })?;
         if reply["status"] != "ok" {
             return Ok(reply);
         }
-        return call(s, device, "job_remove", json!({"id":id}));
+        return call(s, device, JobCall::JobRemove { id });
     }
-    if op != "link" || data["target"]["home"] != *home {
+    let PcJob::Link {
+        name,
+        sender,
+        target,
+        title,
+        ..
+    } = input
+    else {
+        return Err(Error::Invalid);
+    };
+    if target.home != *home {
         return Err(Error::Invalid);
     }
-    let proof = call(s, device, "job_key", json!({"id":id}))?;
+    if !account.member_login() {
+        return Ok(fail("MEMBER_LOGIN_REQUIRED"));
+    }
+    let id = peers::id()?;
+    let mut proof = call(s, device, JobCall::JobKey { id: id.clone() })?;
     if proof["status"] != "ok" {
         return Ok(proof);
     }
-    let guest = json!({"op":"link","target":data["target"],"name":data["name"],"key":proof["value"]["key"],"send":false,"id":id});
-    let (reply, server_key) = manager(s, "family", guest)?;
+    let proof: JobKey =
+        serde_json::from_value(proof["value"].take()).map_err(|_| Error::Content)?;
+    if proof.id != id {
+        return Err(Error::Stale);
+    }
+    let guest = FamilyJobCall::Link {
+        id: &id,
+        target,
+        name,
+        key: proof.key,
+        send: false,
+    };
+    let (reply, server_key) = family(s, guest)?;
     if reply["status"] != "ok" {
         return Ok(reply);
     }
-    let endpoint = json!({"host":account.host.trim_matches(['[',']']),"port":account.port,"user":account.user,
-        "server":home,"key":server_key});
-    let input = json!({"id":id,"sender":data["sender"],"title":data["title"],"endpoint":endpoint});
-    let result = call(s, device, "job_add", input)?;
+    let endpoint = SshEndpoint {
+        host: account.host.trim_matches(['[', ']']).into(),
+        port: account.port,
+        user: account.user.clone(),
+        server: home.clone(),
+        key: server_key,
+    };
+    let result = call(
+        s,
+        device,
+        JobCall::JobAdd {
+            id: id.clone(),
+            sender,
+            title,
+            endpoint,
+        },
+    )?;
     if result["status"] != "ok" {
-        let (undo, _) = manager(s, "family", json!({"op":"remove","id":id}))?;
+        let (undo, _) = family(s, FamilyJobCall::Remove { id: &id })?;
         if undo["status"] != "ok" {
             return Ok(undo);
         }

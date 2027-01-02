@@ -1,4 +1,5 @@
 //! Read the visible turn without loading its question, tool payloads or receipts.
+use super::compact::SummaryRejection;
 use crate::{Credential, Error, Grant, Home, Phase, Result, Target};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
@@ -21,12 +22,12 @@ pub struct TurnProgress {
 }
 
 #[derive(Serialize)]
-struct Failure {
+pub struct Failure {
     model: String,
     summary: bool,
     status: Option<u16>,
     error: Option<String>,
-    rejection: Option<String>,
+    rejection: Option<SummaryRejection>,
 }
 
 impl Home {

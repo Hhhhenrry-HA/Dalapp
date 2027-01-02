@@ -3,11 +3,17 @@
 mod jobs;
 mod relay;
 mod transport;
-use super::{Settings, field, load_bytes, local, save, vps};
+use super::{
+    Settings, field, load_bytes, local,
+    owner::{HostCall, HostPanel},
+    protocol::{DeviceRoute, PcAction, PcJob, PcRelay},
+    save, vps,
+};
 use dalapp_kernel::{Error, Result};
 use dalapp_resident::{
-    Intent,
-    desktop_link::{self as protocol, Address, hex},
+    desktop_link::{self as protocol, Address, client::Delivery, hex},
+    generated::web,
+    management::Method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,11 +41,15 @@ fn store(s: &mut Settings<'_, '_, '_>, devices: &Devices) -> Result<()> {
     local(s.handle, s.home, |_| save(s.env, s.vault, &slot, devices))
 }
 impl Device {
-    fn public(&self) -> Value {
-        json!({"windows":true,"id":self.grant.home,"pin":self.address.pin})
+    fn public(&self) -> super::reply::ComputerRow {
+        super::reply::ComputerRow {
+            id: self.grant.home.clone(),
+            pin: self.address.pin.clone(),
+            windows: true,
+        }
     }
-    pub(super) fn permission(&self, req: &Value) -> Option<Value> {
-        if req["lan"] == true {
+    pub(super) fn permission(&self, lan: bool) -> Option<Value> {
+        if lan {
             return None;
         }
         Some(json!({"status":"permission","host":self.address.addresses.first()?}))
@@ -55,32 +65,41 @@ impl Device {
         frame: &Value,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Value> {
+        self.deliver(s, frame, cancel, false)?.response()
+    }
+    pub(super) fn deliver(
+        &mut self,
+        s: &mut Settings<'_, '_, '_>,
+        frame: &Value,
+        cancel: &dyn Fn() -> bool,
+        persist_with_receipt: bool,
+    ) -> Result<Delivery> {
         let old = self.address.addresses.clone();
         let mut body = frame.clone();
         body["phone"] = json!(s.home);
-        let mut response = transport::exchange(self, &body, cancel)?;
-        // PC_OFFLINE is returned only before any request byte is written.
-        if response["code"] == "PC_OFFLINE" && self.relay.is_some() {
-            response = relay::through(s, self, &body, cancel)?;
+        let mut delivery = transport::deliver(self, &body, cancel)?;
+        if matches!(&delivery, Delivery::Before(v) if v["code"] == "PC_OFFLINE") && self.relay.is_some() {
+            delivery = relay::through(s, self, &body, cancel)?;
         }
-        if frame["method"] == "inspect" && response["status"] == "ok" {
-            response["value"]["relay_saved"] = json!(self.relay.is_some());
+        if let Delivery::Attempted(Ok(reply)) = &delivery {
+            // Binding saves this same device together with its matched ledger
+            // entry. An IP cache update must not discard the received result.
+            if !persist_with_receipt && reply["status"] == "ok" && old != self.address.addresses && self.persist(s).is_err() {
+                return Ok(Delivery::Attempted(Err(Error::Unconfirmed)));
+            }
         }
-        if response["status"] == "ok" && old != self.address.addresses {
-            self.persist(s).map_err(|_| Error::Unconfirmed)?;
-        }
-        Ok(response)
+        Ok(delivery)
     }
 }
-pub(super) fn list(s: &mut Settings<'_, '_, '_>) -> Result<Vec<Value>> {
+pub(super) fn list(s: &mut Settings<'_, '_, '_>) -> Result<Vec<super::reply::ComputerRow>> {
     Ok(load(s)?.values().map(Device::public).collect())
 }
-pub(super) fn selected(s: &mut Settings<'_, '_, '_>, req: &Value) -> Result<Device> {
+pub(super) fn selected(s: &mut Settings<'_, '_, '_>, route: &DeviceRoute) -> Result<Device> {
     load(s)?
-        .remove(field(req, "account")?)
+        .remove(&route.account)
         .filter(|pc| {
-            req["pin"] == pc.address.pin
-                && req["account"] == pc.grant.home
+            route.pin.as_ref() == Some(&pc.address.pin)
+                && route.account == pc.grant.home
                 && pc.grant.home == pc.address.home
                 && pc.address.valid()
         })
@@ -92,23 +111,69 @@ fn ok(value: Value) -> Value {
 fn fail(code: &str) -> Value {
     json!({"status":"error","code":code})
 }
-fn scan(data: &Value) -> Result<(Address, String)> {
-    let text = field(data, "qr")?
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PcMethod {
+    Inspect,
+    Pair,
+    Review,
+    RelayKey,
+    RelaySet,
+    RelayOff,
+}
+
+#[derive(Serialize)]
+struct PcFrame<'a, M, T> {
+    method: M,
+    home: &'a str,
+    secret: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<T>,
+}
+
+fn frame<T: Serialize>(
+    device: &Device,
+    method: impl Serialize,
+    phone: Option<&str>,
+    generation: Option<Option<&str>>,
+    data: Option<T>,
+) -> Result<Value> {
+    serde_json::to_value(PcFrame {
+        method,
+        home: &device.grant.home,
+        secret: &device.grant.secret,
+        phone,
+        generation,
+        data,
+    })
+    .map_err(|_| Error::Content)
+}
+
+fn scan(qr: &str) -> Result<(Address, String)> {
+    let text = qr
         .strip_prefix(protocol::QR)
         .filter(|s| s.len() <= 1024)
         .ok_or(Error::Invalid)?;
-    let mut input: Value = serde_json::from_str(text).map_err(|_| Error::Invalid)?;
-    let address: Address =
-        serde_json::from_value(input["address"].take()).map_err(|_| Error::Invalid)?;
-    let code = field(&input, "code")?;
-    if !address.valid() || !hex(code, 64) {
+    let protocol::PairInvitation { address, code } =
+        serde_json::from_str(text).map_err(|_| Error::Invalid)?;
+    if !address.valid() || !hex(&code, 64) {
         return Err(Error::Invalid);
     }
-    Ok((address, code.into()))
+    Ok((address, code))
 }
 
-fn pair(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn() -> bool) -> Result<Value> {
-    let Ok((address, code)) = scan(&req["data"]) else {
+fn pair(
+    s: &mut Settings<'_, '_, '_>,
+    qr: &str,
+    preview: bool,
+    lan: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Value> {
+    let Ok((address, code)) = scan(qr) else {
         return Ok(fail("PC_QR"));
     };
     if address.home == s.home {
@@ -121,8 +186,11 @@ fn pair(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn() -> bool) ->
     {
         return Ok(fail("PC_IDENTITY"));
     }
-    if req["method"] == "pc_preview" {
-        return Ok(ok(json!({"check":&code[..8],"home":address.home})));
+    if preview {
+        return Ok(ok(json!(super::reply::PairingCheck {
+            check: code[..8].into(),
+            home: address.home,
+        })));
     }
     let saved = existing.is_some();
     let mut device = Device {
@@ -133,33 +201,36 @@ fn pair(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn() -> bool) ->
         },
         address,
     };
-    if let Some(permission) = device.permission(req) {
+    if let Some(permission) = device.permission(lan) {
         return Ok(permission);
     }
     if !saved {
         device.persist(s)?;
     }
-    let mut frame =
-        json!({"method":"inspect","home":device.grant.home,"secret":device.grant.secret});
     if saved {
-        let check = device.route(s, &frame, cancel)?;
+        let request = frame(&device, PcMethod::Inspect, None, None, None::<()>)?;
+        let check = device.route(s, &request, cancel)?;
         if check["status"] == "ok" {
-            return Ok(ok(device.public()));
+            return Ok(ok(json!(device.public())));
         }
         if check["code"] != "AUTH" {
             return Ok(check);
         }
     }
-    frame["method"] = json!("pair");
-    frame["data"] = json!({"code":code});
-    let result = match device.route(s, &frame, cancel) {
+    let request = frame(
+        &device,
+        PcMethod::Pair,
+        None,
+        None,
+        Some(protocol::PairCode { code }),
+    )?;
+    let result = match device.route(s, &request, cancel) {
         Err(Error::Unconfirmed) => {
-            frame["method"] = json!("inspect");
-            frame["data"] = Value::Null;
+            let request = frame(&device, PcMethod::Inspect, None, None, Some(()))?;
             // Once a registration might have reached the host, a network
             // failure during inspection is not proof that it was refused.
-            return match device.route(s, &frame, cancel) {
-                Ok(check) if check["status"] == "ok" => Ok(ok(device.public())),
+            return match device.route(s, &request, cancel) {
+                Ok(check) if check["status"] == "ok" => Ok(ok(json!(device.public()))),
                 Ok(check) if check["code"] == "AUTH" => Ok(fail("PC_EXPIRED")),
                 Ok(check) => Ok(check),
                 Err(Error::Unconfirmed) => Ok(fail("PC_OFFLINE")),
@@ -169,7 +240,7 @@ fn pair(s: &mut Settings<'_, '_, '_>, req: &Value, cancel: &dyn Fn() -> bool) ->
         other => other?,
     };
     if result["status"] == "ok" {
-        return Ok(ok(device.public()));
+        return Ok(ok(json!(device.public())));
     }
     // A definite refusal did not install the key. Keep an uncertain entry
     // visible so reopening it inspects the same key rather than re-enrolling.
@@ -191,60 +262,120 @@ fn forget(s: &mut Settings<'_, '_, '_>, device: &Device) -> Result<()> {
     devices.remove(&device.grant.home).ok_or(Error::Stale)?;
     store(s, &devices)
 }
+pub(super) enum Operation {
+    Control(PcAction),
+    Host(HostCall),
+}
+
 pub(super) fn request(
     s: &mut Settings<'_, '_, '_>,
-    req: &Value,
+    route: DeviceRoute,
+    lan: bool,
+    op: Operation,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Value> {
-    let method = field(req, "method")?;
-    if matches!(method, "pc_preview" | "pc_pair") {
-        return pair(s, req, cancel);
+    use Operation::*;
+    use PcAction::*;
+    match &op {
+        Control(Preview { qr }) => return pair(s, qr, true, lan, cancel),
+        Control(Pair { qr }) => return pair(s, qr, false, lan, cancel),
+        _ => {}
     }
-    let mut device = selected(s, req)?;
-    if matches!(method, "pc_forget" | "revoke") && device.relay.is_some() {
+    let mut device = selected(s, &route)?;
+    let revoke = matches!(
+        op,
+        Host(HostCall {
+            method: Method::Revoke,
+            ..
+        })
+    );
+    if (matches!(op, Control(Forget)) || revoke) && device.relay.is_some() {
         return Ok(fail("RELAY_IN_USE"));
     }
-    if method == "pc_forget" {
+    if matches!(op, Control(Forget)) {
         forget(s, &device)?;
         return Ok(ok(Value::Null));
     }
-    if let Some(permission) = device.permission(req) {
+    if let Some(permission) = device.permission(lan) {
         return Ok(permission);
     }
-    let seen = &req["seen"];
-    if method != "inspect"
-        && (seen["home"] != device.grant.home
-            || seen["authorized"] != true
-            || !seen["generation"].is_string())
+    let seen = route.seen.unwrap_or_default();
+    let inspect = matches!(
+        op,
+        Host(HostCall {
+            method: Method::Inspect,
+            ..
+        })
+    );
+    if !inspect && (seen.home != device.grant.home || !seen.authorized || seen.generation.is_none())
     {
         return Ok(fail("AUTH"));
     }
-    if method == "pc_relay" {
-        return relay::change(s, &mut device, req, cancel);
-    }
-    if method == "pc_jobs" {
-        return jobs::manage(s, &mut device, req, cancel);
-    }
-    if method == "pc_check" {
-        let frame = json!({"method":"inspect","home":device.grant.home,"secret":device.grant.secret,"phone":s.home});
-        return relay::through(s, &device, &frame, cancel);
-    }
-    let read = match method {
-        "inspect" => true,
-        "request" => serde_json::from_value::<Intent>(req["data"].clone())
-            .map_err(|_| Error::Invalid)?
-            .phone_read()
-            .ok_or(Error::Denied)?,
-        "review" => matches!(
-            req["data"]["op"].as_str(),
-            Some("approvals" | "review_bytes")
-        ),
-        "configure-service" | "remove-service" | "configure-resource" | "remove-resource"
-        | "revoke" => false,
-        _ => return Err(Error::Denied),
+    let generation = &seen.generation;
+    let (method, data, read, tools) = match op {
+        Control(Relay { input }) => {
+            if seen.relayed != Some(false) {
+                return Ok(fail("RELAYED"));
+            }
+            return relay::change(
+                s,
+                &mut device,
+                generation.as_deref().ok_or(Error::Denied)?,
+                input,
+                cancel,
+            );
+        }
+        Control(Jobs { input }) => {
+            return jobs::manage(
+                s,
+                &mut device,
+                generation.as_deref().ok_or(Error::Denied)?,
+                input,
+                cancel,
+            );
+        }
+        Control(Check) => {
+            let request = frame(&device, PcMethod::Inspect, Some(s.home), None, None::<()>)?;
+            return relay::through(s, &device, &request, cancel)?.response();
+        }
+        Control(input) => {
+            let request = match input {
+                Approvals => web::Request::Approvals(web::Empty {}),
+                Decide { input } => web::Request::Decide(input),
+                Stop { input } => web::Request::Stop(input),
+                _ => return Err(Error::Invalid),
+            };
+            let read = matches!(request, web::Request::Approvals(_));
+            (
+                serde_json::to_value(PcMethod::Review).map_err(|_| Error::Content)?,
+                json!(request),
+                read,
+                None,
+            )
+        }
+        Host(HostCall {
+            method,
+            data,
+            read,
+            tools,
+            ..
+        }) => {
+            if !matches!(method, Method::Inspect | Method::Request | Method::Revoke)
+                && method.setting().is_none()
+            {
+                return Err(Error::Denied);
+            }
+            (json!(method), data, read, tools)
+        }
     };
-    let frame = json!({"method":method,"home":device.grant.home,"secret":device.grant.secret,"generation":seen["generation"],"data":req["data"]});
-    let reply = match device.route(s, &frame, cancel) {
+    let frame = frame(
+        &device,
+        method,
+        None,
+        Some(generation.as_deref()),
+        Some(data),
+    )?;
+    let mut reply = match device.route(s, &frame, cancel) {
         Err(Error::Unconfirmed) if read => match device.route(s, &frame, cancel) {
             Err(Error::Unconfirmed) => return Ok(fail("PC_OFFLINE")),
             other => other?,
@@ -252,8 +383,17 @@ pub(super) fn request(
         Err(Error::Unconfirmed) => return Ok(fail("UNCONFIRMED")),
         other => other?,
     };
-    if reply["status"] == "ok" && method == "revoke" {
-        forget(s, &device)?
+    if reply["status"] == "ok" {
+        if revoke {
+            forget(s, &device)?;
+        } else if inspect {
+            let details =
+                serde_json::from_value(reply["value"].take()).map_err(|_| Error::Content)?;
+            let panel = HostPanel::desktop(details, &device.grant.home, device.relay.is_some())?;
+            reply["value"] = json!(panel);
+        } else if let Some(list) = tools {
+            list.project(&mut reply["value"])?;
+        }
     }
     Ok(reply)
 }

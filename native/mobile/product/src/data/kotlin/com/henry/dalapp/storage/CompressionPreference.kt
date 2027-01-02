@@ -1,18 +1,12 @@
 package com.henry.dalapp.storage
 
 import com.henry.dalapp.agent.ProviderProfile
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import com.henry.dalapp.contract.resident.WireCompactionChoice
 
-// Explicit defaults are part of the Rust command, including automatic compression.
-internal val ResidentJson = Json { encodeDefaults = true }
-
-/** Compression choice returned by the device. Rust validates and binds it to a turn. */
-@Serializable
+/** Compression controls shown by Android. Rust validates and binds the wire choice to a turn. */
 data class CompressionPreference(
-    @SerialName("percent") val autoCompactPercent: Int = DEFAULT_THRESHOLD,
-    @SerialName("record") val compactionPresetId: String? = null,
+    val autoCompactPercent: Int = DEFAULT_THRESHOLD,
+    val compactionPresetId: String? = null,
 ) {
     companion object {
         const val DEFAULT_THRESHOLD = -1
@@ -20,5 +14,9 @@ data class CompressionPreference(
         val thresholds = listOf(DEFAULT_THRESHOLD, 70, 80, 90)
     }
 }
+
+internal fun CompressionPreference.choice() = WireCompactionChoice(autoCompactPercent, compactionPresetId)
+
+internal fun WireCompactionChoice.preference() = CompressionPreference(percent, record)
 
 fun CompressionPreference.selectedCompactionPreset(profiles: List<ProviderProfile>) = profiles.flatMap { it.toPresets() }.singleOrNull { it.id == compactionPresetId }

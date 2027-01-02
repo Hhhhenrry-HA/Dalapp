@@ -2,10 +2,11 @@
 //! enter the home. Startup binds that revision or reports the item unavailable.
 use crate::{commands::Commands, vault::Vault};
 use dalapp_kernel::{
-    Credential, Error, Home, Result, Target,
+    Credential, Error, Home, Result,
     resources::{Item, Kind, ResourceHost, Resources, ServiceEdit},
 };
-use dalapp_resident::{Http, Ports, SavedTool, ToolBinding, ToolConfig, ToolHost};
+pub use dalapp_resident::management::settings::{ResourceSetting, ResourceSpec};
+use dalapp_resident::{Http, Ports, SavedTool, ToolBinding, ToolHost};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, process::Command, sync::Arc, time::Duration};
 
@@ -35,41 +36,6 @@ enum HostResource {
         timeout_ms: u64,
         allow_input: bool,
     },
-}
-
-/// Only the local owner may configure a host binding, with the home stopped.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResourceSetting {
-    pub home: String,
-    pub id: Option<String>,
-    pub revision: Option<i64>,
-    pub kind: Kind,
-    pub name: String,
-    pub owner: Option<Target>,
-    #[serde(default)]
-    pub grant: Vec<Target>,
-    pub spec: ResourceSpec,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ResourceSpec {
-    Command {
-        project: String,
-        program: String,
-        #[serde(default)]
-        args: Vec<String>,
-        #[serde(default)]
-        env: BTreeMap<String, String>,
-        cwd: String,
-        timeout_ms: u64,
-        #[serde(default)]
-        allow_input: bool,
-    },
-    // Forward the common tool vocabulary without a second, lossy schema.
-    #[serde(untagged)]
-    Tool(ToolConfig),
 }
 
 fn task(
@@ -106,39 +72,54 @@ pub fn configure(
     owner: &Credential,
     setting: ResourceSetting,
 ) -> Result<Item> {
+    let item = configure_committed(root, home, owner, setting)?;
+    cleanup_stopped(root, home, owner)?;
+    Ok(item)
+}
+
+pub fn configure_committed(
+    root: &Path,
+    home: &Home,
+    owner: &Credential,
+    setting: ResourceSetting,
+) -> Result<Item> {
     if home.identity(owner)? != setting.home {
         return Err(Error::Denied);
     }
-    save(root, &Resources::new(home, owner, &Inert), setting)
+    save(root, &Resources::new(home, owner, &Inert), setting, |_| {
+        Ok(())
+    })
 }
 
-fn save(root: &Path, res: &Resources<'_>, setting: ResourceSetting) -> Result<Item> {
+pub fn cleanup_stopped(root: &Path, home: &Home, owner: &Credential) -> Result<()> {
+    retain(root, &Resources::new(home, owner, &Inert).service_items()?)
+}
+
+fn save(
+    root: &Path,
+    res: &Resources<'_>,
+    setting: ResourceSetting,
+    staged: impl FnOnce(&Item) -> Result<()>,
+) -> Result<Item> {
     let previous = match (setting.id.as_deref(), setting.revision) {
         (None, None) => None,
         (Some(id), Some(rev)) => Some((id, rev)),
         _ => return Err(Error::Invalid),
     };
-    let body = match &setting.spec {
-        ResourceSpec::Command { project, .. } => {
-            if setting.kind != Kind::Command || res.item(project)?.kind != Kind::Project {
-                return Err(Error::Invalid);
-            }
-            "host_command"
-        }
-        ResourceSpec::Tool(config) => match config {
-            ToolConfig::WebSearch { .. } => "host_web_search",
-            // A proxy resolves the destination out of sight of the public-IP check.
-            #[cfg(target_os = "linux")]
-            ToolConfig::WebFetch { proxy: Some(_) } => {
-                return Err(Error::Io(std::io::ErrorKind::Unsupported.into()));
-            }
-            ToolConfig::WebFetch { .. } => "host_web_fetch",
-            ToolConfig::Mcp { .. } => "host_mcp",
-            ToolConfig::Retrieval { .. } => "host_retrieval",
-            ToolConfig::MediaGen { .. } => "host_media_gen",
-            ToolConfig::Image { .. } => "host_image",
-        },
-    };
+    if let ResourceSpec::Command { project, .. } = &setting.spec
+        && (setting.kind != Kind::Command || res.item(project)?.kind != Kind::Project)
+    {
+        return Err(Error::Invalid);
+    }
+    // A proxy resolves the destination out of sight of the public-IP check.
+    #[cfg(target_os = "linux")]
+    if matches!(
+        &setting.spec,
+        ResourceSpec::Tool(dalapp_resident::ToolConfig::WebFetch { proxy: Some(_) })
+    ) {
+        return Err(Error::Io(std::io::ErrorKind::Unsupported.into()));
+    }
+    let body = setting.spec.registry_key();
     retain(root, &res.service_items()?)?;
     let edit = ServiceEdit {
         previous,
@@ -148,7 +129,7 @@ fn save(root: &Path, res: &Resources<'_>, setting: ResourceSetting) -> Result<It
         body,
         grants: &setting.grant,
     };
-    let item = res.configure_service(edit, |item| {
+    res.configure_service(edit, |item| {
         let record = match setting.spec {
             ResourceSpec::Command {
                 project,
@@ -191,10 +172,9 @@ fn save(root: &Path, res: &Resources<'_>, setting: ResourceSetting) -> Result<It
             }
         };
         STORE.stage(root, &item.id, item.revision, &record)?;
+        staged(item)?;
         Ok(item.clone())
-    })?;
-    retain(root, &res.service_items()?)?;
-    Ok(item)
+    })
 }
 
 #[cfg(windows)]
@@ -213,7 +193,8 @@ pub(crate) fn save_live(
                 return Err(Error::Denied);
             }
         }
-        let item = save(root, res, setting)?;
+        let item = save(root, res, setting, |_| Ok(()))?;
+        retain(root, &res.service_items()?)?;
         match STORE
             .load(root, &item.id, item.revision)?
             .ok_or(Error::Missing)?
@@ -222,6 +203,34 @@ pub(crate) fn save_live(
             command => bind_command(res, &item, commands, command)?,
         };
         Ok(item)
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn save_live_tool(
+    root: &Path,
+    host: &dalapp_resident::Resident,
+    setting: ResourceSetting,
+) -> Result<(Item, Result<()>)> {
+    host.tool_settings(&setting.home.clone(), |res, tools| {
+        tools.replace_on_commit(|prepare| {
+            save(root, res, setting, |item| {
+                let record = STORE
+                    .load(root, &item.id, item.revision)?
+                    .ok_or(Error::Missing)?;
+                let HostResource::Tool(binding) = record else {
+                    return Err(Error::Content);
+                };
+                prepare(item, binding)
+            })
+        })
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn cleanup_live(root: &Path, host: &dalapp_resident::Resident) -> Result<()> {
+    host.tool_settings(host.identity(), |res, _| {
+        retain(root, &res.service_items()?)
     })
 }
 
@@ -235,21 +244,45 @@ pub(crate) fn remove_live(
     commands: &Commands,
 ) -> Result<()> {
     host.tool_settings(host.identity(), |res, tools| {
-        let item = res
-            .service_items()?
-            .into_iter()
-            .find(|i| i.id == id)
-            .ok_or(Error::Missing)?;
-        match assistant {
-            Some(a) if item.kind == Kind::Command && item.owner.as_deref() == Some(a) => {}
-            None if item.kind != Kind::Command => {}
-            _ => return Err(Error::Denied),
-        }
-        res.delete(id, revision)?;
-        tools.unbind(id);
-        commands.forget(id)?;
+        remove_live_edit(res, tools, id, revision, assistant, commands)??;
         retain(root, &res.service_items()?)
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_live_committed(
+    host: &dalapp_resident::Resident,
+    id: &str,
+    revision: i64,
+    commands: &Commands,
+) -> Result<Result<()>> {
+    host.tool_settings(host.identity(), |res, tools| {
+        remove_live_edit(res, tools, id, revision, None, commands)
+    })
+}
+
+#[cfg(windows)]
+fn remove_live_edit(
+    res: &Resources<'_>,
+    tools: &ToolHost,
+    id: &str,
+    revision: i64,
+    assistant: Option<&str>,
+    commands: &Commands,
+) -> Result<Result<()>> {
+    let item = res
+        .service_items()?
+        .into_iter()
+        .find(|i| i.id == id)
+        .ok_or(Error::Missing)?;
+    match assistant {
+        Some(a) if item.kind == Kind::Command && item.owner.as_deref() == Some(a) => {}
+        None if item.kind != Kind::Command => {}
+        _ => return Err(Error::Denied),
+    }
+    res.delete(id, revision)?;
+    tools.unbind(id);
+    Ok(commands.forget(id))
 }
 
 #[cfg(windows)]
@@ -258,7 +291,7 @@ pub(crate) fn command_info(
     service: &str,
     expected: i64,
     name: &str,
-) -> Result<serde_json::Value> {
+) -> Result<crate::webui::contract::Command> {
     let Some(HostResource::Command {
         project,
         cwd,
@@ -273,14 +306,29 @@ pub(crate) fn command_info(
     if revision != expected || id != service {
         return Err(Error::Stale);
     }
-    Ok(
-        serde_json::json!({"id":id,"revision":revision,"name":name,"project":project,"folder":cwd,
-        "script":args.last()}),
-    )
+    Ok(crate::webui::contract::Command {
+        id,
+        revision,
+        name: name.to_owned(),
+        project,
+        folder: cwd,
+        script: args.last().cloned().ok_or(Error::Content)?,
+    })
 }
 
 pub fn remove(
     root: &Path,
+    home: &Home,
+    owner: &Credential,
+    expected_home: &str,
+    id: &str,
+    revision: i64,
+) -> Result<()> {
+    remove_committed(home, owner, expected_home, id, revision)?;
+    cleanup_stopped(root, home, owner)
+}
+
+pub fn remove_committed(
     home: &Home,
     owner: &Credential,
     expected_home: &str,
@@ -295,8 +343,7 @@ pub fn remove(
     if !res.service_items()?.iter().any(|item| item.id == id) {
         return Err(Error::Missing);
     }
-    res.delete(id, revision)?;
-    retain(root, &res.service_items()?)
+    res.delete(id, revision)
 }
 
 fn bind(

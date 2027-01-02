@@ -9,6 +9,7 @@ use super::settings::Settings;
 use super::*;
 use crate::vault::Vault;
 use dalapp_resident::desktop_link::{self as protocol, hex};
+use dalapp_resident::management::settings::{BindingCall, BindingIssue, BindingReceipt, BindingStep};
 use std::{
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
@@ -33,7 +34,7 @@ struct Record {
     phone: String,
     verifier: String,
     generation: String,
-    binding: Option<Value>,
+    binding: Option<BindingReceipt>,
     relay: Option<relay::Route>,
     #[serde(default)]
     visitors: std::collections::BTreeMap<String, guests::Visitor>,
@@ -54,6 +55,9 @@ pub(super) struct Link {
     pub(super) jobs: Arc<jobs::Jobs>,
     pub(super) settings: Settings,
     state: Mutex<State>,
+    // Outgoing visits serialize updates to the encrypted client book, but
+    // never hold the incoming pairing/visitor lock across a network call.
+    visiting: Mutex<()>,
 }
 
 impl Link {
@@ -65,6 +69,7 @@ impl Link {
                 commands,
             },
             state: Mutex::default(),
+            visiting: Mutex::default(),
         }
     }
     pub(super) fn listen(&self, host: &Resident, grant: &Grant) {
@@ -112,14 +117,14 @@ impl Link {
         relay::clear(&self.settings.root)?;
         Ok(())
     }
-    pub(super) fn local(&self, host: &Resident, req: &Value) -> Result<Value> {
+    pub(super) fn local(&self, host: &Resident, req: WebRequest) -> Result<Value> {
         let home = host.identity();
         let mut s = self.state(home)?;
-        match field(req, "op")? {
+        match req {
             // A temporary bind failure must never prevent local revocation.
             // The listener owns retries; status only reports its readiness.
-            "pair_status" => {}
-            "pair_code" if s.record.is_none() => {
+            WebRequest::PairStatus(_) => {}
+            WebRequest::PairCode(_) if s.record.is_none() => {
                 let mut addresses: Vec<Ipv4Addr> = if_addrs::get_if_addrs()?
                     .into_iter()
                     .filter_map(|item| match item.ip() {
@@ -144,7 +149,11 @@ impl Link {
                     pin: digest(&identity.cert),
                     addresses,
                 };
-                let body = json!({"address":address,"code":code});
+                let body = serde_json::to_value(protocol::PairInvitation {
+                    address,
+                    code: code.clone(),
+                })
+                .map_err(|_| Error::Content)?;
                 let qr = matrix(&format!("{}{body}", protocol::QR))?;
                 s.invite = Some(Invitation {
                     code: code.clone(),
@@ -152,19 +161,19 @@ impl Link {
                 });
                 return Ok(json!({"qr":qr,"check":&code[..8],"seconds":VALID.as_secs()}));
             }
-            "pair_cancel" => {
+            WebRequest::PairCancel(cancel) => {
                 if s.invite
                     .as_ref()
-                    .is_some_and(|i| req["check"] == &i.code[..8])
+                    .is_some_and(|i| cancel.check == i.code[..8])
                 {
                     s.invite = None;
                     s.open = None;
                 }
             }
-            "unpair"
+            WebRequest::Unpair(unpair)
                 if s.record
                     .as_ref()
-                    .is_some_and(|r| req["generation"] == r.generation) =>
+                    .is_some_and(|r| unpair.generation == r.generation) =>
             {
                 self.revoke(&mut s)?;
             }
@@ -188,9 +197,16 @@ fn fail(code: &str) -> Value {
 fn fault(code: Code) -> Value {
     json!({"status":"error","code":code})
 }
-fn view(record: &Record) -> Value {
-    json!({"home":record.home,"active":true,"authorized":true,"generation":record.generation,"windows":true,
-           "relay":record.relay.as_ref().map(relay::Route::view)})
+fn view(record: &Record, relayed: bool) -> protocol::PcLinkView {
+    protocol::PcLinkView {
+        home: record.home.clone(),
+        active: true,
+        authorized: true,
+        generation: record.generation.clone(),
+        windows: true,
+        relay: record.relay.as_ref().map(relay::Route::view),
+        relayed,
+    }
 }
 
 impl Link {
@@ -214,12 +230,12 @@ impl Link {
             || host.stopping().load(std::sync::atomic::Ordering::Acquire)
             || s.open.as_ref().is_none_or(|v| !Arc::ptr_eq(socket, v))
         {
-            return Ok(fail("AUTH"));
+            return Ok(if matches!(method, "visit" | "join") { fault(Code::Denied) } else { fail("AUTH") });
         }
         let verifier = digest(secret.as_bytes());
         if matches!(method, "visit" | "join") {
             if relayed {
-                return Ok(fail("AUTH"));
+                return Ok(fault(Code::Denied));
             }
             return self.visit(host, s, &req, phone, verifier);
         }
@@ -232,10 +248,11 @@ impl Link {
             }
         }
         if method == "pair" {
+            let code = serde_json::from_value::<protocol::PairCode>(req["data"].clone()).ok();
             if s.record.is_some()
                 || s.invite
                     .as_ref()
-                    .is_none_or(|i| req["data"]["code"] != i.code)
+                    .is_none_or(|i| code.as_ref().is_none_or(|req| req.code != i.code))
             {
                 return Ok(fail("EXPIRED"));
             }
@@ -263,16 +280,19 @@ impl Link {
         let data = &req["data"];
         let mut reply = match method {
             "pair" | "inspect" => {
-                let mut details = view(record);
-                details["relayed"] = json!(relayed);
-                ok(details)
+                ok(serde_json::to_value(view(record, relayed)).map_err(|_| Error::Content)?)
             }
+            "binding" => self.binding(host, &mut s, data, req["generation"] == generation)?,
             _ if req["generation"] != generation => fail("CHANGED"),
             "job_links" | "job_key" | "job_remove" | "job_add" => {
-                ok(self.jobs.manage(home, method, data)?)
+                let call = serde_json::from_value(req.clone()).map_err(|_| Error::Invalid)?;
+                ok(self.jobs.manage(home, call)?)
             }
             "relay_key" if record.relay.is_none() => {
-                ok(json!({"key":relay::public_key(&self.settings.root)?}))
+                let key = protocol::RelayKey {
+                    key: relay::public_key(&self.settings.root)?,
+                };
+                ok(serde_json::to_value(key).map_err(|_| Error::Content)?)
             }
             "relay_set" if record.relay.is_none() => {
                 let mut next = record.clone();
@@ -298,25 +318,40 @@ impl Link {
                 // Send may wait on this assistant's compaction. Never hold
                 // the pairing lock across that wait.
                 drop(s);
-                match host.accept(Envelope {
+                match host.accept_checked(Envelope {
                     home: Some(home.into()),
                     protocol: PROTOCOL,
                     intent,
+                }, || {
+                    let live = self.state(home)?;
+                    if !live.record.as_ref().is_some_and(|r| {
+                        r.generation == generation && r.phone == phone && r.verifier == verifier
+                            && (!relayed || r.relay.is_some())
+                    }) {
+                        return Err(Error::Denied);
+                    }
+                    Ok(live)
                 }) {
                     Response::Ok(v) => ok(v),
                     Response::Error(code) => fault(code),
                 }
             }
-            "review"
-                if matches!(
-                    field(data, "op")?,
-                    "approvals" | "decide" | "review_bytes" | "stop" | "stop_group"
-                ) =>
-            {
+            "review" => {
+                let request: WebRequest =
+                    serde_json::from_value(data.clone()).map_err(|_| Error::Invalid)?;
+                if !matches!(
+                    &request,
+                    WebRequest::Approvals(_)
+                        | WebRequest::Decide(_)
+                        | WebRequest::ReviewBytes(_)
+                        | WebRequest::Stop(_)
+                        | WebRequest::StopGroup(_)
+                ) {
+                    return Err(Error::Denied);
+                }
                 drop(s);
-                ok(self.settings.use_case(host, grant, data)?)
+                ok(web::actions::owner_case(host, grant, request, &self.settings.root, true)?)
             }
-            "binding" => ok(self.binding(host, &mut s, data)?),
             "configure-service" | "remove-service" | "configure-resource" | "remove-resource" => {
                 ok(self.settings.apply(host, method, data.clone())?)
             }
@@ -326,35 +361,52 @@ impl Link {
         Ok(reply)
     }
 
-    fn binding(&self, host: &Resident, state: &mut State, data: &Value) -> Result<Value> {
+    fn binding(&self, host: &Resident, state: &mut State, data: &Value, current: bool) -> Result<Value> {
         let mut record = state.record.clone().ok_or(Error::Denied)?;
-        let id = field(data, "id")?;
-        if !hex(id, 32) {
+        let call: BindingCall = serde_json::from_value(data.clone()).map_err(|_| Error::Invalid)?;
+        let id = call.id;
+        if !hex(&id, 32) {
             return Err(Error::Invalid);
         }
         if let Some(receipt) = &record.binding
-            && receipt["id"] == id
+            && receipt.id() == id
         {
-            return Ok(receipt.clone());
+            return Ok(ok(json!(receipt)));
         }
-        if data.get("method").is_none() {
-            return Ok(Value::Null);
-        }
-        let mut receipt = json!({"id":id});
-        record.binding = Some(receipt.clone());
-        self.save(state, record.clone())?;
-        match self
-            .settings
-            .apply(host, field(data, "method")?, data["input"].clone())
-        {
-            Ok(v) => receipt["result"] = v,
-            Err(Error::Storage | Error::Io(_) | Error::Unconfirmed) => {
-                return Err(Error::Unconfirmed);
+        let Some(method) = call.method else {
+            return Ok(ok(Value::Null));
+        };
+        let mut store = |receipt: &BindingReceipt| -> Result<()> {
+            record.binding = Some(receipt.clone());
+            self.save(state, record.clone()).map_err(|_| Error::Unconfirmed)
+        };
+        let Some(action) = method.setting().filter(|_| current) else {
+            let receipt = BindingReceipt::rejected(id, if current { "denied" } else { "CHANGED" }.into());
+            store(&receipt)?;
+            return Ok(ok(json!(receipt)));
+        };
+        store(&BindingReceipt::Pending { id: id.clone() })?;
+        // Persist the same public codes as the normal desktop response, not
+        // a Debug representation of an error or of its private input.
+        let code = |error| serde_json::from_value::<String>(json!(crate::error_code(error)))
+            .map_err(|_| Error::Unconfirmed);
+        let receipt = match self.settings.apply_committed(host, action, call.input) {
+            Ok((value, runtime)) => {
+                let mut issues = vec![BindingIssue { step: BindingStep::BindingCleanup, code: None }];
+                if let Err(error) = runtime {
+                    issues.push(BindingIssue { step: BindingStep::BindingRuntime, code: Some(code(error)?) });
+                }
+                let mut receipt = BindingReceipt::applied(id, method, value, issues)
+                    .map_err(|_| Error::Unconfirmed)?;
+                store(&receipt)?;
+                let cleanup = self.settings.cleanup(host, action).err().map(code).transpose()?;
+                receipt.settle(BindingStep::BindingCleanup, cleanup);
+                receipt
             }
-            Err(e) => receipt["error"] = json!(crate::error_code(e)),
-        }
-        record.binding = Some(receipt.clone());
-        self.save(state, record)?;
-        Ok(receipt)
+            Err(Error::Database(_) | Error::Unconfirmed) => return Err(Error::Unconfirmed),
+            Err(error) => BindingReceipt::rejected(id, code(error)?),
+        };
+        store(&receipt)?;
+        Ok(ok(json!(receipt)))
     }
 }

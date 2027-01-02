@@ -4,37 +4,62 @@ use crate::{Error, Grant, Result, Target, digest, unique};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageIssue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing_animation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing_transparency: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileImage {
+    mime: String,
+    extension: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_issue: Option<ImageIssue>,
+}
+
 /// Metadata only: never change the approved path, file identity or original bytes.
 pub fn image_delivery(
     options: &serde_json::Value,
     info: &serde_json::Value,
     unavailable: usize,
-) -> serde_json::Value {
-    use serde_json::json;
-    let mut image = json!({"mime": info["mime"], "extension": info["extension"]});
-    let mut issue = json!({});
-    if let Some(fmt) = options["output_format"].as_str() {
-        if info["mime"] != format!("image/{fmt}") {
-            issue["requestedFormat"] = json!(fmt.to_ascii_uppercase());
-        }
-        if fmt == "gif" && info["frames"].as_u64().unwrap_or(1) < 2 {
-            issue["missingAnimation"] = json!(true);
-        }
-    }
-    if options["background"] == "transparent" && info["hasAlpha"] != true {
-        issue["missingTransparency"] = json!(true);
-    }
-    if unavailable > 0 {
-        issue["unavailable"] = json!(unavailable);
-    }
-    if issue != json!({}) {
-        image["imageIssue"] = issue;
-    }
-    image
+) -> Result<FileImage> {
+    let mime = info["mime"].as_str().ok_or(Error::Content)?;
+    let extension = info["extension"].as_str().ok_or(Error::Content)?;
+    let format = options["output_format"].as_str();
+    let requested_format = format
+        .filter(|fmt| mime != format!("image/{fmt}"))
+        .map(str::to_ascii_uppercase);
+    let missing_animation = format == Some("gif") && info["frames"].as_u64().unwrap_or(1) < 2;
+    let missing_transparency = options["background"] == "transparent" && info["hasAlpha"] != true;
+    let image_issue = (requested_format.is_some()
+        || missing_animation
+        || missing_transparency
+        || unavailable > 0)
+        .then_some(ImageIssue {
+            requested_format,
+            missing_animation: missing_animation.then_some(true),
+            missing_transparency: missing_transparency.then_some(true),
+            unavailable: (unavailable > 0).then_some(unavailable),
+        });
+    Ok(FileImage {
+        mime: mime.into(),
+        extension: extension.into(),
+        image_issue,
+    })
 }
 
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_INPUT_BYTES: usize = crate::chat::attachments::MAX_BYTES;
+/// Single owner input, also exported to the Android stream reader.
+pub const MAX_INPUT_BYTES: usize = 20_971_520;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +73,7 @@ pub struct FileVersion {
     pub size: usize,
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<serde_json::Value>,
+    pub image: Option<FileImage>,
 }
 
 impl FileVersion {

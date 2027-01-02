@@ -39,6 +39,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist-${{ github.sha }}
+          path: web/dist
       - name: Prepare pinned compiler and locked sources
         working-directory: native
         run: |
@@ -99,6 +103,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist-${{ github.sha }}
+          path: web/dist
       - uses: actions/download-artifact@v4
         with:
           pattern: linux-rust-amd64-*
@@ -202,6 +210,9 @@ jobs:
     env:
       DALAPP_MANIFEST: ${{ needs.assemble.outputs.manifest }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: linux-staging
@@ -213,7 +224,7 @@ jobs:
           merge-multiple: true
       - name: Verify the exact accepted pair and report the independent manifest pin
         run: |
-          python3 -E -s -B candidate/manager/release.py verify-assets candidate/apk "$DALAPP_MANIFEST" --evidence candidate/evidence
+          python3 -E -s -B native/distribution/release.py verify-assets candidate/apk "$DALAPP_MANIFEST" --evidence candidate/evidence
           echo "Linux manifest SHA-256: $DALAPP_MANIFEST" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

@@ -3,13 +3,18 @@ use super::services;
 use crate::{Credential, Error, Grant, Home, Phase, Result, Target, work};
 use rusqlite::{Connection, OptionalExtension, params};
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Serialize, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Seen {
     pub selection: i64,
     pub policy: i64,
     pub history: i64,
     pub compaction: Option<super::CompactionChoice>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ReplacementReceipt {
+    pub run: i64,
 }
 
 impl Seen {

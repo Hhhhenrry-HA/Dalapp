@@ -1,6 +1,8 @@
 //! Never replay an unconfirmed message. Keep only its id in the login's
 //! encrypted Android vault slot, until a receipt or explicit dismissal.
+use super::reply::{GuestRow, VisitPage};
 use super::*;
+use wire::{GuestCall, GuestFrame, GuestInvite, GuestRequest, client::{GuestFailure, GuestResult}};
 
 #[derive(Serialize, Deserialize)]
 struct Login {
@@ -13,139 +15,150 @@ struct Login {
 
 type Guests = BTreeMap<String, Login>;
 
-fn list(book: &Guests) -> Value {
-    let rows: Vec<_> = book
-        .iter()
-        .map(|(id, item)| {
-            json!({"id":id,"home":item.address.home,
-        "assistant":item.assistant,"pending":item.pending.is_some(),"joined":item.joined})
-        })
-        .collect();
-    json!({"status":"ok","clients":rows})
+fn clients(book: &Guests) -> Vec<GuestRow> {
+    book.iter().map(|(id, item)| GuestRow {
+        id: id.clone(),
+        home: item.address.home.clone(),
+        assistant: item.assistant.clone(),
+        pending: item.pending.clone(),
+        joined: item.joined,
+    }).collect()
+}
+
+fn guests(book: &Guests, page: Option<VisitPage>) -> PhoneReply {
+    PhoneReply::Guests { clients: clients(book), page }
 }
 
 pub(super) fn command(
     env: &mut JNIEnv,
     vault: &JObject,
     home: &str,
-    method: &str,
-    req: &Value,
-) -> Result<Value> {
+    method: &PhoneAction,
+    cancel: &dyn Fn() -> bool,
+) -> Result<PhoneReply> {
+    use PhoneAction::*;
     let key = format!("phone-guest:{home}");
     let mut book: Guests = read(env, vault, &key)?;
-    if method == "clients" {
-        return Ok(list(&book));
-    }
-    let mut input = json!({});
-    let joining = method == "join";
-    let id = if joining {
-        let letter = field(req, "letter")?;
-        if letter.len() > 4096 {
-            return Err(Error::Invalid);
-        }
-        input = serde_json::from_str(letter).map_err(|_| Error::Invalid)?;
-        let address: Address =
-            serde_json::from_value(input["address"].clone()).map_err(|_| Error::Invalid)?;
-        let assistant = field(&input, "assistant")?;
-        let code = field(&input, "code")?;
-        if !address.valid() || address.home == home || !hex(assistant, 32) || !hex(code, 64) {
-            return Err(Error::Invalid);
-        }
-        let id = crate::fingerprint(&format!("{}:{home}:{code}:{}", address.home, address.pin))
-            [..32]
-            .to_owned();
-        if !book.contains_key(&id) {
-            if book.len() >= 32 {
-                return Err(Error::Budget);
+    let (id, call) = match method {
+        Clients => return Ok(guests(&book, None)),
+        ForgetVisit { id, pending } => {
+            if book.get(id).ok_or(Error::Missing)?.pending.as_ref() != pending.as_ref() {
+                return Err(Error::Stale);
             }
-            book.insert(
-                id.clone(),
-                Login {
-                    address,
-                    assistant: assistant.into(),
-                    secret: random()?,
-                    pending: None,
-                    joined: false,
-                },
-            );
+            book.remove(id);
             save(env, vault, &key, &book)?;
+            return Ok(guests(&book, None));
         }
-        id
-    } else {
-        field(req, "id")?.to_owned()
-    };
-    if method == "forget_visit" {
-        book.remove(&id).ok_or(Error::Missing)?;
-        save(env, vault, &key, &book)?;
-        return Ok(list(&book));
-    }
-    let access = book.get_mut(&id).ok_or(Error::Missing)?;
-    if method == "dismiss" {
-        access.pending = None;
-        save(env, vault, &key, &book)?;
-        return Ok(list(&book));
-    }
-    if method == "send" {
-        if access.pending.is_some() {
-            return Err(Error::Unconfirmed);
-        }
-        let nonce = random()?[..32].to_owned();
-        let text = field(req, "text")?;
-        if text.trim().is_empty() || text.len() > 64 * 1024 {
-            return Err(Error::Invalid);
-        }
-        input = json!({"op":"send","request":nonce,"selection":req["selection"],"history":req["history"],
-            "policy":req["policy"],"text":text});
-        access.pending = Some(nonce);
-        save(env, vault, &key, &book)?;
-    } else if method == "visit" {
-        input = json!({"op":"dialog","after":req["after"]});
-    } else if method == "receipt" {
-        input = json!({"op":"lookup","request":access.pending.as_ref().ok_or(Error::Missing)?});
-    } else if !joining {
-        return Err(Error::Invalid);
-    }
-    let access = book.get_mut(&id).ok_or(Error::Missing)?;
-    input["assistant"] = json!(access.assistant);
-    let remote = access.address.home.clone();
-    let frame = json!({"home":remote,"phone":home,"secret":access.secret,"visitor":id,
-        "method":if joining{"join"}else{"visit"},"data":input});
-    let result = wire::client::exchange(&mut access.address, &remote, &frame, &|| false);
-    let reply = match result {
-        Ok(v) => v,
-        Err(_) if method == "send" => return Err(Error::Unconfirmed),
-        Err(e) => return Err(e),
-    };
-    let status = match reply["status"].as_str() {
-        Some("ok") if reply["visitor"] == id => {
-            if matches!(method, "send" | "receipt") {
-                access.pending = None;
+        Join { letter } => {
+            if letter.len() > 4096 { return Err(Error::Invalid); }
+            let invite: GuestInvite = serde_json::from_str(letter).map_err(|_| Error::Invalid)?;
+            if !invite.valid_for(home) { return Err(Error::Invalid); }
+            let address = &invite.address;
+            let id = crate::fingerprint(&format!("{}:{home}:{}:{}", address.home, invite.code, address.pin))[..32].to_owned();
+            if !book.contains_key(&id) {
+                if book.len() >= 32 { return Err(Error::Budget); }
+                book.insert(id.clone(), Login {
+                    address: address.clone(), assistant: invite.assistant.clone(),
+                    secret: random()?, pending: None, joined: false,
+                });
+                // A lost join reply must be recoverable with this exact login.
+                save(env, vault, &key, &book)?;
             }
-            access.joined = true;
-            "ok"
+            (id, GuestCall::Join(invite))
         }
-        _ => match reply["code"].as_str() {
-            Some("PC_OFFLINE") => "offline",
-            Some("busy") => "busy",
-            Some("stale") => "stale",
-            Some("denied" | "AUTH") => "denied",
-            _ if method == "send" => return Err(Error::Unconfirmed),
-            _ => "missing",
-        },
+        Visit { id, after } => {
+            let access = book.get(id).ok_or(Error::Missing)?;
+            (id.clone(), GuestCall::Visit(GuestRequest::Dialog {
+                assistant: access.assistant.clone(), after: after.clone(),
+            }))
+        }
+        Send { id, text, seen } => {
+            let access = book.get_mut(id).ok_or(Error::Missing)?;
+            if access.pending.is_some() {
+                return Ok(PhoneReply::unresolved(PhoneProblem::Pending, access.pending.clone()));
+            }
+            if !access.joined || seen.compaction.is_some() { return Err(Error::Denied); }
+            if !GuestRequest::valid_text(text) {
+                return Ok(PhoneReply::failed(PhoneProblem::InvalidMessage));
+            }
+            let request = random()?[..32].to_owned();
+            let input = GuestRequest::Send {
+                assistant: access.assistant.clone(), request: request.clone(),
+                text: text.clone(), selection: seen.selection, history: seen.history, policy: seen.policy,
+            };
+            access.pending = Some(request);
+            save(env, vault, &key, &book)?;
+            (id.clone(), GuestCall::Visit(input))
+        }
+        Receipt { id, request } | Dismiss { id, request } => {
+            let access = book.get_mut(id).ok_or(Error::Missing)?;
+            if access.pending.as_ref() != Some(request) { return Err(Error::Stale); }
+            if matches!(method, Dismiss { .. }) {
+                access.pending = None;
+                save(env, vault, &key, &book)?;
+                return Ok(PhoneReply::Reopen { clients: clients(&book), id: id.clone(), received: false });
+            }
+            (id.clone(), GuestCall::Visit(GuestRequest::Lookup {
+                assistant: access.assistant.clone(), request: request.clone(),
+            }))
+        }
+        _ => return Err(Error::Invalid),
     };
-    if method == "send" && status != "ok" {
-        access.pending = None;
-    }
-    if joining && status == "denied" && !access.joined {
-        book.remove(&id);
-    }
+    let access = book.get_mut(&id).ok_or(Error::Missing)?;
+    if call.assistant() != access.assistant { return Err(Error::Denied); }
+    let frame = GuestFrame {
+        home: access.address.home.clone(), phone: home.into(), visitor: id.clone(),
+        secret: access.secret.clone(), call,
+    };
+    let pending = access.pending.clone();
+    let outcome = wire::client::visit(&mut access.address, frame, cancel);
+    let page = match outcome {
+        Ok(GuestResult::Confirmed) => {
+            access.pending = None;
+            access.joined = true;
+            if save(env, vault, &key, &book).is_err() {
+                return Ok(PhoneReply::unresolved(PhoneProblem::SaveReceipt, pending));
+            }
+            return Ok(PhoneReply::Reopen { clients: clients(&book), id, received: true });
+        }
+        Ok(GuestResult::Joined(_)) => None,
+        Ok(GuestResult::Dialog(page)) => Some(VisitPage::project(
+            page, matches!(method, Visit { after: None, .. }), pending,
+        )?),
+        Err(failure) => {
+            let sending = matches!(method, Send { .. });
+            let problem = match failure {
+                GuestFailure::Before(Error::Missing) => PhoneProblem::Offline,
+                GuestFailure::Before(Error::Denied) => PhoneProblem::Identity,
+                GuestFailure::Rejected(Error::Denied) => PhoneProblem::Denied,
+                GuestFailure::Rejected(Error::Busy) => PhoneProblem::Busy,
+                GuestFailure::Before(Error::Stale) | GuestFailure::Rejected(Error::Stale) => PhoneProblem::Stale,
+                GuestFailure::Unknown => {
+                    let problem = if sending || matches!(method, Receipt { .. }) {
+                        PhoneProblem::Pending
+                    } else { PhoneProblem::Other };
+                    return Ok(PhoneReply::unresolved(problem, pending));
+                }
+                _ if sending => PhoneProblem::NotSent,
+                _ => PhoneProblem::Other,
+            };
+            // Only the original send's proven rejection can cancel its marker.
+            // A failed read, including a missing lookup, never clears it.
+            if sending {
+                access.pending = None;
+                if save(env, vault, &key, &book).is_err() {
+                    return Ok(PhoneReply::unresolved(PhoneProblem::ClearReceipt, pending));
+                }
+                return Ok(PhoneReply::failed(problem));
+            }
+            if matches!(method, Join { .. }) && matches!(problem, PhoneProblem::Denied) && !access.joined {
+                book.remove(&id);
+                save(env, vault, &key, &book)?;
+            }
+            return Ok(PhoneReply::unresolved(problem, pending));
+        }
+    };
+    access.joined = true;
     save(env, vault, &key, &book)?;
-    if status != "ok" {
-        return Ok(json!({"status":status}));
-    }
-    let mut value = list(&book);
-    if method == "visit" {
-        value["page"] = reply["value"].clone();
-    }
-    Ok(value)
+    Ok(guests(&book, page))
 }

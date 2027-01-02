@@ -24,8 +24,8 @@ pub trait RemoteJobs: Send + Sync {
         link: &str,
         text: &str,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<Value>;
-    fn status(&self, target: &Target, receipt: &str) -> Result<Value>;
+    ) -> Result<RemoteJobResult>;
+    fn status(&self, target: &Target, receipt: &str) -> Result<RemoteJobResult>;
 }
 
 const START: &str = "spawn_agent";

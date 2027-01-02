@@ -10,21 +10,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.AttachmentImage
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
 
 @Composable
 internal fun PortraitTrial(
-    resident: AndroidResident, owner: String, collection: JsonObject,
+    resident: AndroidResident, owner: String, collection: WirePortraitCollection,
     settings: () -> Unit, use: (TrialDrawing) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val cache = LocalContext.current.cacheDir
     var open by remember { mutableStateOf(false) }
     var scene by remember { mutableStateOf("") }
-    var channel by remember { mutableStateOf<JsonObject?>(null) }
+    var channel by remember { mutableStateOf<WireChannelState?>(null) }
     var textOnly by remember { mutableStateOf(false) }
     var issue by remember { mutableIntStateOf(0) }
     var results by remember { mutableStateOf(emptyList<TrialDrawing>()) }
@@ -41,23 +41,20 @@ internal fun PortraitTrial(
         channel = null
         try {
             val options = resident.read {
-                tools("channels") {
-                    put("kind", "image")
-                    put("friend", target(owner))
-                }.jsonObject
+                WireChannelState.read(tools(WireToolCommand.Channels(WireKind.Image, recipient(owner))))
             }
-            when (options.string("trial")) {
-                "allowed" -> channel = options
-                "unauthorized" -> issue = R.string.draw_allow_friend
-                "unavailable" -> issue = R.string.friend_trial_no_config
-                else -> issue = R.string.friend_trial_config_failed
+            when (options.trial) {
+                WireTrial.Allowed -> channel = options
+                WireTrial.Unauthorized -> issue = R.string.draw_allow_friend
+                WireTrial.Unavailable -> issue = R.string.friend_trial_no_config
+                null -> issue = R.string.friend_trial_config_failed
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { issue = R.string.friend_trial_config_failed }
     }
     val available = channel
-    val photos = collection.getValue("photos").jsonArray
-    val count = minOf(photos.size, available?.number("portrait_limit")?.toInt() ?: 0)
+    val photos = collection.photos
+    val count = minOf(photos.size, available?.portrait_limit ?: 0)
     val usePhotos = photos.isNotEmpty() && !textOnly
     val busy = preview.busy
     fun dismiss() { if (!preview.busy) { open = false; results = emptyList() } }
@@ -67,9 +64,9 @@ internal fun PortraitTrial(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (available != null) {
-                    val service = available.getValue("current").jsonObject
-                    val model = service.getValue("config").jsonObject.getValue("profile").jsonObject.string("model")
-                    Text(stringResource(R.string.friend_trial_body, stringResource(service.string("provider").providerLabel), model))
+                    val service = checkNotNull(available.current)
+                    val model = (service.config as WireToolFields.Image).profile.model
+                    Text(stringResource(R.string.friend_trial_body, stringResource(service.provider.providerLabel), model))
                     OutlinedTextField(scene, { scene = it }, enabled = !busy,
                         label = { Text(stringResource(R.string.friend_trial_scene)) },
                         placeholder = { Text(stringResource(R.string.friend_trial_scene_hint)) })
@@ -77,7 +74,7 @@ internal fun PortraitTrial(
                         if (count == 0) Text(stringResource(R.string.friend_trial_unsupported))
                         else if (usePhotos) {
                             Text(stringResource(R.string.friend_trial_send_refs, count))
-                            if (available.flag("surcharge")) Text(stringResource(R.string.draw_novel_portrait_fee))
+                            if (available.surcharge) Text(stringResource(R.string.draw_novel_portrait_fee))
                         }
                         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                             Checkbox(textOnly, { textOnly = it }, enabled = !busy)
@@ -102,14 +99,8 @@ internal fun PortraitTrial(
                 preview.start(scope) {
                     try {
                         val request = resident.read {
-                            buildJsonObject {
-                                put("friend", target(owner))
-                                put("revision", collection.getValue("revision"))
-                                put("selected", config.getValue("selected"))
-                                put("stamp", config.getValue("stamp"))
-                                put("prompt", scene)
-                                put("portrait_mode", if (usePhotos) "photos" else "description")
-                            }
+                            WireToolPreview.Portrait(recipient(owner), collection.revision,
+                                WireChannelSelection(config.selected, config.stamp), scene, usePhotos)
                         }
                         results = resident.trial(request, cache)
                     } catch (e: CancellationException) { issue = R.string.friend_trial_stopped; throw e }

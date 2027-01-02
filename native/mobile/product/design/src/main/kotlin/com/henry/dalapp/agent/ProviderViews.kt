@@ -4,12 +4,12 @@ import kotlinx.serialization.Serializable
 import java.util.UUID
 
 @Serializable
-enum class ProviderType(val label: String, val defaultBaseUrl: String) {
-    OPENAI_COMPATIBLE("OpenAI 兼容", "https://api.openai.com/v1"),
-    OPENAI_RESPONSES("OpenAI Responses", "https://api.openai.com/v1"),
-    ANTHROPIC("Anthropic Claude", "https://api.anthropic.com"),
-    GOOGLE("Google Gemini", "https://generativelanguage.googleapis.com"),
-    GOOGLE_VERTEX("Google Vertex 中转", "https://generativelanguage.googleapis.com"),
+enum class ProviderType(val label: String) {
+    OPENAI_COMPATIBLE("OpenAI 兼容"),
+    OPENAI_RESPONSES("OpenAI Responses"),
+    ANTHROPIC("Anthropic Claude"),
+    GOOGLE("Google Gemini"),
+    GOOGLE_VERTEX("Google Vertex 中转"),
     ;
 
     /** 拉取模型列表时可选的原生鉴权名；null 表示该协议只有 Bearer 一种。 */
@@ -70,7 +70,7 @@ data class ProviderProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val provider: ProviderType = ProviderType.OPENAI_COMPATIBLE,
-    val baseUrl: String = provider.defaultBaseUrl,
+    val baseUrl: String = "",
     val apiKey: String = "",
     val modelListAuth: ModelListAuth = ModelListAuth.BEARER,
     val models: List<ProviderModel> = emptyList(),
@@ -84,16 +84,16 @@ data class ProviderProfile(
         id = model.id,
         name = model.effectiveDisplayName(),
         provider = provider,
-        baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
+        baseUrl = baseUrl,
         apiKey = apiKey,
         modelListAuth = modelListAuth,
-        model = model.modelId.trim(),
-        contextLength = model.contextLength.coerceAtLeast(4_096),
-        maxOutputTokens = model.maxOutputTokens.coerceAtLeast(256),
+        model = model.modelId,
+        contextLength = model.contextLength,
+        maxOutputTokens = model.maxOutputTokens,
         supportsVision = model.supportsVision,
         supportsReasoning = model.supportsReasoning,
         supportsTools = model.supportsTools,
-        reasoningLevel = if (model.supportsReasoning) model.reasoningLevel else ReasoningLevel.OFF,
+        reasoningLevel = model.reasoningLevel,
         temperature = model.temperature,
         updatedAt = updatedAt,
         providerProfileId = id,
@@ -108,7 +108,7 @@ data class ModelPreset(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val provider: ProviderType = ProviderType.OPENAI_COMPATIBLE,
-    val baseUrl: String = provider.defaultBaseUrl,
+    val baseUrl: String = "",
     val apiKey: String = "",
     val modelListAuth: ModelListAuth = ModelListAuth.BEARER,
     val model: String = "",

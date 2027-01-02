@@ -3,14 +3,14 @@ package com.henry.dalapp.mobile
 import androidx.compose.ui.semantics.*
 import androidx.test.core.app.ApplicationProvider
 import com.henry.dalapp.R
-import com.henry.dalapp.network.BrowserProfiles
-import com.henry.dalapp.network.SiteGrant
+import com.henry.dalapp.contract.resident.WireLogin as BrowserProfiles
+import com.henry.dalapp.contract.resident.WireSite as SiteGrant
+import com.henry.dalapp.contract.resident.WireBrowserCommand as Browser
 import com.henry.dalapp.network.browserCall
 import com.henry.dalapp.network.browserSettings
 import com.henry.dalapp.network.changeLogin
 import com.henry.dalapp.session.UiMessages
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.OkHttp
 import org.junit.Assert.*
@@ -24,26 +24,20 @@ internal class BrowserJourneyTest : OriginalScreenJourney() {
         val original = home(true).use { h ->
             val resident = AndroidResident { h }
             runBlocking {
-                assertEquals(JsonNull, resident.browserCall("profile_cleanup"))
+                assertEquals(JsonNull, resident.browserCall(Browser.ProfileCleanup))
                 val before = resident.browserSettings()
-                val next = resident.browserCall("clear") { put("revision", before.revision) }.jsonObject
-                resident.browserCall("erase") {
-                    put("revision", next.getValue("revision"))
-                    put("site", "example.org")
-                    put("input", "example.org")
-                }
+                val next = BrowserProfiles.read(resident.browserCall(Browser.Clear(before.revision)))
+                resident.browserCall(Browser.Erase(next.revision, "example.org", "example.org"))
                 before.profile
             }
         }
         home(false).use { h ->
             val resident = AndroidResident { h }
             runBlocking {
-                val pending = Json.decodeFromJsonElement<BrowserProfiles>(resident.browserCall("profile_cleanup"))
+                val pending = BrowserProfiles.read(resident.browserCall(Browser.ProfileCleanup))
                 assertEquals("example.org", pending.clearing?.site)
                 assertTrue(pending.grants.isEmpty())
-                val old = resident.browserCall("retired_profiles") {
-                    putJsonArray("names") { add(original); add(pending.profile); add("other") }
-                }
+                val old = resident.browserCall(Browser.RetiredProfiles(listOf(original, pending.profile, "other")))
                 assertEquals(buildJsonArray { add(original) }, old)
             }
         }
@@ -60,14 +54,14 @@ internal class BrowserJourneyTest : OriginalScreenJourney() {
             val models = AssistantModels(resident, UiMessages())
             runBlocking {
                 val login = resident.browserSettings()
-                BrowserProfiles(login.profile, 1, login.enabled, listOf(
+                BrowserProfiles(login.enabled, 1uL, login.profile, listOf(
                     SiteGrant(models.create(first), site),
                     SiteGrant(models.create(second), site),
                 ))
             }
         }
         // Simulate two earlier visits, not a new permission from the settings page.
-        resources["!browser"] = Json.encodeToString(saved).encodeToByteArray()
+        resources["!browser"] = saved.wire().toString().encodeToByteArray()
         home(false).use { h ->
             val resident = AndroidResident { h }
             screen(resident) {
@@ -97,7 +91,7 @@ internal class BrowserJourneyTest : OriginalScreenJourney() {
                 await { !has(first) && has(second) }
             }
             assertThrows(NativeBinding.Failure::class.java) {
-                runBlocking { resident.changeLogin(saved, "revoke", grant = saved.grants.last()) }
+                runBlocking { resident.changeLogin(saved, Browser.Revoke(saved.revision, saved.grants.last())) }
             }
         }
         home(false).use { h ->

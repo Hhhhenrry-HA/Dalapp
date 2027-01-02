@@ -407,7 +407,7 @@ fn a_bound_child_consumes_real_sse_commits_only_after_review_and_never_replays_a
         );
         let media = &review["private_media"];
         assert_eq!(media["parts"][1]["sha256"], version["digest"]);
-        assert_eq!(media["parts"][1]["id"], version["id"]);
+        assert_eq!(media["parts"][1]["file"]["id"], version["id"]);
         call(
             json!({"action":"approve_private_media","run":run,"operation":publish["operation"],
             "target":target,"parts_sha256":media["parts_sha256"]}),

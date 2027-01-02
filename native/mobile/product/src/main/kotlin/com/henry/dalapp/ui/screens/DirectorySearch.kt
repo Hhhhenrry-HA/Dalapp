@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.feature.chat.JournalResults
 import com.henry.dalapp.mobile.AndroidResident
+import com.henry.dalapp.mobile.location
 import com.henry.dalapp.ui.components.*
 import com.henry.dalapp.ui.navigation.Route
 
@@ -42,7 +43,7 @@ internal fun DirectorySearch(inbox: Inbox, resident: AndroidResident, back: () -
                 }
             }) { hit ->
                 val room = hit.room
-                navigate(if (room == null) Route.Chat(checkNotNull(hit.owner), hit.thread, hit = hit.location)
+                navigate(if (room == null) Route.Chat(checkNotNull(hit.owner), hit.work, hit = hit.location)
                     else Route.Group(room, hit.seq))
             }
         }

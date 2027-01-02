@@ -19,7 +19,7 @@ pub struct FormerMember {
     pub assistant: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Group {
     pub home: String,
     pub id: i64,
@@ -27,32 +27,55 @@ pub struct Group {
     pub title: String,
     pub announcement: String,
     pub members: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former: Vec<FormerMember>,
     pub moderated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Post {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GroupSnapshotMember {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GroupSnapshot {
+    pub members: Vec<GroupSnapshotMember>,
+    pub title: String,
+    pub announcement: String,
+}
+
+/// Only the approved text and author travel between paired rooms.
+#[derive(Serialize, serde::Deserialize)]
+pub struct PublicPost {
+    pub id: i64,
+    pub name: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct GroupPost {
     pub id: i64,
     pub at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub roster: Option<serde_json::Value>,
+    pub roster: Option<GroupSnapshot>,
     pub has_parts: bool,
     pub author: Option<String>,
     pub author_name: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirrored: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former: Vec<FormerMember>,
     pub profile: bool,
     pub body: String,
     pub mentions: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<String>,
     pub reply_to: Option<i64>,
     pub delivery_run: Option<i64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub released_run: Option<i64>,
+    pub profile_snapshot: Option<GroupSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Attachment>,
 }
 
@@ -66,7 +89,7 @@ pub struct MemberWork {
     pub rejected: bool,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupInput {
     pub request: String,
@@ -197,14 +220,14 @@ fn profile(db: &Connection, home: &str, room: i64, ids: &[String]) -> Result<Gro
     for id in ids {
         let name: String =
             db.query_row("SELECT name FROM assistants WHERE id=?", [id], |r| r.get(0))?;
-        names.push(json!({"id":id,"name":name}));
+        names.push(GroupSnapshotMember { id:id.clone(), name });
     }
     let group = load(db, home, room)?;
     db.execute(
         "INSERT INTO ch_posts(room,revision,body,mentions,profile,closed)
         SELECT id,revision,?,'[]',1,1 FROM ch_groups WHERE id=?",
         params![
-            json!({"members":names,"title":group.title,"announcement":group.announcement})
+            json!(GroupSnapshot { members: names, title: group.title, announcement: group.announcement })
                 .to_string(),
             room
         ],
@@ -233,32 +256,39 @@ const POST_FIELDS: &str = "p.id,p.author,p.author_name,p.body,p.mentions,p.reply
            WHERE a.room=p.room AND a.revision=p.revision AND a.profile=1 LIMIT 1)
         END";
 
-fn posts(db: &Connection, room: i64, start: i64, end: i64) -> Result<Vec<Post>> {
+fn posts(db: &Connection, room: i64, start: i64, end: i64) -> Result<Vec<GroupPost>> {
     let mut statement = db.prepare_cached(&format!(
         "SELECT {POST_FIELDS} FROM ch_posts p WHERE p.room=? AND p.id BETWEEN ? AND ? ORDER BY p.id"
     ))?;
     read_posts(db, statement.query(params![room, start, end])?)
 }
 
-fn read_posts(db: &Connection, mut rows: rusqlite::Rows<'_>) -> Result<Vec<Post>> {
+fn read_posts(db: &Connection, mut rows: rusqlite::Rows<'_>) -> Result<Vec<GroupPost>> {
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
-        result.push(Post {
+        let profile = row.get::<_, bool>(6)?;
+        let body = row.get::<_, String>(3)?;
+        let profile_snapshot = profile.then(|| decode(&body)).transpose()?;
+        let delivery_run = row.get::<_, Option<i64>>(7)?;
+        let has_parts = row.get::<_, bool>(10)?;
+        result.push(GroupPost {
             id: row.get(0)?,
             author: row.get(1)?,
             author_name: row.get(2)?,
-            body: row.get(3)?,
+            body,
             mentions: decode(&row.get::<_, String>(4)?)?,
             reply_to: row.get(5)?,
-            profile: row.get(6)?,
-            delivery_run: row.get(7)?,
+            profile,
+            delivery_run,
+            released_run: delivery_run.filter(|_| has_parts),
+            profile_snapshot,
             at: row.get(8)?,
             roster: row
                 .get::<_, Option<String>>(9)?
                 .as_deref()
                 .map(decode)
                 .transpose()?,
-            has_parts: row.get(10)?,
+            has_parts,
             unavailable: decode(&row.get::<_, String>(11)?)?,
             mirrored: row.get(12)?,
             former: row
@@ -281,7 +311,7 @@ impl Home {
         owner: &Credential,
         group: &Group,
         after: i64,
-    ) -> Result<Vec<serde_json::Value>> {
+    ) -> Result<Vec<PublicPost>> {
         let state = self.state()?;
         let db = &state.db;
         Grant::owner(db, owner)?;
@@ -291,9 +321,9 @@ impl Home {
              AND id>? AND profile=0 AND body<>'' AND coalesce(request,'') NOT LIKE 'bridge:%'
              ORDER BY id LIMIT 8",
         )?;
-        Ok(stmt.query_map(params![group.id,group.revision,after],|r|Ok(serde_json::json!({
-            "id":r.get::<_,i64>(0)?, "name":r.get::<_,Option<String>>(1)?, "body":r.get::<_,String>(2)?
-        })))?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt.query_map(params![group.id,group.revision,after], |row| Ok(PublicPost {
+            id: row.get(0)?, name: row.get(1)?, body: row.get(2)?,
+        }))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn post_receipt(&self, owner: &Credential, room: i64, request: &str) -> Result<i64> {
@@ -553,7 +583,7 @@ impl Home {
         Ok((id, true))
     }
 
-    pub fn group_posts(&self, owner: &Credential, group: &Group) -> Result<Vec<Post>> {
+    pub fn group_posts(&self, owner: &Credential, group: &Group) -> Result<Vec<GroupPost>> {
         let state = self.state()?;
         Grant::owner(&state.db, owner)?;
         current(&state.db, &self.id, group)?;
@@ -569,7 +599,7 @@ impl Home {
         before: Option<i64>,
         search: &str,
         limit: usize,
-    ) -> Result<Vec<Post>> {
+    ) -> Result<Vec<GroupPost>> {
         let state = self.state()?;
         let db = &state.db;
         Grant::owner(db, owner)?;
@@ -609,7 +639,7 @@ impl Home {
         room: i64,
         id: i64,
         limit: usize,
-    ) -> Result<Vec<Post>> {
+    ) -> Result<Vec<GroupPost>> {
         let state = self.state()?;
         let db = &state.db;
         Grant::owner(db, owner)?;

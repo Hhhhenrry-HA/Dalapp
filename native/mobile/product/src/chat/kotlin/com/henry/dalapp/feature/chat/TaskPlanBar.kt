@@ -29,42 +29,22 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
-import com.henry.dalapp.agent.AgentMessage
-import com.henry.dalapp.agent.ToolOutcomeStatus
+import com.henry.dalapp.contract.resident.WirePlan
+import com.henry.dalapp.contract.resident.WireStatus
+import com.henry.dalapp.contract.resident.WireStepStatus
 import com.henry.dalapp.storage.PrivateTurn
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import com.henry.dalapp.ui.components.DalappSpacing
-
-internal const val TASK_PLAN = "update_task_plan"
-
-// Only the accepted result contains the kernel's normalized plan. An attempted
-// change can be refused, leaving the previous goal and checks in place.
-@Serializable
-private data class TaskPlan(
-    val goal: String, val status: String, val steps: List<Step>, val criteria: List<Criterion>,
-    val reason: String? = null,
-) {
-    @Serializable data class Step(val title: String, val status: String)
-    @Serializable data class Criterion(val title: String, val met: Boolean)
-}
-
-@Composable
-internal fun PlanDetails(result: AgentMessage) {
-    TaskPlanDetails(remember(result) { Json.decodeFromString<TaskPlan>(result.content) })
-}
 
 @Composable
 internal fun TaskPlanBar(turn: PrivateTurn) {
-    val result = remember(turn) {
-        turn.lines.lastOrNull { it.toolName == TASK_PLAN && it.toolStatus == ToolOutcomeStatus.SUCCEEDED }
+    val plan = remember(turn) {
+        turn.lines.asReversed().firstNotNullOfOrNull { turn.toolHistory[it.id]?.plan }
     } ?: return
-    TaskPlanBar(turn.version, result.content)
+    TaskPlanBar(turn.version, plan)
 }
 
 @Composable
-internal fun TaskPlanBar(run: Long?, encoded: String) {
-    val plan = remember(encoded) { Json.decodeFromString<TaskPlan>(encoded) }
+internal fun TaskPlanBar(run: Long?, plan: WirePlan) {
     var expanded by remember(run) { mutableStateOf(false) }
     val action = stringResource(if (expanded) R.string.plan_collapse else R.string.plan_expand)
     Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainer,
@@ -91,15 +71,15 @@ internal fun TaskPlanBar(run: Long?, encoded: String) {
 }
 
 @Composable
-private fun PlanStatusIcon(status: String, animate: Boolean = false, showLabel: Boolean = false) {
+private fun PlanStatusIcon(status: WireStatus, animate: Boolean = false, showLabel: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     val (icon, label, tint) = when (status) {
-        "completed" -> Triple(Icons.Rounded.CheckCircle, R.string.plan_goal_completed, colors.primary)
-        "waiting" -> Triple(Icons.Rounded.HourglassEmpty, R.string.plan_goal_waiting, colors.tertiary)
-        "blocked" -> Triple(Icons.Rounded.ErrorOutline, R.string.plan_goal_blocked, colors.error)
-        else -> Triple(Icons.Rounded.Autorenew, R.string.plan_active, colors.primary)
+        WireStatus.Completed -> Triple(Icons.Rounded.CheckCircle, R.string.plan_goal_completed, colors.primary)
+        WireStatus.Waiting -> Triple(Icons.Rounded.HourglassEmpty, R.string.plan_goal_waiting, colors.tertiary)
+        WireStatus.Blocked -> Triple(Icons.Rounded.ErrorOutline, R.string.plan_goal_blocked, colors.error)
+        WireStatus.Active -> Triple(Icons.Rounded.Autorenew, R.string.plan_active, colors.primary)
     }
-    val motion = if (animate && status == "active") {
+    val motion = if (animate && status == WireStatus.Active) {
         val transition = rememberInfiniteTransition(label = "activePlan")
         val angle = transition.animateFloat(initialValue = 0f, targetValue = 360f,
             animationSpec = infiniteRepeatable(tween(durationMillis = 3_200, easing = LinearEasing)),
@@ -112,7 +92,7 @@ private fun PlanStatusIcon(status: String, animate: Boolean = false, showLabel: 
 }
 
 @Composable
-private fun TaskPlanDetails(plan: TaskPlan, modifier: Modifier = Modifier) {
+internal fun TaskPlanDetails(plan: WirePlan, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         PlanHeading(R.string.plan_goal)
         Text(plan.goal, style = MaterialTheme.typography.bodyMedium)
@@ -130,9 +110,9 @@ private fun TaskPlanDetails(plan: TaskPlan, modifier: Modifier = Modifier) {
             PlanHeading(R.string.plan_steps)
             plan.steps.forEach { step ->
                 PlanDetailRow(step.title, when (step.status) {
-                    "completed" -> R.string.plan_done
-                    "in_progress" -> R.string.plan_active
-                    else -> R.string.plan_waiting
+                    WireStepStatus.Completed -> R.string.plan_done
+                    WireStepStatus.InProgress -> R.string.plan_active
+                    WireStepStatus.Pending -> R.string.plan_waiting
                 })
             }
         }

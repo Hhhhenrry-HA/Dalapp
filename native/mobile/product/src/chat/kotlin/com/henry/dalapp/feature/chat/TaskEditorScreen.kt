@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -36,8 +37,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
-import com.henry.dalapp.mobile.flag
-import com.henry.dalapp.mobile.string
+import com.henry.dalapp.contract.resident.*
+import com.henry.dalapp.mobile.preview
 import com.henry.dalapp.ui.components.DalappSpacing
 import com.henry.dalapp.ui.components.SectionCard
 import com.henry.dalapp.ui.components.SubPageScaffold
@@ -50,114 +51,86 @@ import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 import java.time.temporal.ChronoUnit
 import java.util.Locale
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.Json
+
+private data class SpaceSelection(val space: WireTaskSpace?)
+private val spaceSelectionSaver = Saver<SpaceSelection, String>(
+    save = { it.space?.wire()?.toString().orEmpty() },
+    restore = { SpaceSelection(it.takeIf(String::isNotEmpty)?.let { WireTaskSpace.read(Json.parseToJsonElement(it)) }) },
+)
 
 private val TaskStartDisplay = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm", Locale.ROOT)
     .withResolverStyle(ResolverStyle.STRICT)
 private val TaskStartIso = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm", Locale.ROOT)
 
 @Composable
-internal fun taskSpaceLabel(space: JsonObject, choices: List<JsonObject> = emptyList()): String {
-    val name = space.string("name")
-    val shared = space.flag("shared")
-    val peers = choices.filter { it.string("name") == name && it.flag("shared") == shared }
-    val tag = identityMarker(space.string("id"), peers.map { it.string("id") })
+internal fun taskSpaceLabel(space: WireTaskSpace, choices: List<WireTaskSpace> = emptyList()): String {
+    val name = space.name
+    val shared = space.shared
+    val peers = choices.filter { it.name == name && it.shared == shared }
+    val tag = identityMarker(space.id, peers.map { it.id })
     var label = if (tag == null) name else stringResource(R.string.local_tasks_option_qualified, name, tag)
     if (shared) label = stringResource(R.string.task_space_shared, label)
-    return if (space.string("access") == "read") stringResource(R.string.task_space_read, label) else label
+    return if (space.access == WireAccess.Read) stringResource(R.string.task_space_read, label) else label
 }
 
 @Composable
 internal fun TaskEditorScreen(
-    original: CalendarRow?,
+    original: WirePlanCard?,
     options: TaskOptions,
     assistant: String?,
     saving: Boolean,
     failed: Int?,
     onBack: () -> Unit,
     remoteDevice: String? = null,
-    onCreateWorkspace: ((JsonObject, String) -> Unit)? = null,
-    onSave: (JsonObject) -> Unit,
+    onCreateWorkspace: ((WireTarget, String) -> Unit)? = null,
+    onSave: (WirePlanEdit) -> Unit,
 ) {
-    val kinds = if (remoteDevice == null) TaskKind.entries else listOf(TaskKind.Work, TaskKind.Check)
-    var assistantId by rememberSaveable { mutableStateOf(original?.assistant ?: assistant) }
+    val choices = options.choices
+    var assistantId by rememberSaveable { mutableStateOf(original?.assistant?.target?.assistant ?: assistant) }
     var title by rememberSaveable { mutableStateOf(original?.title.orEmpty()) }
-    var kind by rememberSaveable { mutableStateOf(original?.kind ?: kinds.first()) }
+    var chosenKind by rememberSaveable { mutableStateOf(original?.kind) }
     var instruction by rememberSaveable { mutableStateOf(original?.instruction.orEmpty()) }
-    val zone = rememberSaveable { original?.zone ?: ZoneId.systemDefault().id }
+    var zone by rememberSaveable { mutableStateOf(original?.timing?.zone ?: ZoneId.systemDefault().id) }
     var start by rememberSaveable {
-        mutableStateOf(
-            original?.timing?.getValue("start")?.let { LocalDateTime.parse(it.jsonPrimitive.content).format(TaskStartDisplay) }
-                ?: LocalDateTime.now(ZoneId.of(zone)).plusHours(1).truncatedTo(ChronoUnit.MINUTES).format(TaskStartDisplay)
-        )
+        mutableStateOf(original?.timing?.start
+            ?: LocalDateTime.now(ZoneId.of(zone)).plusHours(1).truncatedTo(ChronoUnit.MINUTES).format(TaskStartIso))
     }
-    var repeat by rememberSaveable { mutableStateOf(original?.repeat ?: TaskRepeat.ONCE) }
+    var repeat by rememberSaveable { mutableStateOf(original?.cadence ?: WireRepeatChoice.Once) }
     var minutes by rememberSaveable { mutableStateOf((original?.minutes ?: 60).toString()) }
-    var service by rememberSaveable { mutableStateOf(original?.service) }
-    var modelId by rememberSaveable { mutableStateOf(original?.model) }
-    var approval by rememberSaveable { mutableStateOf(original?.mode ?: TaskMode.Ask) }
-    var notice by rememberSaveable { mutableStateOf(original?.notice ?: TaskNotice.All) }
+    var service by rememberSaveable { mutableStateOf(original?.assistant?.service) }
+    var modelId by rememberSaveable { mutableStateOf(original?.assistant?.model) }
+    var approval by rememberSaveable { mutableStateOf(original?.assistant?.mode ?: WireApprovalMode.Ask) }
+    var notice by rememberSaveable { mutableStateOf(original?.notice ?: WireTaskNotice.All) }
     var attempted by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
-    val whenLocal = LocalDateTime.parse(start, TaskStartDisplay)
-    val usesModel = kind == TaskKind.Work || kind == TaskKind.Check
-    val owner = options.people.singleOrNull { it.id == assistantId }
-    var spaceDraft by rememberSaveable {
-        mutableStateOf((if (original == null) owner?.personal else original.workspace)?.toString())
+    val whenLocal = LocalDateTime.parse(start)
+    val owner = choices.people.singleOrNull { it.target.assistant == assistantId }
+    var spaceDraft by rememberSaveable(stateSaver = spaceSelectionSaver) {
+        mutableStateOf(SpaceSelection(if (original == null) owner?.personal else original.assistant?.workspace))
     }
-    val spaces = owner?.spaces.orEmpty()
-    val seenSpace = spaceDraft?.let { Json.parseToJsonElement(it).jsonObject }
+    val spaces = owner?.workspaces.orEmpty()
+    val seenSpace = spaceDraft.space
     val space = spaces.singleOrNull { it == seenSpace }
-    val assistantNames = options.people.associate { it.id to it.name }
-    val models = options.models
-    val selectedModel = models.singleOrNull { it.service == service && it.model == modelId }
-    val invalidMinutes = repeat == TaskRepeat.INTERVAL && (minutes.toIntOrNull() ?: 0) < options.minMinutes
-    val unsupportedCheck = kind == TaskKind.Check && selectedModel?.tools == false
-    val invalidTitle = title.isBlank() || title.trim().codePointCount(0, title.trim().length) > options.titleLimit
-    val invalidInstruction = instruction.isBlank() || instruction.trim().codePointCount(0, instruction.trim().length) > options.instructionLimit
-    val invalidMode = usesModel && owner != null && approval !in owner.modes
-    val invalid = invalidTitle || invalidInstruction || invalidMinutes || invalidMode || unsupportedCheck ||
-        (usesModel && (owner == null || selectedModel == null || space == null))
+    val assistantNames = choices.people.associate { it.target.assistant to it.name }
+    val models = remember(choices) { choices.services.flatMap { provider -> provider.models.map { provider to it } } }
+    val selectedModel = models.singleOrNull { (provider, model) -> provider.id == service && model.name == modelId }
+    val draft = WireTaskDraft(
+        choices, remoteDevice != null, original?.stamp, original?.timing, title, instruction, start, zone, repeat,
+        minutes, notice, chosenKind, assistantId, service, modelId, seenSpace, approval,
+    )
+    val preview = remember(draft) {
+        try { draft.preview() } catch (_: Exception) { null }
+    }
+    val kinds = preview?.kinds.orEmpty()
+    // With no preview the form still retains its draft and offers Back.
+    val kind = chosenKind ?: kinds.firstOrNull()
+    val usesModel = kind == WireCalendarKind.Work || kind == WireCalendarKind.Check
     val canEdit = !saving
 
     fun submit() {
         attempted = true
-        if (invalid) return
-        onSave(
-            buildJsonObject {
-                original?.let { put("previous", it.stamp) }
-                put("title", title.trim())
-                put("instruction", instruction.trim())
-                put("notice", notice.name)
-                putJsonObject("timing") {
-                    put("start", whenLocal.format(TaskStartIso))
-                    put("zone", zone)
-                    when (repeat) {
-                        TaskRepeat.INTERVAL -> putJsonObject("repeat") {
-                            putJsonObject("interval") { put("ms", minutes.toLong() * 60_000L) }
-                        }
-
-                        TaskRepeat.WEEKLY -> putJsonObject("repeat") {
-                            putJsonObject("weekly") { putJsonArray("days") { add(whenLocal.dayOfWeek.value) } }
-                        }
-
-                        else -> put("repeat", repeat.name.lowercase())
-                    }
-                }
-                if (usesModel) putJsonObject("assignment") {
-                    putJsonObject("Assistant") {
-                        put("target", checkNotNull(owner).target)
-                        put("policy", owner.policy)
-                        put("workspace", checkNotNull(space))
-                        put("service", checkNotNull(selectedModel).service)
-                        put("service_revision", selectedModel.revision)
-                        put("model", selectedModel.model)
-                        put("mode", approval.name)
-                        put("kind", kind.name)
-                    }
-                } else put("assignment", kind.name)
-            }
-        )
+        preview?.edit?.let(onSave)
     }
 
     BackHandler(onBack = onBack)
@@ -175,8 +148,9 @@ internal fun TaskEditorScreen(
         ) {
             if (remoteDevice != null) Text(stringResource(R.string.remote_task_on, remoteDevice))
             if (failed != null) TaskError(failed)
-            else if (attempted && invalid) TaskError(R.string.local_tasks_invalid_spec)
-            if (original != null && original.due == null) {
+            else if (preview == null) TaskError(R.string.local_tasks_mutation_failed)
+            else if (attempted && preview.edit == null) TaskError(R.string.local_tasks_invalid_spec)
+            if (original != null && original.state !is WireCalendarState.Due && original.state != WireCalendarState.Waiting) {
                 Text(
                     stringResource(R.string.local_tasks_save_enables),
                     style = MaterialTheme.typography.bodySmall,
@@ -189,34 +163,35 @@ internal fun TaskEditorScreen(
                 enabled = canEdit,
                 label = { Text(stringResource(R.string.local_tasks_field_title)) },
                 singleLine = true,
-                isError = attempted && invalidTitle,
-                supportingText = if (attempted && invalidTitle) ({ Text(stringResource(R.string.local_tasks_text_length, options.titleLimit)) }) else null,
+                isError = attempted && preview?.title_invalid == true,
+                supportingText = if (attempted && preview?.title_invalid == true) ({ Text(stringResource(R.string.local_tasks_text_length, choices.title_limit)) }) else null,
                 modifier = Modifier.fillMaxWidth(),
             )
             TaskChoiceField(
                 label = stringResource(R.string.local_tasks_kind),
-                selected = stringResource(kind.label()),
+                selected = kind?.let { stringResource(it.label()) }.orEmpty(),
                 choices = kinds.map { it to stringResource(it.label()) },
                 enabled = canEdit,
-                onChoose = { kind = it },
+                onChoose = { chosenKind = it },
             )
             OutlinedTextField(
                 value = instruction, onValueChange = { instruction = it }, enabled = canEdit,
-                label = { Text(stringResource(kind.instructionLabel())) },
-                singleLine = kind == TaskKind.Release, minLines = if (kind == TaskKind.Release) 1 else 3, maxLines = 8,
-                isError = attempted && invalidInstruction,
+                label = { Text(stringResource(kind?.instructionLabel() ?: R.string.local_tasks_instruction_assistant)) },
+                singleLine = kind == WireCalendarKind.Release, minLines = if (kind == WireCalendarKind.Release) 1 else 3, maxLines = 8,
+                isError = attempted && (preview?.instruction_invalid == true || preview?.release_invalid == true),
                 supportingText = when {
-                    attempted && invalidInstruction -> ({ Text(stringResource(R.string.local_tasks_text_length, options.instructionLimit)) })
-                    kind == TaskKind.Reminder -> ({ Text(stringResource(R.string.local_tasks_reminder_hint)) })
-                    kind == TaskKind.Release -> ({ Text(stringResource(R.string.local_tasks_release_hint)) })
-                    kind == TaskKind.Check -> ({ Text(stringResource(R.string.local_tasks_check_hint)) })
+                    attempted && preview?.release_invalid == true && !preview.instruction_invalid -> ({ Text(stringResource(R.string.local_tasks_release_error)) })
+                    attempted && preview?.instruction_invalid == true -> ({ Text(stringResource(R.string.local_tasks_text_length, choices.instruction_limit)) })
+                    kind == WireCalendarKind.Reminder -> ({ Text(stringResource(R.string.local_tasks_reminder_hint)) })
+                    kind == WireCalendarKind.Release -> ({ Text(stringResource(R.string.local_tasks_release_hint)) })
+                    kind == WireCalendarKind.Check -> ({ Text(stringResource(R.string.local_tasks_check_hint)) })
                     else -> null
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
             SectionCard(stringResource(R.string.local_tasks_schedule)) {
                 OutlinedTextField(
-                    value = start,
+                    value = whenLocal.format(TaskStartDisplay),
                     onValueChange = {},
                     readOnly = true,
                     enabled = canEdit,
@@ -229,33 +204,39 @@ internal fun TaskEditorScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (original?.state == WireCalendarState.ZoneLost && zone != ZoneId.systemDefault().id) {
+                    TaskError(R.string.local_tasks_timezone_lost)
+                    TextButton({ zone = ZoneId.systemDefault().id }, enabled = canEdit) {
+                        Text(stringResource(R.string.local_tasks_use_device_timezone))
+                    }
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(enabled = canEdit, onClick = {
                         val initial = whenLocal
                         DatePickerDialog(context, { _, year, month, day ->
-                            start = LocalDate.of(year, month + 1, day).atTime(initial.toLocalTime()).format(TaskStartDisplay)
+                            start = LocalDate.of(year, month + 1, day).atTime(initial.toLocalTime()).toString()
                         }, initial.year, initial.monthValue - 1, initial.dayOfMonth).show()
                     }) { Text(stringResource(R.string.local_tasks_pick_date)) }
                     TextButton(enabled = canEdit, onClick = {
                         val initial = whenLocal
                         TimePickerDialog(context, { _, hour, minute ->
-                            start = initial.toLocalDate().atTime(LocalTime.of(hour, minute)).format(TaskStartDisplay)
+                            start = initial.toLocalDate().atTime(LocalTime.of(hour, minute)).format(TaskStartIso)
                         }, initial.hour, initial.minute, android.text.format.DateFormat.is24HourFormat(context)).show()
                     }) { Text(stringResource(R.string.local_tasks_pick_time)) }
                 }
                 TaskChoiceField(
                     label = stringResource(R.string.local_tasks_repeat),
                     selected = stringResource(repeat.label()),
-                    choices = TaskRepeat.entries.map { it to stringResource(it.label()) },
+                    choices = WireRepeatChoice.entries.map { it to stringResource(it.label()) },
                     enabled = canEdit,
                     onChoose = { repeat = it },
                 )
-                if (repeat == TaskRepeat.INTERVAL) OutlinedTextField(
+                if (repeat == WireRepeatChoice.Interval) OutlinedTextField(
                     value = minutes, onValueChange = { minutes = it }, enabled = canEdit,
                     label = { Text(stringResource(R.string.local_tasks_interval_minutes)) },
                     singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    supportingText = { Text(stringResource(R.string.local_tasks_invalid_interval, options.minMinutes)) },
-                    isError = attempted && invalidMinutes,
+                    supportingText = { Text(stringResource(R.string.local_tasks_invalid_interval, choices.min_minutes)) },
+                    isError = attempted && preview?.interval_invalid == true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
@@ -278,50 +259,52 @@ internal fun TaskEditorScreen(
                         enabled = canEdit,
                         onChoose = { id ->
                             if (id != assistantId) {
-                                spaceDraft = if (assistantId == null && original == null)
-                                    options.people.single { it.id == id }.personal?.toString() else null
-                                approval = TaskMode.Ask
+                                spaceDraft = SpaceSelection(if (assistantId == null && original == null)
+                                    choices.people.single { it.target.assistant == id }.personal else null)
+                                approval = WireApprovalMode.Ask
                                 modelId = null
                                 service = null
                             }
                             assistantId = id
                         },
                     )
-                    if (owner == null) {
+                    if (preview?.owner_missing == true) {
                         if (assistantId != null) TaskError(R.string.task_owner_deleted)
                         else if (attempted || assistantNames.isEmpty()) TaskError(R.string.task_owner_choose)
                     }
-                    val labels = models.map { model ->
-                        val name = model.name.ifBlank { model.model }
-                        model to if (model.provider.isBlank()) name
-                        else stringResource(R.string.local_tasks_option_qualified, name, model.provider)
+                    val labels = models.map { option ->
+                        val (provider, model) = option
+                        val name = model.record?.display_name.orEmpty().ifBlank { model.name }
+                        val label = options.labels[provider.id] ?: provider.id
+                        option to if (label.isBlank()) name
+                        else stringResource(R.string.local_tasks_option_qualified, name, label)
                     }
                     TaskChoiceField(
                         label = stringResource(R.string.local_tasks_model),
                         selected = labels.find { it.first == selectedModel }?.second ?: stringResource(R.string.local_tasks_choose_model),
                         choices = labels,
                         enabled = canEdit,
-                        onChoose = { model ->
-                            modelId = model.model
-                            service = model.service
+                        onChoose = { (provider, model) ->
+                            modelId = model.name
+                            service = provider.id
                         },
                     )
                     if (models.isEmpty()) TaskError(R.string.local_tasks_model_empty)
-                    else if (unsupportedCheck) TaskError(R.string.local_tasks_check_model)
-                    else if (selectedModel == null && (attempted || modelId != null)) TaskError(R.string.local_tasks_model_missing)
+                    else if (preview?.check_unsupported == true) TaskError(R.string.local_tasks_check_model)
+                    else if (preview?.model_missing == true && (attempted || modelId != null)) TaskError(R.string.local_tasks_model_missing)
                     val workspaces = spaces.map { entry -> entry to taskSpaceLabel(entry, spaces) }
                     TaskChoiceField(
                         label = stringResource(R.string.local_tasks_workspace),
                         selected = workspaces.find { it.first == space }?.second ?: stringResource(R.string.task_space_choose),
                         choices = workspaces,
                         enabled = canEdit,
-                        onChoose = { spaceDraft = it.toString() },
+                        onChoose = { spaceDraft = SpaceSelection(it) },
                     )
                     when {
                         owner != null && spaces.isEmpty() -> {
                             TaskError(R.string.task_space_empty)
                             if (onCreateWorkspace != null) {
-                                var name by remember(owner.id) { mutableStateOf("") }
+                                var name by remember(owner.target.assistant) { mutableStateOf("") }
                                 OutlinedTextField(
                                     name, { name = it }, Modifier.fillMaxWidth(),
                                     label = { Text(stringResource(R.string.vps_name)) },
@@ -332,22 +315,22 @@ internal fun TaskEditorScreen(
                                 }
                             }
                         }
-                        space == null && seenSpace != null -> TaskError(R.string.task_space_changed)
-                        space == null && attempted -> TaskError(R.string.task_space_required)
+                        preview?.workspace_missing == true && seenSpace != null -> TaskError(R.string.task_space_changed)
+                        preview?.workspace_missing == true && attempted -> TaskError(R.string.task_space_required)
                     }
-                    if (invalidMode) TaskError(R.string.local_tasks_approval_changed)
+                    if (preview?.mode_invalid == true) TaskError(R.string.local_tasks_approval_changed)
                     TaskChoiceField(
                         label = stringResource(R.string.local_tasks_approval),
                         selected = stringResource(approval.label()),
                         choices = owner?.modes.orEmpty().map { it to stringResource(it.label()) },
-                        enabled = canEdit && (invalidMode || owner?.modes.orEmpty().size > 1),
+                        enabled = canEdit && (preview?.mode_invalid == true || owner?.modes.orEmpty().size > 1),
                         onChoose = { approval = it },
                     )
                 }
                 TaskChoiceField(
                     label = stringResource(R.string.local_tasks_notice),
                     selected = stringResource(notice.label()),
-                    choices = TaskNotice.entries.map { it to stringResource(it.label()) },
+                    choices = WireTaskNotice.entries.map { it to stringResource(it.label()) },
                     enabled = canEdit,
                     onChoose = { notice = it },
                 )
@@ -396,35 +379,35 @@ internal fun <T> TaskChoiceField(
     }
 }
 
-internal fun TaskKind.label(): Int = when (this) {
-    TaskKind.Reminder -> R.string.local_tasks_kind_reminder
-    TaskKind.Work -> R.string.local_tasks_kind_assistant
-    TaskKind.Check -> R.string.local_tasks_kind_check
-    TaskKind.Release -> R.string.local_tasks_kind_release
+internal fun WireCalendarKind.label(): Int = when (this) {
+    WireCalendarKind.Reminder -> R.string.local_tasks_kind_reminder
+    WireCalendarKind.Work -> R.string.local_tasks_kind_assistant
+    WireCalendarKind.Check -> R.string.local_tasks_kind_check
+    WireCalendarKind.Release -> R.string.local_tasks_kind_release
 }
 
-internal fun TaskKind.instructionLabel(): Int = when (this) {
-    TaskKind.Reminder -> R.string.local_tasks_instruction_reminder
-    TaskKind.Work -> R.string.local_tasks_instruction_assistant
-    TaskKind.Check -> R.string.local_tasks_instruction_check
-    TaskKind.Release -> R.string.local_tasks_instruction_release
+internal fun WireCalendarKind.instructionLabel(): Int = when (this) {
+    WireCalendarKind.Reminder -> R.string.local_tasks_instruction_reminder
+    WireCalendarKind.Work -> R.string.local_tasks_instruction_assistant
+    WireCalendarKind.Check -> R.string.local_tasks_instruction_check
+    WireCalendarKind.Release -> R.string.local_tasks_instruction_release
 }
 
-internal fun TaskMode.label(): Int = when (this) {
-    TaskMode.Ask -> R.string.local_tasks_approval_ask
-    TaskMode.Automatic -> R.string.local_tasks_approval_auto
+internal fun WireApprovalMode.label(): Int = when (this) {
+    WireApprovalMode.Ask -> R.string.local_tasks_approval_ask
+    WireApprovalMode.Automatic -> R.string.local_tasks_approval_auto
 }
 
-private fun TaskNotice.label(): Int = when (this) {
-    TaskNotice.All -> R.string.local_tasks_notice_all
-    TaskNotice.Errors -> R.string.local_tasks_notice_errors
-    TaskNotice.None -> R.string.local_tasks_notice_none
+private fun WireTaskNotice.label(): Int = when (this) {
+    WireTaskNotice.All -> R.string.local_tasks_notice_all
+    WireTaskNotice.Errors -> R.string.local_tasks_notice_errors
+    WireTaskNotice.None -> R.string.local_tasks_notice_none
 }
 
-internal fun TaskRepeat.label(): Int = when (this) {
-    TaskRepeat.ONCE -> R.string.local_tasks_repeat_once
-    TaskRepeat.DAILY -> R.string.local_tasks_repeat_daily
-    TaskRepeat.WEEKLY -> R.string.local_tasks_repeat_weekly
-    TaskRepeat.MONTHLY -> R.string.local_tasks_repeat_monthly
-    TaskRepeat.INTERVAL -> R.string.local_tasks_repeat_interval
+internal fun WireRepeatChoice.label(): Int = when (this) {
+    WireRepeatChoice.Once -> R.string.local_tasks_repeat_once
+    WireRepeatChoice.Daily -> R.string.local_tasks_repeat_daily
+    WireRepeatChoice.Weekly -> R.string.local_tasks_repeat_weekly
+    WireRepeatChoice.Monthly -> R.string.local_tasks_repeat_monthly
+    WireRepeatChoice.Interval -> R.string.local_tasks_repeat_interval
 }

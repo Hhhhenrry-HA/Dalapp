@@ -1,6 +1,8 @@
 # P1 · 无界面周报与续改验证
 
-2026-12-27 · 基线 `fa3921d`，隔离候选，未接入正式应用。[验收口径](IMPLEMENTATION_PLAN.md#第一批) · [Kotlin 对照](P0_BASELINE.md) · [运行方法](../../native/README.md) · [授权范围](DECISIONS.md#238-只验证一个可独立工作的家不切换产品2026-12-27)
+> 历史实验。下文为当时的实现与结果，不作当前工程的验收记录。
+
+2026-12-27 · 基线 `fa3921d`，隔离候选，未接入正式应用。[验收口径](IMPLEMENTATION_PLAN.md#第一批) · [Kotlin 对照](P0_BASELINE.md) · [运行方法](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/README.md) · [授权范围](DECISIONS.md#238-只验证一个可独立工作的家不切换产品2026-12-27)
 
 **两条路径都能完成，且不依赖系统助手。** Windows、Linux 和 Android 模拟器分别从新样本开始，用同一份 Rust 业务逻辑做了实际提交、审批、文件写入、重启和取件。入口撤销后，主人无需重发原指令；撤掉这次写入实际依赖的授权，则不能交付。这是单个家内多个测试身份的结果，不是三台设备互联。
 

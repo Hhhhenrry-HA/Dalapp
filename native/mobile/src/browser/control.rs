@@ -1,12 +1,18 @@
 //! The Android view can display many pages, but each gesture is addressed
 //! to one live document in one foreground window.
-use super::{Bridge, Code, Desk, Pending};
+use super::{
+    Bridge, Code, Desk, Pending,
+    protocol::{BrowserGesture, PageGesture},
+};
 use dalapp_kernel::{Error, Result};
 use serde_json::{Value, json};
 
 impl Pending {
     pub(super) fn handoff(&self) -> bool {
-        matches!(self.payload["native"].as_str(), Some("handoff" | "upload"))
+        matches!(
+            self.work.native,
+            Some(super::operation::NativeAction::Handoff | super::operation::NativeAction::Upload)
+        )
     }
 }
 
@@ -26,39 +32,39 @@ impl Desk {
         Ok((token, revision))
     }
 
-    pub(super) fn gesture(&mut self, op: &str, input: &Value) -> Bridge<Value> {
-        let id = input["page"].as_str().ok_or(Code::Invalid)?;
+    pub(super) fn gesture(&mut self, input: &PageGesture) -> Bridge<Value> {
+        use BrowserGesture::*;
+        let id = input.page.as_str();
+        let op = input.kind;
         let page = self.pages.get(id).ok_or(Code::Stale)?;
-        if input["assistant"] != page.assistant || input["run"] != page.run {
+        if input.assistant != page.assistant || input.run != page.run {
             return Err(Code::Stale);
         }
-        if matches!(op, "close_page" | "close_task") {
+        if matches!(op, ClosePage | CloseTask) {
             let mut ids: Vec<_> = self
                 .pages
                 .iter()
                 .filter(|(key, other)| {
                     key.as_str() == id
-                        || (op == "close_task"
+                        || (op == CloseTask
                             && other.run == page.run
                             && other.assistant == page.assistant)
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
-            if op == "close_task" {
+            if op == CloseTask {
                 self.profiles
                     .release(|who, run| who == page.assistant && run == page.run);
                 // A newly opened view may still be between claim and its first
                 // receipt. Closing the task must not let that tab reappear.
                 for work in &mut self.pending {
-                    if work.payload["create"] == true
-                        && work.payload["download"] != true
-                        && (work.result.is_none() || work.payload["tool"] == "browser_open")
-                        && work.payload["assistant"] == page.assistant
-                        && work.payload["run"] == page.run
+                    if work.work.create
+                        && !work.work.download
+                        && (work.result.is_none() || work.work.tool == "browser_open")
+                        && work.work.assistant == page.assistant
+                        && work.work.run == page.run
                     {
-                        if let Some(id) = work.payload["page"].as_str() {
-                            ids.push(id.to_owned());
-                        }
+                        ids.push(work.work.page.clone());
                         work.close();
                     }
                 }
@@ -68,29 +74,29 @@ impl Desk {
             }
             return Ok(json!(ids));
         }
-        if !matches!(page.mode.as_str(), "interactive" | "incognito") {
+        if !page.mode.native() {
             return Err(Code::Denied);
         }
-        let pending = self.pending.iter_mut().find(|p| p.payload["page"] == id);
+        let pending = self.pending.iter_mut().find(|p| p.work.page == id);
         match &pending {
             Some(p)
                 if p.handoff()
                     && p.claimed
                     && p.result.is_none()
                     && !p.returned
-                    && input["operation"] == p.operation => {}
-            None if input.get("operation").is_none() => (),
+                    && input.operation.as_ref() == Some(&p.operation) => {}
+            None if input.operation.is_none() => (),
             _ => return Err(Code::Stale),
         }
-        let revision = input["revision"].as_u64().ok_or(Code::Invalid)?;
+        let revision = input.revision;
         let page = self.pages.get_mut(id).ok_or(Code::Stale)?;
         if revision < page.revision {
             return Err(Code::Stale);
         }
         match op {
-            "take" if !page.manual => {
+            Take if !page.manual => {
                 if let Some(waiting) = pending
-                    && waiting.payload["revision"] != revision
+                    && waiting.work.revision != revision
                 {
                     return Err(Code::Stale);
                 }
@@ -98,13 +104,13 @@ impl Desk {
                 page.revision = revision.checked_add(1).ok_or(Code::Stale)?;
                 return Ok(json!(page.revision));
             }
-            "give" if page.manual => {
+            Give if page.manual => {
                 page.manual = false;
                 if let Some(waiting) = pending {
                     waiting.returned = true;
                 }
             }
-            "upload" if page.manual => (),
+            Upload if page.manual => (),
             _ => return Err(Code::Stale),
         }
         page.revision = revision;

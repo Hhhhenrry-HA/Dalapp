@@ -1,6 +1,10 @@
 package com.henry.dalapp.mobile
 
 import android.content.ContentResolver
+import com.henry.dalapp.contract.resident.WireArchiveCommand
+import com.henry.dalapp.contract.resident.WireBackupReceipt
+import com.henry.dalapp.contract.resident.WireBackupSelection
+import com.henry.dalapp.contract.resident.WireImportSummary
 import android.content.Context
 import android.net.Uri
 import com.henry.dalapp.network.externalDocument
@@ -12,20 +16,16 @@ import java.util.UUID
 
 // SAF and the resident never exchange a filesystem path or an unbounded array.
 internal suspend fun AndroidResident.backupDocument(
-    context: Context, uri: Uri, password: String, selection: JsonObject?, limit: Long,
-): JsonObject = archiveIo {
+    context: Context, uri: Uri, password: String, selection: WireBackupSelection?, limit: Long,
+): Unit = archiveIo {
     require(uri.externalDocument(context))
     val resolver = context.contentResolver
     val id = UUID.randomUUID().toString().replace("-", "")
     val local = transfer(id)
     try {
         if (selection != null) {
-            val receipt = archive("export", id) {
-                put("password", password)
-                put("selection", selection)
-            }.jsonObject
-            resolver.saveVerifiedArchive(uri, local, receipt.string("archive_sha256"))
-            receipt
+            val receipt = WireBackupReceipt.read(archive(WireArchiveCommand.Export(selection, password), id))
+            resolver.saveVerifiedArchive(uri, local, receipt.archive_sha256)
         } else {
             check(local.createNewFile())
             checkNotNull(resolver.openInputStream(uri)).use { source ->
@@ -42,21 +42,22 @@ internal suspend fun AndroidResident.backupDocument(
                     }
                 }
             }
-            archive("restore", id) { put("password", password) }.jsonObject
+            WireImportSummary.read(archive(WireArchiveCommand.Restore(password), id))
         }
+        Unit
     } finally {
         java.nio.file.Files.deleteIfExists(local.toPath())
     }
 }
 
 internal suspend fun AndroidResident.readableDocument(
-    context: Context, uri: Uri, selection: JsonObject,
+    context: Context, uri: Uri, selection: WireBackupSelection,
 ) = archiveIo {
     require(uri.externalDocument(context))
     val id = UUID.randomUUID().toString().replace("-", "")
     val local = transfer(id)
     try {
-        archive("readable", id) { put("selection", selection) }
+        archive(WireArchiveCommand.Readable(selection), id)
         context.contentResolver.saveVerifiedArchive(uri, local)
     } finally {
         java.nio.file.Files.deleteIfExists(local.toPath())

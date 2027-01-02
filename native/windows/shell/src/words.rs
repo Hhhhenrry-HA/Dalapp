@@ -1,4 +1,4 @@
-//! Native dialogs and system surfaces. Page copy lives in webui/strings.js.
+//! Native dialogs and system surfaces. Page copy lives in web/src/strings.ts.
 pub const TITLE: &str = "Dalapp";
 pub const OPEN: &str = "打开 Dalapp";
 pub const QUIT: &str = "退出窗口，助手继续工作";

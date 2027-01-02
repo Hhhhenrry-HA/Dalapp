@@ -1,15 +1,17 @@
 # P3 Android 离线平台证据 · 2026-12-30
 
+> **验收档案。** 旧资料接回只用于[迁移版](../../docs/dev/IMPLEMENTATION_PLAN.md#现行交付顺序)，旧构建、隔离面板和旧版专属脚本按历史条件保留。待验条目沿用作行为对照，不计入本次实机通过。当前安卓构建和安装见[正式入口](README.md#构建和验收)。
+
 ## 40 后原机升级（待验）
 
-- 已配对的旧服务器通过 root 或普通账号接回时，上传中断旧服务仍运行，成功后原件仍在、助手低权限运行，重新连接可读到原好友和迁移的问答（数据丢失、越权）。[云端合成路径](../distribution/verify_phone_upgrade.py)与真机验证分开记录。
+- 已配对的旧服务器通过 root 或普通账号接回时，上传中断旧服务仍运行，成功后原件仍在、助手低权限运行，重新连接可读到原好友和迁移的问答（数据丢失、越权）。[云端合成路径](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/distribution/verify_phone_upgrade.py)与真机验证分开记录。
 
 - 从最后一问或回答展开操作栏可重答；关闭提示后退出、重开不再显示同一条，原诊断和回执仍可查，新失败仍可见（遗漏故障、重复计费）。
 - 已迁到 40 的手机覆盖更新也能按原 SSH 记录找回配对名单；旧服务身份不符时不迁移、不另建空库，取消修复不改权限（串号、数据丢失）。
 - 确认后只收紧本人 .local 同组写入，成功切换后通讯录点名字进入原私聊，返回不绕管理页；撤权后重开不能从旧名单重新获得访问（越权、聊天中断）。
 - 已接回的好友在手机断网重开后仍与本机好友一起显示；打开通讯录不连接服务器、不列 SSH 账号，不因连接失败移除好友（好友丢失、误连）。
 - 从消息或通讯录进入同一位 VPS 好友的原私聊，能翻看旧问答；未选模型时能在聊天内选择，需要同步服务时先确认目标及授权，保留已输入的内容（聊天中断、凭据泄露）。
-- 发出第一句话能收到回复，退出重开仍在同一段旧记录之后；离线发送后重开保留待发消息，联网后送达一次，回执丢失只核对原请求（丢消息、重复计费）。
+- 发出第一句话能收到回复，退出重开仍在同一段旧记录之后；离线发送后重开保留待发消息，建链失败时恢复原号待发，联网后送达一次；一旦可能已送达，丢回执或查询中断都只查原号。家庭成员发信和委托同样区分这两种结果（丢消息、重复计费）。
 - 同名好友、切换授权和改换模型后，待发消息不能交给别的好友或悄悄换到其他模型；原设置已变化须由本人重新确认（泄露、误扣费）。[待发与核对用例](src/devices/peers/letters.rs)。
 
 ## 39 后的原入口验收契约（待验）
@@ -132,7 +134,7 @@
 
 2026-12-30，当前[候选源码](product/build.gradle.kts)直接引用的仓库模块仅设计系统。以下合批结果早于线路、网页、绘图、MCP 返工以及用量日志改动。新代码只做静态检查。[Verify Dalapp](../../.github/workflows/verify.yml) 默认构建根应用；工作区新增的候选入口见下。
 
-- 轻量检查：改动 Rust 文件格式、浏览器 DOM 脚本语法、设置和浏览器资源引用、跟踪文件空白差异。未启动本机编译、测试或模拟器，未触发云端任务。当前依赖源集见[候选模块映射](product/settings.gradle.kts)，新成品残留及运行图待查。
+- 轻量检查：改动 Rust 文件格式、浏览器 DOM 脚本语法、设置和浏览器资源引用、跟踪文件空白差异。未启动本机编译、测试或模拟器，未触发云端任务。当前依赖源集见[候选模块映射](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/product/settings.gradle.kts)，新成品残留及运行图待查。
 - 同批核对路径：切换线路后按当前节点首连；网页读多址、续读、关页和停止；文件选择器返回后更换网址不交文件；改变 MCP 地址或请求头后停用，重新启用后按协商版本读取回执；试画和聊天交付核对原文件格式。以上是待验证路径。
 - [本次增量](../../docs/dev/DECISIONS.md#277-手机渠道切换绘图原件和页面调度2026-12-30)只核对源码。待合批验证：切换搜索渠道后密钥和授权不串用，撤权后旧页失效；绘图按名改图、混合地址与内嵌图片、坏图不拖掉好图、断流不重买、重开按次序交付。浏览器逐项审批后并发，不同意或取消不外发；同页保序、结束清页、系统代理失败不换出口、VPN 切换和跳转逐跳核对。网络版清单新增读取系统网络状态权限。
 
@@ -250,28 +252,28 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 | `x86_64` Resident ELF | x86-64，6,627,368 字节，同样四个 16 KiB LOAD、12 个 JNI 导出。SHA-256 `11ca4300f023ddbe5d00d501adfbc5f9b16e16a22e6d77ffa262cde37bec4ca0` |
 | 未签名 Release APK | Gradle 9.6.0 `--offline`、Kotlin/Compose、javac `-Werror`、`lintVitalRelease` 和打包成功。每个 ABI 一份 Resident 与一份 AndroidX graphics，四个 `.so` 不压缩，ELF 机器类型、16 KiB LOAD、`zipalign -c -P 16 -v 4` 和包内逐字节摘要检查通过。DEX 有启动面板、Worker、快捷回复接收器和两个桥，无 JVM/Robolectric 测试替身。 |
 | 合并清单 | minSdk 26、targetSdk 37；`PanelActivity` 为启动页，`NotificationReply` 与可授予临时 URI 的 `CameraOutputProvider` 均非导出，Startup 元数据包含 WorkManager 初始化器。声明通知和录音权限，麦克风和相机可选；仅查询系统朗读和识别服务。合并唤醒锁、网络状态、开机广播、前台服务和应用签名保护的动态接收器权限；没有 `INTERNET`、`CAMERA` 或外部存储、照片库读写权限。 |
-| [系统朗读](tests/android/PanelReaderTest.kt) | API 35 沙箱 4/4。用 Android TTS 替身记录逐段收到的文字，核对仅答复、代理对不拆分、暂停后只重读当前段，以及换答复、失焦、锁定、迟到回调和超时。网络音色、未安装或缺少音色均未收到文本，中途变更音色不能拿到下一段。 |
-| [本机听写](tests/android/PanelDictationTest.kt) | API 35 沙箱 4/4。用系统识别替身核对无设备内能力不申请麦克风、授权后不自行启动、听写抢占朗读、仅首个最终候选追加一次。中间结果、撤权、锁定、失焦、暂停、原稿变化、旧监听器和超时不能改草稿。未使用真实麦克风、系统语音服务、扬声器或云端模型。 |
-| [Robolectric 框架测试](tests/android/MobilePlatformTest.kt) | API 35 主机沙箱 8/8。核对通知可见性、锁定与权限变化、单次可变回复意图、旧卡与进程内目标丢失、外来启动参数、窗口票失效、文档本地选择意图与读取中/结束撤权和超限。另存区分取消、无文档和缺写权限；96 KiB 样本逐字节相符，第一块后撤权即停。相机启动失败或取消后地址作废，锁定时不能打开，读取的临时文件在返回时已删除。使用 WorkManager 初始化器及实际工作记录核对去重、撤销后旧编号失效；不是系统真实调度。 |
-| [面板到内核](tests/android/PanelJourneyTest.kt) | 2/2。API 35 沙箱用随机进程内 owner 代替 AndroidKeyStore、可计数 SSE 代替推理；实际调用 Application 串行队列、Windows JNI、Resident、临时 SQLite。其中快捷回复旅程：旧窗口不能导入；原家重开后查到同一版本；选择模型、读聊天、过期修订不清通知、前台抑制和后台卡片通过。两次递交同一回复只新增一问一答，总共三次模型调用；换窗口仍是原助手，导出、停机、旧作业失效并无绑定重开。 |
-| [其中：转达、交付与核对](tests/android/PanelJourneyTest.kt#L65) | 原窗口失效、拒绝、重复同意及项目重名都不能写入。撤销入口后转达方不能再提交；主人仍能写入第 2 版，再单独批准按「文字、该版文件、文字」交付。用写入批准代替交付被拒；发布前不可取件，重开宿主后可按原回执下载，撤回后旧回执被拒、历史入口消失。模拟断流后旧窗口不能核对，新窗口按原操作记录回执，不产生答复，六次调用无重发。通过窗口协议操作，未模拟 Android 杀进程。 |
-| [Compose 听写到写入](tests/android/PanelScreenTest.kt#L692) | API 35、411×915 mdpi 主机沙箱。测试用临时家、新窗口及键库、语音、推理替身，按语义标识定位按钮，向 Compose 视图发送按下和抬起事件；文本编辑用语义输入，不模拟系统键盘。点开助手、听写期间发送禁用；文字入草稿后模型调用和历史新增均为零。编辑再点发送，从原聊天看见文件名和待写正文，失焦时不能同意，批准前没有文件。重新聚焦点同意，实际 JNI / SQLite 只有一问一答和第 1 版文件，摘要符合预览，朗读只收到答复，模型恰好调用两次（请求写入、回答）。最初沙箱漏布局，按钮虽在语义树却是空矩形；每帧先完成布局再命中非空区域，增加失焦检查后单项连续 3 轮通过。不曾驱动真实前台或触屏。 |
-| [Compose 拍照到项目](tests/android/PanelScreenTest.kt#L128) | API 35 沙箱打开原私聊工作文件，实际进入暂停、停止和返回流程。用系统相机意图的输出地址经 ContentResolver 写入合成的 1600×800 JPEG；仅写、不可读、不可重开，不接受其他地址。取消、无输出、截断、放弃预览、暂停确认均无文件；失焦不能保存。确认后首版文件与输入原图的长度和 SHA-256 一致，聊天无新增；相机遮挡期间熄屏，解锁后旧地址也不能打开。使用 Android 图形原生后端，不是真机相机、相册、授权代理或跨应用实测。 |
-| [静态网页文档](tests/android/StaticHtmlTest.kt) | 纯 JVM 2/2。解析生成文档，核对基本排版和已转义文本、无来源属性和活动元素、策略只允许固定样式。空白、无可见内容、按 UTF-8 超限、过深、过多节点、实体转义后超限均无截断预览。 |
-| [Compose 网页核对](tests/android/PanelScreenTest.kt#L397) | API 35 沙箱 3/3。列表打开后另一所有者视图才提交请求，点原助手仍查到该项。预览中没有批准/拒绝控件，直接调用原核对对象也不能批准。核对交给 WebView 的重建文档、脚本及存储设置；直接调用导航和请求拦截器验证 HTTPS、file、content、intent 被拒。失焦、暂停、系统返回、点返回和另一视图停止工作均验证销毁。换窗口、返回列表找回后须再次核对；项目新增同名时只能拒绝，停止及拒绝均无文件、一次模型调用。单独同意后仅有第 1 版，SHA-256 与含脚本的原文一致，模型恰好调用两次。WebView 是 Robolectric 替身，未验证 Chromium 实际绘制、网络拦截或系统返回手势。 |
-| [Compose 前台网页交接](tests/android/PanelScreenTest.kt#L516) | 4/4。测试保持一次模型调用进行中，另从可信入口提议离线页面。错误的家、同名助手、工作、操作或没有原聊天时不打开。跳过、忙碌、失焦、旧回调、关闭、撤回、停止和页面未显示超时均不算交回。仅可见页明确交回得到成功。沙箱按实测容器尺寸为 WebView 布局，手动通知页面可见；未跑 Chromium 或由助手工具发起。 |
-| [Compose 交付到另存](tests/android/PanelScreenTest.kt#L278) | 1/1。分别点同意写入和允许发送，再从原回答打开交付。系统选择器由沙箱回传，写入目标是内存流。取消、只读授权、返回未聚焦均未打开输出。只写一个字节就抛出异常时显示错误；手动重选后，中文、CRLF 和表情逐字节相同。核对成功与错误提示的无障碍状态，三次模型调用无增加。未实测系统文件提供器、权限代理或读屏服务。 |
+| [系统朗读](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelReaderTest.kt) | API 35 沙箱 4/4。用 Android TTS 替身记录逐段收到的文字，核对仅答复、代理对不拆分、暂停后只重读当前段，以及换答复、失焦、锁定、迟到回调和超时。网络音色、未安装或缺少音色均未收到文本，中途变更音色不能拿到下一段。 |
+| [本机听写](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelDictationTest.kt) | API 35 沙箱 4/4。用系统识别替身核对无设备内能力不申请麦克风、授权后不自行启动、听写抢占朗读、仅首个最终候选追加一次。中间结果、撤权、锁定、失焦、暂停、原稿变化、旧监听器和超时不能改草稿。未使用真实麦克风、系统语音服务、扬声器或云端模型。 |
+| [Robolectric 框架测试](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/MobilePlatformTest.kt) | API 35 主机沙箱 8/8。核对通知可见性、锁定与权限变化、单次可变回复意图、旧卡与进程内目标丢失、外来启动参数、窗口票失效、文档本地选择意图与读取中/结束撤权和超限。另存区分取消、无文档和缺写权限；96 KiB 样本逐字节相符，第一块后撤权即停。相机启动失败或取消后地址作废，锁定时不能打开，读取的临时文件在返回时已删除。使用 WorkManager 初始化器及实际工作记录核对去重、撤销后旧编号失效；不是系统真实调度。 |
+| [面板到内核](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelJourneyTest.kt) | 2/2。API 35 沙箱用随机进程内 owner 代替 AndroidKeyStore、可计数 SSE 代替推理；实际调用 Application 串行队列、Windows JNI、Resident、临时 SQLite。其中快捷回复旅程：旧窗口不能导入；原家重开后查到同一版本；选择模型、读聊天、过期修订不清通知、前台抑制和后台卡片通过。两次递交同一回复只新增一问一答，总共三次模型调用；换窗口仍是原助手，导出、停机、旧作业失效并无绑定重开。 |
+| [其中：转达、交付与核对](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelJourneyTest.kt#L65) | 原窗口失效、拒绝、重复同意及项目重名都不能写入。撤销入口后转达方不能再提交；主人仍能写入第 2 版，再单独批准按「文字、该版文件、文字」交付。用写入批准代替交付被拒；发布前不可取件，重开宿主后可按原回执下载，撤回后旧回执被拒、历史入口消失。模拟断流后旧窗口不能核对，新窗口按原操作记录回执，不产生答复，六次调用无重发。通过窗口协议操作，未模拟 Android 杀进程。 |
+| [Compose 听写到写入](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelScreenTest.kt#L692) | API 35、411×915 mdpi 主机沙箱。测试用临时家、新窗口及键库、语音、推理替身，按语义标识定位按钮，向 Compose 视图发送按下和抬起事件；文本编辑用语义输入，不模拟系统键盘。点开助手、听写期间发送禁用；文字入草稿后模型调用和历史新增均为零。编辑再点发送，从原聊天看见文件名和待写正文，失焦时不能同意，批准前没有文件。重新聚焦点同意，实际 JNI / SQLite 只有一问一答和第 1 版文件，摘要符合预览，朗读只收到答复，模型恰好调用两次（请求写入、回答）。最初沙箱漏布局，按钮虽在语义树却是空矩形；每帧先完成布局再命中非空区域，增加失焦检查后单项连续 3 轮通过。不曾驱动真实前台或触屏。 |
+| [Compose 拍照到项目](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelScreenTest.kt#L128) | API 35 沙箱打开原私聊工作文件，实际进入暂停、停止和返回流程。用系统相机意图的输出地址经 ContentResolver 写入合成的 1600×800 JPEG；仅写、不可读、不可重开，不接受其他地址。取消、无输出、截断、放弃预览、暂停确认均无文件；失焦不能保存。确认后首版文件与输入原图的长度和 SHA-256 一致，聊天无新增；相机遮挡期间熄屏，解锁后旧地址也不能打开。使用 Android 图形原生后端，不是真机相机、相册、授权代理或跨应用实测。 |
+| [静态网页文档](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/StaticHtmlTest.kt) | 纯 JVM 2/2。解析生成文档，核对基本排版和已转义文本、无来源属性和活动元素、策略只允许固定样式。空白、无可见内容、按 UTF-8 超限、过深、过多节点、实体转义后超限均无截断预览。 |
+| [Compose 网页核对](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelScreenTest.kt#L397) | API 35 沙箱 3/3。列表打开后另一所有者视图才提交请求，点原助手仍查到该项。预览中没有批准/拒绝控件，直接调用原核对对象也不能批准。核对交给 WebView 的重建文档、脚本及存储设置；直接调用导航和请求拦截器验证 HTTPS、file、content、intent 被拒。失焦、暂停、系统返回、点返回和另一视图停止工作均验证销毁。换窗口、返回列表找回后须再次核对；项目新增同名时只能拒绝，停止及拒绝均无文件、一次模型调用。单独同意后仅有第 1 版，SHA-256 与含脚本的原文一致，模型恰好调用两次。WebView 是 Robolectric 替身，未验证 Chromium 实际绘制、网络拦截或系统返回手势。 |
+| [Compose 前台网页交接](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelScreenTest.kt#L516) | 4/4。测试保持一次模型调用进行中，另从可信入口提议离线页面。错误的家、同名助手、工作、操作或没有原聊天时不打开。跳过、忙碌、失焦、旧回调、关闭、撤回、停止和页面未显示超时均不算交回。仅可见页明确交回得到成功。沙箱按实测容器尺寸为 WebView 布局，手动通知页面可见；未跑 Chromium 或由助手工具发起。 |
+| [Compose 交付到另存](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/tests/android/PanelScreenTest.kt#L278) | 1/1。分别点同意写入和允许发送，再从原回答打开交付。系统选择器由沙箱回传，写入目标是内存流。取消、只读授权、返回未聚焦均未打开输出。只写一个字节就抛出异常时显示错误；手动重选后，中文、CRLF 和表情逐字节相同。核对成功与错误提示的无障碍状态，三次模型调用无增加。未实测系统文件提供器、权限代理或读屏服务。 |
 | Windows JVM JNI | JBR `-Xcheck:jni` 通过。真实 DLL / SQLite：关闭视图不关家、重开保留身份与联系人、错 owner/缺家拒绝、无模型不接单、两类导出、并发启停和无效句柄。另验转达成功只返回空确认、撤销后拒绝，销毁和停机使旧句柄失效，不影响其他入口。 |
 | Windows JVM 模型传输 | 用 [ModelProbe](tests/ModelProbe.java) 的 Chat Completions SSE 真实帧格式验证：错 owner、家、服务修订及意图端点被拒；登记不等于可用；明确绑定后选择模型，通过原回执保存完成答复。Java 异常、截断、超时记为未确认；Stop 与 close 在传输截止前中断等待，故意忽略中断的回调不与后续会话重叠。默认重开无传输，明确重绑后按原请求号核对已答/未确认均不重发。仅临时随机样本，已清理。 |
 | Rust 工作区 | [Windows 离线 Release、格式、Clippy 和分项结果](../README.md#windows-离线工作区检查)，另计于 Android 主机套件之外。 |
 
-本轮 Release 主机测试 **30 通过、0 失败、0 跳过**（28 个 API 35 沙箱用例、2 个纯 JVM 用例）。本机[未签名对齐 APK](target/android-package/a499cf5b3a84436cb278a2d683baafc7/dalapp-mobile-unsigned-aligned.apk)为 23,189,288 字节，SHA-256 `e11217cacd3e43675521600c200ed21462924dbd49fd0f3d46dec6df8d6dd092`，无 Linux 内包。[打包检查](android.ps1#L217)要求 DEX 含前台网页、`PrivateReply`、`SaveLocalDocument` 和 `Recovery` 等入口，排除测试类，并从合并清单检查权限。[主机测试报告](target/gradle/build/reports/tests/testReleaseUnitTest/index.html)和包均忽略，不作为源码交付。未联网、签名、安装或启动 Android。两种 64 位 ABI 都仅有构建证据；[复现、现有 ABI 对照与设备缺口](README.md#离线复现windows)。
+本轮 Release 主机测试 **30 通过、0 失败、0 跳过**（28 个 API 35 沙箱用例、2 个纯 JVM 用例）。本机未签名对齐 APK（当时路径 `target/android-package/a499cf5b3a84436cb278a2d683baafc7/dalapp-mobile-unsigned-aligned.apk`）为 23,189,288 字节，SHA-256 `e11217cacd3e43675521600c200ed21462924dbd49fd0f3d46dec6df8d6dd092`，无 Linux 内包。[打包检查](android.ps1#L217)要求 DEX 含前台网页、`PrivateReply`、`SaveLocalDocument` 和 `Recovery` 等入口，排除测试类，并从合并清单检查权限。主机测试报告（当时路径 `target/gradle/build/reports/tests/testReleaseUnitTest/index.html`）和包均忽略，不作为源码交付。未联网、签名、安装或启动 Android。两种 64 位 ABI 都仅有构建证据；[复现、现有 ABI 对照与设备缺口](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/README.md#离线复现windows)。
 
 **另存复验。** 先复跑交接版本，原有 28 项全部通过。新增用例在原实现上复现：系统返回成功但只给读权限，与主动取消都得到空结果，用户没有提示。改为只有主动取消静默返回。定向复验后重新打包，完整结果见上。
 
 **焦点复验。** 核对对象开始独立检查焦点后，旅程测试改用挂载的窗口；首次合跑时接下来的听写用例未找到启动按钮。挂载者退出后排空末帧，再交还沙箱时钟；定向 8 项通过，增加外部停止后再跑完整套件。未改动启动按钮的判断条件或测试等待时限。
 
-**拍照复验中发现的差异。** AndroidX 1.13 的 `TakePicture` 默认读写皆授予，实际意图断言首次得到 `3`，现显式只给写入 `2`，并在提供器独立拒绝读模式。旧图形替身没通过 JPEG 边界检查，改用原生图形而非放宽检查。混用两套图形模式会让不同类加载器重复加载同一 JNI DLL，因此整个测试进程[统一图形模式](android/build.gradle.kts#L82)。相机未返回时进度动画会让沙箱自动派帧不退出，改在窗口挂载后按虚拟时钟推进，结束时排空末帧；JNI 队列另按真实时限等可见状态。两项触控用例合跑连续 3 轮通过，再增加熄屏中断，定向复验通过。
+**拍照复验中发现的差异。** AndroidX 1.13 的 `TakePicture` 默认读写皆授予，实际意图断言首次得到 `3`，现显式只给写入 `2`，并在提供器独立拒绝读模式。旧图形替身没通过 JPEG 边界检查，改用原生图形而非放宽检查。混用两套图形模式会让不同类加载器重复加载同一 JNI DLL，因此整个测试进程[统一图形模式](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/native/mobile/android/build.gradle.kts#L82)。相机未返回时进度动画会让沙箱自动派帧不退出，改在窗口挂载后按虚拟时钟推进，结束时排空末帧；JNI 队列另按真实时限等可见状态。两项触控用例合跑连续 3 轮通过，再增加熄屏中断，定向复验通过。
 
 ## Linux 可选供包切片
 
@@ -357,7 +359,7 @@ Windows x64；缓存 Rust 1.101.0、JBR 21.0.10、NDK 28.2.13676358、Android SD
 
 ### 联合候选的证据边界
 
-**旧包边界**：[旧版读写范围](../../docs/dev/ARCHITECTURE.md#存储与便携备份)。仓库中的[旧安卓 V5 样本](../../core/data/src/test/resources/dalapp-backup-v5.zip) SHA-256 为 `11ea762d7c29deab914a795d608ff154e615a9ddc8ca177945a8ade09167f478`，静态读取包含清单和六个条目，联合步骤按[只读盘点](../../tools/cutover/legacy_inventory.py)核对。尚缺主人确认保留的实际 V6 样本与独立资料清单，盘点不能代替旧资料迁入。
+**旧包边界**：[旧版读写范围](../../docs/dev/ARCHITECTURE.md#存储与便携备份)。历史版本的[旧安卓 V5 样本](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/core/data/src/test/resources/dalapp-backup-v5.zip) SHA-256 为 `11ea762d7c29deab914a795d608ff154e615a9ddc8ca177945a8ade09167f478`，静态读取包含清单和六个条目，联合步骤按[只读盘点](https://github.com/Hhhhenrry-HA/Dalapp/blob/2643715cb2c8b84af15301fe726de44b84e9b37e/tools/cutover/legacy_inventory.py)核对。尚缺主人确认保留的实际 V6 样本与独立资料清单，盘点不能代替旧资料迁入。
 
 **已有第六批证据（`0e90de7`）**：[云端联合供包](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52784520674)完成 Linux AMD64 / ARM64 各自重建与用户服务演练、Rust 工作区与 JNI、Android 双 64 位原页和 APK 核验。[安卓报告](https://github.com/Hhhhenrry-HA/Dalapp/actions/runs/52784520674/artifacts/18257666654)的原页旅程 XML 无失败、错误或跳过；按[原入口](#原入口与共享内核)记录主机覆盖。编译和运行图中的旧业务依赖为 0 / 0，受检 DEX 未出现旧执行器、独立面板或测试替身，APK 内两个 Linux 宿主均与清单一致。Windows 失败位置、包体和新旧差异见[切换前对照](../../docs/dev/P0_BASELINE.md#第七批切换前对照)。
 

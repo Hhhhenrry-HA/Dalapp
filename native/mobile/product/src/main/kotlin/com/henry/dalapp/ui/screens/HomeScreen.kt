@@ -169,7 +169,7 @@ private fun Directory(
                     PrimaryName(row.name)
                     val linked = counts
                     val info = when {
-                        row.host != null -> row.host.text("name").ifBlank { stringResource(R.string.peer_server) }
+                        row.host != null -> row.host.name.ifBlank { stringResource(R.string.peer_server) }
                         row.room == null -> stringResource(R.string.resident_local)
                         linked == null || (row.members == 0 && row.room !in linked) -> stringResource(R.string.group_details)
                         else -> stringResource(R.string.home_group_count, row.members + (linked[row.room] ?: 0))

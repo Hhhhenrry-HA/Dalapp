@@ -1,9 +1,9 @@
 //! Both the approved tool and the foreground player use the same wire format.
-use super::{KEY, Profile, Settings, protocol};
+use super::{KEY, VoiceProfile, VoiceSettings, protocol};
 use crate::{Bridge, Code};
 use dalapp_kernel::{
     Error, Result,
-    chat::ContactVoice,
+    chat::{ContactVoice, TtsProvider},
     resources::{Control, Outcome, Review, VoiceGenerator},
 };
 use dalapp_resident::{Dispatch, Http, ToolHost};
@@ -70,7 +70,7 @@ impl Voice {
         })
     }
 
-    fn settings(&self, binding: Option<&ContactVoice>) -> Result<Option<Settings>> {
+    fn settings(&self, binding: Option<&ContactVoice>) -> Result<Option<VoiceSettings>> {
         let mut env = self
             .vm
             .attach_current_thread()
@@ -78,8 +78,9 @@ impl Voice {
         let Some(bytes) = crate::assembly::load_bytes(&mut env, self.vault.as_obj(), KEY)? else {
             return Ok(None);
         };
-        let mut saved: Settings = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
-        if !matches!(saved.output.as_str(), "FISH_AUDIO" | "OPENAI") {
+        let mut saved: VoiceSettings =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
+        if !saved.output.cloud() {
             return Ok(None);
         }
         match saved.select_voice(binding) {
@@ -90,20 +91,21 @@ impl Voice {
     }
 }
 
-impl Settings {
+impl VoiceSettings {
     // The binding is only a selection, never a second copy of a service or credential.
     pub(super) fn select_voice(&mut self, binding: Option<&ContactVoice>) -> Bridge<()> {
         if binding.is_some_and(|v| v.provider != self.output) {
             return Err(Code::Conflict);
         }
-        if !matches!(self.output.as_str(), "FISH_AUDIO" | "OPENAI") {
+        if !self.output.cloud() {
             return Ok(());
         }
         let profile = self.voices.get_mut(&self.output).ok_or(Code::Storage)?;
         if let Some(choice) = binding {
             profile.voice_id.clone_from(&choice.voice_id);
         }
-        if profile.api_key.is_empty() || self.output == "FISH_AUDIO" && profile.voice_id.is_empty()
+        if profile.api_key.is_empty()
+            || self.output == TtsProvider::FISH_AUDIO && profile.voice_id.is_empty()
         {
             return Err(Code::Missing);
         }
@@ -119,8 +121,8 @@ struct Model<'a> {
     style: bool,
 }
 impl<'a> Model<'a> {
-    fn choice(profile: &'a Profile, kind: &str) -> Self {
-        let fish = kind == "FISH_AUDIO";
+    fn choice(profile: &'a VoiceProfile, kind: TtsProvider) -> Self {
+        let fish = kind == TtsProvider::FISH_AUDIO;
         let name = match (profile.model.as_str(), fish) {
             ("", true) => FISH,
             ("", false) => OPENAI,
@@ -155,8 +157,8 @@ impl<'a> Model<'a> {
     }
 }
 pub(super) fn payload(
-    profile: &Profile,
-    kind: &str,
+    profile: &VoiceProfile,
+    kind: TtsProvider,
     req: &Value,
     headers: &mut Vec<(&'static str, String)>,
 ) -> Bridge<Vec<u8>> {
@@ -231,7 +233,7 @@ impl VoiceGenerator for Voice {
         let Some(settings) = self.settings(binding)? else {
             return Ok(None);
         };
-        let model = Model::choice(&settings.voices[&settings.output], &settings.output);
+        let model = Model::choice(&settings.voices[&settings.output], settings.output);
         let mut fields = json!({
             "text":{"type":"string","minLength":1,"maxLength":SPEECH_LIMIT,"description":"Spoken words only, without markup."},
             "speed":{"type":"number","minimum":model.min,"maximum":model.max},
@@ -260,11 +262,12 @@ impl VoiceGenerator for Voice {
             return Ok(Outcome::NotSent);
         }
         let profile = &settings.voices[&settings.output];
-        let Ok(url) = protocol::endpoint(profile, &settings.output, false) else {
+        let Ok(url) = protocol::endpoint(profile, protocol::Provider::Output(settings.output))
+        else {
             return Ok(Outcome::NotSent);
         };
         let mut headers = vec![("Authorization", format!("Bearer {}", profile.api_key))];
-        let Ok(body) = payload(profile, &settings.output, req, &mut headers) else {
+        let Ok(body) = payload(profile, settings.output, req, &mut headers) else {
             return Ok(Outcome::NotSent);
         };
         match ToolHost::transfer(

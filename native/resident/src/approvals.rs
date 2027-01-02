@@ -5,12 +5,37 @@ use dalapp_kernel::{
     Error, Result, Target,
     resources::{Control, Decision, Item, McpTool, Outcome, Request, ResourceHost, Review},
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Condvar, Mutex, atomic::Ordering},
     time::Duration,
 };
+
+/// A resource the reviewed call would read, named for the owner.
+#[derive(Serialize)]
+pub struct ReviewResource {
+    id: String,
+    revision: i64,
+    name: String,
+    kind: dalapp_kernel::resources::Kind,
+}
+
+/// A tool call waiting for the owner. The preview itself is fetched on demand.
+#[derive(Serialize)]
+pub struct PendingTool {
+    operation: String,
+    target: Target,
+    pub run: i64,
+    call: dalapp_kernel::chat::ToolCall,
+    recipient: Option<dalapp_kernel::resources::Audience>,
+    /// Releasing a reply to a recipient, not an ordinary tool.
+    delivery: bool,
+    resources: Vec<ReviewResource>,
+    previous: Option<dalapp_kernel::resources::FileVersion>,
+    source: Option<dalapp_kernel::resources::FileVersion>,
+}
 
 struct Waiting {
     view: Arc<Review>,
@@ -38,7 +63,7 @@ pub(super) struct Inbox {
     changed: Condvar,
 }
 impl Inbox {
-    pub fn pending(&self) -> Result<Vec<Value>> {
+    pub fn pending(&self) -> Result<Vec<PendingTool>> {
         let views: Vec<_> = self
             .entries
             .lock()
@@ -47,13 +72,29 @@ impl Inbox {
             .filter(|v| v.answer.is_none())
             .map(|v| v.view.clone())
             .collect();
-        Ok(views.iter().map(|view| {
-            let resources: Vec<_> = view.resources.iter()
-                .map(|v| json!({"id":v.id,"revision":v.revision,"name":v.name,"kind":v.kind}))
-                .collect();
-            json!({"operation":view.operation,"target":view.target,"run":view.run,"call":view.call,
-                "recipient":view.audience,"delivery":view.delivery(),"resources":resources,"previous":view.previous,"source":view.source})
-        }).collect())
+        Ok(views
+            .iter()
+            .map(|view| PendingTool {
+                operation: view.operation.clone(),
+                target: view.target.clone(),
+                run: view.run,
+                call: view.call.clone(),
+                recipient: view.audience.clone(),
+                delivery: view.delivery(),
+                resources: view
+                    .resources
+                    .iter()
+                    .map(|v| ReviewResource {
+                        id: v.id.clone(),
+                        revision: v.revision,
+                        name: v.name.clone(),
+                        kind: v.kind,
+                    })
+                    .collect(),
+                previous: view.previous.clone(),
+                source: view.source.clone(),
+            })
+            .collect())
     }
     // Only return the operation id during polling. Resolve the exact review on
     // demand; never send the entire owner's inbox to one conversation.
@@ -176,7 +217,10 @@ impl ResourceHost for Core {
             Decision::Reject(&self.owner)
         })
     }
-    fn mcp_destination(&self, item: &Item) -> Option<Value> {
+    fn mcp_destination(
+        &self,
+        item: &Item,
+    ) -> Result<Option<dalapp_kernel::resources::ReviewedDevice>> {
         self.ports.resources.host().mcp_destination(item)
     }
     fn group_mcp(&self, item: &Item) -> bool {

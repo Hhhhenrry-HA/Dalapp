@@ -16,6 +16,57 @@ mod tasks;
 #[path = "channels/tools.rs"]
 mod tools;
 
+#[test]
+fn group_draft_survives_reopen_and_late_clear_after_share() -> Result<()> {
+    use dalapp_kernel::inbox::GroupDraftEdit;
+    let l = Lab::new()?;
+    let group = l
+        .home
+        .create_group(&l.owner, "team", &[l.a.clone(), l.b.clone()], false)?;
+    let address = format!("group:{}", group.id);
+    let edit = |text: &str, mentions| GroupDraftEdit {
+        text: text.into(),
+        files: vec![],
+        mentions,
+        everyone: false,
+    };
+    let initial = l
+        .home
+        .save_group_draft(&l.owner, &address, None, edit("body", vec![]))?
+        .unwrap();
+    let l = l.reopen()?;
+    let restored = l.home.draft(&l.owner, &address, None)?;
+    assert!(restored.as_ref() == Some(&initial));
+    let same = l
+        .home
+        .save_group_draft(&l.owner, &address, restored, edit("body", vec![]))?;
+    assert!(same.as_ref() == Some(&initial));
+    let mentions = vec![l.b.assistant.clone()];
+    let sent = l
+        .home
+        .save_group_draft(&l.owner, &address, same, edit("body", mentions.clone()))?
+        .unwrap();
+    assert_ne!(
+        initial.group.unwrap().request,
+        sent.group.as_ref().unwrap().request
+    );
+    let shared = l
+        .home
+        .accept_share(&l.owner, &address, "more".into(), vec![])?;
+    let current = shared.group.as_ref().unwrap();
+    assert_ne!(current.request, sent.group.as_ref().unwrap().request);
+    assert_eq!(current.mentions, mentions);
+    assert_eq!(shared.text, "body\nmore");
+    assert!(matches!(
+        l.home
+            .save_group_draft(&l.owner, &address, Some(sent), edit("", vec![])),
+        Err(Error::Stale)
+    ));
+    let l = l.reopen()?;
+    assert!(l.home.draft(&l.owner, &address, None)? == Some(shared));
+    Ok(())
+}
+
 const SERVICE: &str = "offline";
 struct Local;
 impl ResourceHost for Local {}
@@ -253,7 +304,10 @@ fn typed_mentions_freeze_a_shared_public_prefix_but_never_private_work() -> Resu
     );
     assert_eq!(h.group_page(k, &group, Some(event), "林", 1)?[0].id, plain);
     assert!(h.group_page(k, &group, Some(plain), "林", 1)?.is_empty());
-    let private = l.answer(l.direct(&l.a, "private-next")?, &"private answer".repeat(160))?;
+    let private = l.answer(
+        l.direct(&l.a, "private-next")?,
+        &"private answer".repeat(160),
+    )?;
     assert!(
         sees(&private, "PRIVATE_A")
             && !sees(&private, "MEMBER_A_ONLY")
@@ -262,19 +316,24 @@ fn typed_mentions_freeze_a_shared_public_prefix_but_never_private_work() -> Resu
     assert!(h.history(k, &l.a, "PUBLIC", None, 100)?.records.is_empty());
     let keep = l.direct(&l.a, "自己的新提问")?;
     l.answer(keep, &"保存最新一条".repeat(1200))?;
-    let observed = h.timeline(k,&l.a,"",None,1)?;
+    let observed = h.timeline(k, &l.a, "", None, 1)?;
     let stamp = dalapp_kernel::chat::Seen {
-        selection:observed.selection, policy:observed.policy, history:observed.revision,
-        compaction:Some(h.compression_preference(k)?),
+        selection: observed.selection,
+        policy: observed.policy,
+        history: observed.revision,
+        compaction: Some(h.compression_preference(k)?),
     };
-    let compact = h.compact_private(k,&l.a,"manual",&stamp,&[(SERVICE,1)], false)?;
-    let writer = Model(|req:&Request| {
-        assert!(sees(req,"private-next"));
-        assert!(!sees(req,"PUBLIC_") && !sees(req,"MEMBER_A_ONLY"));
-        assert!(!sees(req,"自己的新提问"));
+    let compact = h.compact_private(k, &l.a, "manual", &stamp, &[(SERVICE, 1)], false)?;
+    let writer = Model(|req: &Request| {
+        assert!(sees(req, "private-next"));
+        assert!(!sees(req, "PUBLIC_") && !sees(req, "MEMBER_A_ONLY"));
+        assert!(!sees(req, "自己的新提问"));
         Ok("旧约定".into())
     });
-    assert_eq!(h.converse(compact,&Runtime::new(SERVICE,&writer))?,Phase::Compacted);
+    assert_eq!(
+        h.converse(compact, &Runtime::new(SERVICE, &writer))?,
+        Phase::Compacted
+    );
     h.delete_group(k, &group)?;
     let timeline = h.timeline(k, &l.a, "", None, 3)?;
     assert_eq!(timeline.checkpoint.unwrap().text, "旧约定");
@@ -516,18 +575,19 @@ fn draft_meter_matches_the_next_private_and_addressed_group_request() -> Result<
     )?;
     let members = [l.a.clone(), l.b.clone()];
     let g = h.create_group(k, "team", &members, false)?;
-    let id = "12345678-1234-1234-1234-123456789abc";
+    let input = h.prepare_attachment(k, Some("记录.txt".into()), Some("text/plain".into()))?;
+    let id = &input.id;
     std::fs::write(
         l.dir.path().join("isolated").join(format!("incoming-{id}")),
         "\u{feff}核对\n文件",
     )?;
-    let file = h.inspect_attachment(k, id.into(), "记录.txt".into(), "text/plain".into())?;
-    let earlier = h.group_usage(k, &g, false, GroupMeterDraft::default(), &meter)?;
+    let file = h.inspect_input(k, input, false)?;
+    let earlier = json!(h.group_usage(k, &g, false, GroupMeterDraft::default(), &meter)?);
     let draft = serde_json::from_value(json!({
         "body":"问", "files":[file], "mentions":[l.a.assistant], "base":earlier["history"]
     }))
     .unwrap();
-    let measured = h.group_usage(k, &g, false, draft, &meter)?;
+    let measured = json!(h.group_usage(k, &g, false, draft, &meter)?);
     assert!(h.group_work(k, &g, &l.a)?.is_empty());
     let expected = measured["members"]
         .as_array()
@@ -567,7 +627,8 @@ fn group_summary_uses_its_own_member_and_membership_epoch() -> Result<()> {
     let g = h.edit_group(k, Some(&group), "renamed", "NEW_RULE", &members, false)?;
     h.post_to_group(k, &g, "second", "AFTER_CHANGE", &[])?;
     h.post_to_group(k, &g, "latest", "KEEP_THIS", &[])?;
-    let usage = h.group_usage(k, &g, true, GroupMeterDraft::default(), &l.meter())?;
+    let usage =
+        serde_json::json!(h.group_usage(k, &g, true, GroupMeterDraft::default(), &l.meter())?);
     let stamp: GroupStamp = serde_json::from_value(
         usage["members"]
             .as_array()

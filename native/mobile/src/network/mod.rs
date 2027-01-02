@@ -1,8 +1,12 @@
 pub(crate) mod dns;
 mod node;
 mod prepare;
+mod protocol;
 mod route;
+mod transport;
 mod web;
+
+pub(crate) use transport::{TransportRoute, WebGateway, WebRoute};
 
 use super::{
     Bridge, Code,
@@ -13,8 +17,12 @@ use jni::{
     JNIEnv,
     objects::{JByteArray, JObject, JValue},
 };
+use protocol::{
+    NetworkAction, NetworkLatency, NetworkManagementReply, NetworkPanel, NetworkPanelNode,
+    NetworkPanelSource, NetworkPanelStatus, NetworkRequest,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     io::Read,
     sync::{Arc, RwLock},
@@ -81,51 +89,95 @@ impl State {
             )
         })
     }
-    fn view(&self, skipped: usize, broken: bool, channel: bool, installed: bool) -> Value {
-        let mut state = json!(self);
+    fn view(&self, skipped: usize, broken: bool, channel: bool, installed: bool) -> NetworkPanel {
+        use NetworkPanelStatus as Status;
+        use std::collections::{BTreeMap, BTreeSet};
         let selected = self.selected();
         let active = self.enabled && selected.is_some();
-        let split = active && self.domestic_direct && route::available();
+        let can_split = active && route::available();
+        let split = can_split && self.domestic_direct;
         let status = if broken {
-            "broken"
+            Status::Broken
         } else if self.enabled && selected.is_none() {
-            "choose"
+            Status::Choose
         } else if !channel {
-            "no_channel"
+            Status::NoChannel
         } else if !self.enabled {
             if selected.is_some() {
-                "system"
+                Status::System
             } else {
-                "unselected"
+                Status::Unselected
             }
         } else if !installed && selected.is_some_and(Node::requires_core) {
-            "missing_core"
+            Status::MissingCore
         } else if split {
-            "split"
+            Status::Split
         } else {
-            "node"
+            Status::Node
         };
-        for (row, node) in state["nodes"]
-            .as_array_mut()
-            .expect("nodes")
-            .iter_mut()
-            .zip(&self.nodes)
-        {
-            row["config"] = node::fields(&node.config);
-            let checked = Some(&node.id) == self.selected_id.as_ref();
-            row["selected"] = json!(checked);
-            row["active"] = json!(self.enabled && checked);
+        let subscriptions: BTreeSet<_> = self
+            .sources
+            .iter()
+            .filter(|source| source.url.is_some())
+            .map(|source| source.id.as_str())
+            .collect();
+        let mut single_nodes = BTreeMap::new();
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| {
+                single_nodes
+                    .entry(node.source_id.as_str())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(node.id.as_str()));
+                let checked = Some(&node.id) == self.selected_id.as_ref();
+                NetworkPanelNode {
+                    id: node.id.clone(),
+                    name: node.name.clone(),
+                    source_id: node.source_id.clone(),
+                    secret: node::fields(&node.config),
+                    copy_on_edit: subscriptions.contains(node.source_id.as_str()),
+                    selected: checked,
+                    active: self.enabled && checked,
+                }
+            })
+            .collect();
+        let sources = self
+            .sources
+            .iter()
+            .map(|source| {
+                let edit_node = if source.url.is_none() {
+                    single_nodes
+                        .get(source.id.as_str())
+                        .copied()
+                        .flatten()
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                NetworkPanelSource {
+                    id: source.id.clone(),
+                    name: source.name.clone(),
+                    secret: source.url.clone(),
+                    edit_node,
+                }
+            })
+            .collect();
+        NetworkPanel {
+            revision: self.revision,
+            enabled: self.enabled,
+            status,
+            selected: selected.map(|node| node.name.clone()),
+            nodes,
+            sources,
+            skipped_nodes: skipped,
+            rules_unavailable: active && !can_split,
+            can_toggle: !broken && (self.enabled || selected.is_some()),
+            can_test: matches!(status, Status::Node | Status::Split),
+            split,
+            can_split,
+            test_url: TEST.to_owned(),
         }
-        state["skippedNodes"] = json!(skipped);
-        state["status"] = json!(status);
-        state["selected"] = json!(selected.map(|n| &n.name));
-        state["canToggle"] = json!(!broken && (self.enabled || selected.is_some()));
-        state["canTest"] = json!(matches!(status, "node" | "split"));
-        state["canSplit"] = json!(active && route::available());
-        state["split"] = json!(split);
-        state["rulesUnavailable"] = json!(active && !route::available());
-        state["testUrl"] = json!(TEST);
-        state
     }
     fn replace(&mut self, id: &str, nodes: Vec<Node>) {
         self.nodes.retain(|node| node.source_id != id);
@@ -134,67 +186,60 @@ impl State {
             self.selected_id = None;
         }
     }
-    fn edit(&mut self, req: &Value, io: &mut Inputs<'_, '_>) -> Bridge<usize> {
-        let key = || req["id"].as_str().ok_or(Code::Invalid);
-        let value = || req["value"].as_bool().ok_or(Code::Invalid);
-        let name = || {
-            req["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| {
-                    !s.is_empty() && !s.chars().any(char::is_control) && s.chars().count() <= 256
-                })
-                .ok_or(Code::Invalid)
-        };
-        match req["action"].as_str().ok_or(Code::Invalid)? {
-            "enable" => {
-                let enabled = value()?;
-                if enabled && self.selected().is_none() {
+    fn edit(&mut self, action: &NetworkAction, io: &mut Inputs<'_, '_>) -> Bridge<usize> {
+        fn label(name: &str) -> Bridge<&str> {
+            let text = name.trim();
+            if text.is_empty() || text.chars().any(char::is_control) || text.chars().count() > 256 {
+                return Err(Code::Invalid);
+            }
+            Ok(text)
+        }
+        match action {
+            NetworkAction::Enable { value } => {
+                if *value && self.selected().is_none() {
                     return Err(Code::Missing);
                 }
-                self.enabled = enabled;
+                self.enabled = *value;
             }
-            "domestic" => {
+            NetworkAction::Domestic { value } => {
                 if !self.enabled || self.selected().is_none() {
                     return Err(Code::Missing);
                 }
-                if value()? && !route::available() {
+                if *value && !route::available() {
                     return Err(Code::Content);
                 }
-                self.domestic_direct = value()?;
+                self.domestic_direct = *value;
             }
-            "select" => {
-                let id = key()?;
-                if !self.nodes.iter().any(|n| n.id == id) {
+            NetworkAction::Select { id } => {
+                if !self.nodes.iter().any(|n| &n.id == id) {
                     return Err(Code::Stale);
                 }
-                self.selected_id = Some(id.into());
+                self.selected_id = Some(id.clone());
             }
-            "delete" => {
-                let id = key()?;
+            NetworkAction::Delete { id } => {
                 let index = self
                     .sources
                     .iter()
-                    .position(|s| s.id == id)
+                    .position(|s| &s.id == id)
                     .ok_or(Code::Stale)?;
                 self.sources.remove(index);
                 self.replace(id, Vec::new());
             }
-            "add" => {
-                let input = req["input"].as_str().ok_or(Code::Invalid)?.trim();
+            NetworkAction::Add { input, name } => {
+                let input = input.trim();
                 if input.len() > MAX {
                     return Err(Code::Budget);
                 }
                 let url = subscription(input, false)?;
                 let id = self.new_id()?;
                 let (mut nodes, skipped) = io.nodes(&id, input, url.as_ref())?;
-                let label = if req["name"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                let label = if name.trim().is_empty() {
                     url.as_ref()
                         .and_then(Url::host_str)
                         .unwrap_or(&nodes[0].name)
                         .to_string()
                 } else {
-                    name()?.to_string()
+                    label(name)?.to_string()
                 };
                 if url.is_none() && nodes.len() == 1 {
                     nodes[0].name = label.clone();
@@ -207,36 +252,39 @@ impl State {
                 self.replace(&id, nodes);
                 return Ok(skipped);
             }
-            op @ ("refresh" | "source") => {
-                let id = key()?;
+            NetworkAction::Refresh { id } | NetworkAction::Source { id, .. } => {
                 let source = self
                     .sources
                     .iter_mut()
-                    .find(|s| s.id == id)
+                    .find(|s| &s.id == id)
                     .ok_or(Code::Stale)?;
-                if op == "source" {
-                    source.name = name()?.into();
-                }
-                if op == "refresh" || req["url"].as_str() != source.url.as_deref() {
-                    let raw = if op == "refresh" {
-                        source.url.as_deref()
-                    } else {
-                        req["url"].as_str()
+                let raw = if let NetworkAction::Source { name, url, .. } = action {
+                    source.name = label(name)?.to_owned();
+                    if url == &source.url {
+                        return Ok(0);
                     }
-                    .ok_or(Code::Invalid)?;
-                    if source.url.is_none() {
-                        return Err(Code::Invalid);
-                    }
-                    let url = subscription(raw.trim(), true)?.ok_or(Code::Invalid)?;
-                    let (nodes, skipped) = io.nodes(id, "", Some(&url))?;
-                    source.url = Some(url.into());
-                    self.replace(id, nodes);
-                    return Ok(skipped);
+                    url.as_deref()
+                } else {
+                    source.url.as_deref()
                 }
+                .ok_or(Code::Invalid)?;
+                if source.url.is_none() {
+                    return Err(Code::Invalid);
+                }
+                let url = subscription(raw.trim(), true)?.ok_or(Code::Invalid)?;
+                let (nodes, skipped) = io.nodes(id, "", Some(&url))?;
+                source.url = Some(url.into());
+                self.replace(id, nodes);
+                return Ok(skipped);
             }
-            "node" => {
-                let id = key()?;
-                let label = name()?;
+            NetworkAction::Node {
+                id,
+                name,
+                fields,
+                link,
+            } => {
+                let id = id.as_str();
+                let label = label(name)?;
                 let index = self
                     .nodes
                     .iter()
@@ -250,7 +298,7 @@ impl State {
                     .position(|s| s.id == source)
                     .ok_or(Code::Stale)?;
                 let copy = self.sources[source_index].url.is_some();
-                let config = node::edited(&original.config, req)?;
+                let config = node::edited(&original.config, fields, link.as_deref())?;
                 if copy {
                     source = self.new_id()?;
                 }
@@ -414,18 +462,18 @@ impl Network {
             probes: Default::default(),
         }))
     }
-    pub(super) fn change(
+    fn change(
         self: &Arc<Self>,
         env: &mut JNIEnv,
-        req: &Value,
+        req: &NetworkRequest,
         vault: &JObject,
         codec: &JObject,
         http: Arc<dyn Http>,
         browser: &super::browser::Browser,
-    ) -> Bridge<Value> {
-        let action = req["action"].as_str().ok_or(Code::Invalid)?;
+    ) -> Bridge<NetworkManagementReply> {
+        let action = &req.operation;
         let mut old = self.state.read().map_err(|_| Code::Storage)?.clone();
-        if old.is_none() && matches!(action, "read" | "reset") {
+        if old.is_none() && matches!(action, NetworkAction::Read | NetworkAction::Reset) {
             // Empty bytes also cover an unavailable Android key. Re-read on
             // confirmation so a recovered configuration is never overwritten.
             let mut live = self.state.write().map_err(|_| Code::Storage)?;
@@ -436,19 +484,21 @@ impl Network {
         }
         let broken = old.is_none();
         let mut state = old.unwrap_or_default();
-        let installed = req["coreInstalled"] == true;
+        let installed = req.core_installed;
         let channel = self.raw.is_some();
-        if action == "read" {
-            return Ok(state.view(0, broken, channel, installed));
+        if matches!(action, NetworkAction::Read) {
+            return Ok(NetworkManagementReply::Panel(
+                state.view(0, broken, channel, installed),
+            ));
         }
-        if broken != (action == "reset") {
+        if broken != matches!(action, NetworkAction::Reset) {
             return Err(Code::Stale);
         }
-        if req["revision"].as_u64() != Some(state.revision) {
+        if req.revision != state.revision {
             return Err(Code::Stale);
         }
         let mut io = Inputs { env, codec, http };
-        if action == "test" {
+        if matches!(action, NetworkAction::Test) {
             if !state.enabled || state.selected().is_none() {
                 return Err(Code::Missing);
             }
@@ -465,9 +515,16 @@ impl Network {
                 return Err(Code::Stale);
             }
             tested?;
-            return Ok(json!({"elapsed":start.elapsed().as_millis(), "revision":state.revision}));
+            return Ok(NetworkManagementReply::Latency(NetworkLatency {
+                elapsed: i64::try_from(start.elapsed().as_millis()).map_err(|_| Code::Budget)?,
+                revision: state.revision,
+            }));
         }
-        let skipped = if broken { 0 } else { state.edit(req, &mut io)? };
+        let skipped = if broken {
+            0
+        } else {
+            state.edit(action, &mut io)?
+        };
         let mut live = self.state.write().map_err(|_| Code::Storage)?;
         if live.as_ref().map(|s| s.revision) != (!broken).then_some(state.revision) {
             return Err(Code::Stale);
@@ -502,7 +559,9 @@ impl Network {
             self.probes.retire(state.route_epoch);
             browser.retire_routes(state.route_epoch);
         }
-        Ok(state.view(skipped, false, channel, installed))
+        Ok(NetworkManagementReply::Panel(
+            state.view(skipped, false, channel, installed),
+        ))
     }
 }
 
@@ -518,7 +577,7 @@ pub(super) fn request(
         return Err(Code::Budget);
     }
     let raw = env.convert_byte_array(request).map_err(|_| Code::Invalid)?;
-    let req: Value = serde_json::from_slice(&raw).map_err(|_| Code::Invalid)?;
+    let req: NetworkRequest = serde_json::from_slice(&raw).map_err(|_| Code::Invalid)?;
     let (network, browser) = {
         let current = super::slot()?;
         current.resident(handle)?;
@@ -527,12 +586,13 @@ pub(super) fn request(
             current.browser.clone().ok_or(Code::Denied)?,
         )
     };
-    if req["action"] == "release_route" {
+    if matches!(req.operation, NetworkAction::ReleaseRoute) {
         // Only the owner-operated Android installer can use this platform bridge.
         let route = network
-            .proxy("https://github.com/", None, &Arc::default())
+            .transport("https://github.com/", &Arc::default())
             .map_err(|_| Code::Unavailable)?;
-        return super::output(env, json!({"route":route}).to_string().as_bytes());
+        let reply = protocol::ReleaseRoute { route };
+        return super::output(env, &serde_json::to_vec(&reply).map_err(|_| Code::Invalid)?);
     }
     let http = transport(env, channel, Some(network.clone()))?;
     let state = network.change(env, &req, vault, codec, http, &browser)?;

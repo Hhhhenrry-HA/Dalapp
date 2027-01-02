@@ -26,6 +26,9 @@ fn open(home: &Home, primary: &Connection) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;
         PRAGMA temp_store=MEMORY;
+        CREATE TABLE IF NOT EXISTS attachment_copies (
+            id TEXT PRIMARY KEY
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS outgoing (
             position INTEGER PRIMARY KEY AUTOINCREMENT,
             address TEXT NOT NULL,
@@ -114,7 +117,32 @@ fn open(home: &Home, primary: &Connection) -> Result<Connection> {
             finish_group_draft(home, &db, room, &request)?;
         }
     }
+    // The exclusive home writer is held. Preparing a new input must open this
+    // connection first, so these reservations all predate the current session.
+    let copies = db
+        .prepare("SELECT id FROM attachment_copies")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    release(home, &db, copies)?;
     Ok(db)
+}
+
+pub(crate) fn reserved(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM attachment_copies WHERE id=?")?
+        .exists([id])?)
+}
+
+pub(crate) fn reserve(home: &Home, db: &Connection, id: &str) -> Result<()> {
+    // Do not adopt pre-existing files, including dangling links. Android also
+    // opens the destination exclusively before copying any provider bytes.
+    match std::fs::symlink_metadata(home.root.join(format!("incoming-{id}"))) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+        Ok(_) => return Err(Error::Conflict),
+    }
+    db.execute("INSERT INTO attachment_copies(id) VALUES(?)", [id])?;
+    Ok(())
 }
 
 pub(crate) fn finish_group_draft(
@@ -135,12 +163,12 @@ pub(crate) fn finish_group_draft(
     Ok(())
 }
 
-/// Only prune staged originals after a durable handoff or an explicit discard.
+/// Only prune registered copies after handoff, discard or interrupted staging.
 /// A pending offer stays referenced by outgoing until the receiving journal
 /// has acknowledged it, even across a process restart.
 pub(crate) fn release(home: &Home, db: &Connection, ids: Vec<String>) -> Result<()> {
     for id in ids {
-        if !crate::chat::attachments::valid_id(&id) {
+        if !crate::chat::attachments::valid_id(&id) || !reserved(db, &id)? {
             continue;
         }
         let busy=db.prepare_cached(
@@ -158,6 +186,8 @@ pub(crate) fn release(home: &Home, db: &Connection, ids: Vec<String>) -> Result<
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
+        // A crash after unlink but before this commit is safe to replay.
+        db.execute("DELETE FROM attachment_copies WHERE id=?", [&id])?;
     }
     Ok(())
 }

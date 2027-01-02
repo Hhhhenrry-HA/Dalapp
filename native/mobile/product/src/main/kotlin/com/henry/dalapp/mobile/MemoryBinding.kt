@@ -1,65 +1,34 @@
 package com.henry.dalapp.mobile
 
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.*
-
-@Serializable
-internal data class MemoryKey(val id: String, val revision: Long)
-
-@Serializable
-internal data class MemoryRow(
-    val key: MemoryKey, val path: String, val title: String, val preview: String, val individual: Boolean,
-)
-
-@Serializable
-internal data class MemoryPage(val entries: List<MemoryRow>, val next: JsonObject?, val description_limit: Int)
-
-@Serializable
-internal data class MemoryDoc(val key: MemoryKey?, val path: String, val description: String, val body: String)
+import com.henry.dalapp.contract.resident.*
 
 internal class MemoryBinding(private val resident: AndroidResident, private val friend: String?) {
-    private fun PhoneHome.request(action: String, fields: JsonObjectBuilder.() -> Unit) = command(action) {
-        putJsonObject("book") {
-            if (friend == null) put("kind", "shared") else {
-                put("kind", "private")
-                put("target", target(friend))
-            }
-        }
-        fields()
+    private fun PhoneHome.book() = if (friend == null) WireMemoryBook.Shared
+        else WireMemoryBook.Private(recipient(friend))
+
+    suspend fun page(query: String, after: WireMemoryCursor?) = resident.read {
+        WireMemoryPage.read(command(Command.Memories(book(), query, after)))
     }
 
-    suspend fun page(query: String, after: JsonObject?) = resident.read {
-        Json.decodeFromJsonElement<MemoryPage>(request("memories") {
-            put("query", query)
-            after?.let { put("after", it) }
-        })
+    suspend fun read(key: WireMemoryKey) = resident.read {
+        WireMemoryDoc.read(command(Command.Memory(book(), key)))
     }
 
-    suspend fun read(key: MemoryKey) = resident.read {
-        Json.decodeFromJsonElement<MemoryDoc>(request("memory") { put("key", Json.encodeToJsonElement(key)) })
+    suspend fun save(edit: WireMemoryEdit) = resident.change {
+        WireMemoryDoc.read(command(Command.SaveMemory(book(), edit)))
     }
 
-    suspend fun save(doc: MemoryDoc) = resident.change {
-        Json.decodeFromJsonElement<MemoryDoc>(request("save_memory") {
-            put("edit", Json.encodeToJsonElement(doc))
-        })
-    }
-
-    suspend fun delete(key: MemoryKey) = resident.change {
-        request("delete_memory") { put("key", Json.encodeToJsonElement(key)) }
+    suspend fun delete(key: WireMemoryKey) = resident.change {
+        command(Command.DeleteMemory(book(), key))
     }
 }
 
-@Serializable
-internal data class OwnerProfile(val body: String, val revision: Long)
+internal fun WireMemoryDoc.edit() = WireMemoryEdit(key, path, description, body)
 
 internal suspend fun AndroidResident.ownerProfile() = read {
-    Json.decodeFromJsonElement<OwnerProfile>(command("owner_profile"))
+    WireOwnerProfile.read(command(Command.OwnerProfile))
 }
 
-internal suspend fun AndroidResident.saveProfile(shown: OwnerProfile, draft: String) = change {
-    Json.decodeFromJsonElement<OwnerProfile>(command("set_owner_profile") {
-        put("revision", shown.revision)
-        put("body", draft)
-    })
+internal suspend fun AndroidResident.saveProfile(shown: WireOwnerProfile, draft: String) = change {
+    WireOwnerProfile.read(command(Command.SetOwnerProfile(shown.revision, draft)))
 }

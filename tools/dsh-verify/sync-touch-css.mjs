@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 const source = resolve(process.argv[2])
 const pkg = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'))
 assert.equal(pkg.name, '@hhhhenrry/dsh-plugin-dalapp-mobile')
-const dest = 'app/src/main/res/raw'
+const dest = 'native/mobile/product/src/main/res/raw'
 // The APK is always a touch client. Retain desktop drawer behavior on wider screens.
 const styles = ['mobile', 'panels', 'reading', 'tools', 'composer'].map(name => {
   const css = readFileSync(join(source, 'src/client', `${name}.css`), 'utf8').replaceAll('\r\n', '\n')

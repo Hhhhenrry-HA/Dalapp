@@ -20,10 +20,25 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.WireAccountReply
+import com.henry.dalapp.contract.resident.WireAccountRow
+import com.henry.dalapp.contract.resident.WireDeviceCommand
+import com.henry.dalapp.contract.resident.WireDeviceOverview
+import com.henry.dalapp.contract.resident.WireDeviceService
+import com.henry.dalapp.contract.resident.WireHostReply
+import com.henry.dalapp.contract.resident.WireMcpInstallProblem
+import com.henry.dalapp.contract.resident.WireMcpInstallReply
+import com.henry.dalapp.contract.resident.WireMcpManageReply
+import com.henry.dalapp.contract.resident.WireMcpSource
+import com.henry.dalapp.contract.resident.WirePhoneReply
+import com.henry.dalapp.contract.resident.WireRemoteFileReply
+import com.henry.dalapp.contract.resident.WireTerminalAction
+import com.henry.dalapp.contract.resident.WireTerminalOpenReply
+import com.henry.dalapp.contract.resident.WireTerminalReply
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.*
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.JsonObject
 
 internal fun deviceMessage(code: String?, files: Boolean = false) = when (code) {
     "login" -> R.string.ext_ssh_login
@@ -54,72 +69,157 @@ internal fun deviceMessage(code: String?, files: Boolean = false) = when (code) 
     else -> if (files) R.string.remote_files_unknown else R.string.ext_ssh_failed
 }
 
+private fun mcpMessage(problem: WireMcpInstallProblem) = when (problem) {
+    WireMcpInstallProblem.Package -> R.string.ext_ssh_helper_package
+    WireMcpInstallProblem.Platform -> R.string.vps_platform
+    WireMcpInstallProblem.Upload -> R.string.ext_ssh_helper_upload
+    WireMcpInstallProblem.Exec -> R.string.ext_ssh_helper_exec
+    else -> deviceMessage(problem.key)
+}
+
+private fun accountMessage(reply: WireAccountReply) = when (reply) {
+    WireAccountReply.Ok, is WireAccountReply.Saved, is WireAccountReply.Probe -> 0
+    WireAccountReply.Login -> R.string.ext_ssh_login
+    WireAccountReply.Changed -> R.string.ext_ssh_changed
+    WireAccountReply.Connection -> R.string.ext_ssh_connection
+    WireAccountReply.Key -> R.string.ext_ssh_key
+    WireAccountReply.InvalidRoot -> R.string.ssh_root_invalid
+    WireAccountReply.Unavailable -> R.string.ext_ssh_offline
+    WireAccountReply.Stale -> R.string.network_edit_stale
+    is WireAccountReply.Permission -> R.string.ext_ssh_failed
+}
+
+/** What the install dialog checks: a pasted package, or an update of an installed one. */
+internal data class McpInstall(val source: WireMcpSource.Package, val account: String? = null, val installed: InstalledMcp? = null)
+
+internal data class InstalledMcp(val id: String, val version: String)
+
 internal fun Context.localDevicesAllowed() = android.os.Build.VERSION.SDK_INT < 37 ||
     checkSelfPermission(android.Manifest.permission.ACCESS_LOCAL_NETWORK) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
 internal class DeviceList(private val resident: AndroidResident, private val scope: CoroutineScope, private val context: Context) {
+    val workspaceNames = WorkspaceNames(resident)
     var permission by mutableStateOf<Pair<String, CompletableDeferred<Boolean>>?>(null)
         private set
-    var accounts by mutableStateOf(emptyList<JsonObject>())
+    var accounts by mutableStateOf(emptyList<WireAccountRow>())
         private set
-    var services by mutableStateOf(emptyList<JsonObject>())
+    var services by mutableStateOf(emptyList<WireDeviceService>())
         private set
     var issue by mutableIntStateOf(0)
     var busy by mutableStateOf(false)
         private set
 
     // Only retry the initial permission challenge. No bytes have been sent to the device.
-    suspend fun connect(op: String, input: JsonObject, interactive: Boolean = true): JsonObject? {
-        suspend fun send(): JsonObject {
-            val fields = JsonObject(input + ("lan" to JsonPrimitive(context.localDevicesAllowed())))
-            if (op == "vps") return resident.vps(context.assets, fields)
-            return resident.deviceMcp(op) {
-                fields.forEach { (key, value) -> put(key, value) }
-            }
-        }
+    private suspend fun <T> connect(input: WireDeviceCommand, interactive: Boolean = true,
+        read: (JsonObject) -> T, denied: (T) -> T? = { null }, permissionHost: (T) -> String?): T? {
+        suspend fun send() = read(resident.device(input, context.localDevicesAllowed()))
         val reply = send()
-        if (reply["status"] != JsonPrimitive("permission")) return reply
-        if (!interactive) return null
+        val host = permissionHost(reply) ?: return reply
+        if (!interactive) return denied(reply)
         val answer = CompletableDeferred<Boolean>()
-        permission = reply.string("host") to answer
+        permission = host to answer
         val allowed = try { answer.await() } finally { permission = null }
-        return if (allowed) send() else null
+        return if (allowed) send() else denied(reply)
     }
 
-    suspend fun terminal(visit: String, method: String, input: String? = null) =
-        resident.deviceMcp("terminal") {
-            put("visit", visit)
-            put("method", method)
-            if (input != null) put("input", input)
+    // Do not decode a successful packet again in the caller. Only the initial
+    // local permission challenge can ask Android to continue the same action.
+    suspend fun host(input: WireDeviceCommand, interactive: Boolean): WireHostReply =
+        checkNotNull(connect(input, interactive, WireHostReply::read, denied = { it }) {
+            (it as? WireHostReply.Permission)?.host
+        })
+
+    suspend fun phone(input: WireDeviceCommand.PhoneLink, interactive: Boolean): WirePhoneReply =
+        checkNotNull(connect(input, interactive, WirePhoneReply::read, denied = { it }) {
+            (it as? WirePhoneReply.Permission)?.host
+        })
+
+    suspend fun openTerminal(input: WireDeviceCommand): WireTerminalOpenReply? =
+        connect(input, read = { WireTerminalOpenReply.read(it) }) {
+            (it as? WireTerminalOpenReply.Permission)?.host
         }
 
-    fun request(op: String, fields: JsonObjectBuilder.() -> Unit = {}, done: (JsonObject) -> Unit = {}) {
+    suspend fun terminal(visit: String, action: WireTerminalAction): WireTerminalReply =
+        WireTerminalReply.read(resident.device(WireDeviceCommand.Terminal(visit, action)))
+
+    fun refresh() = dispatch(WireDeviceCommand.Overview) {
+        updateOverview(WireDeviceOverview.read(resident.device(WireDeviceCommand.Overview)))
+        true
+    }
+
+    fun remoteFile(input: WireDeviceCommand.Files, done: (WireRemoteFileReply) -> Unit) = dispatch(input) {
+        val reply = connect(input, read = { WireRemoteFileReply.read(it) }) {
+            (it as? WireRemoteFileReply.Permission)?.host
+        } ?: return@dispatch false
+        when (reply) {
+            is WireRemoteFileReply.Failed -> issue = deviceMessage(reply.problem.key, files = true)
+            is WireRemoteFileReply.Permission -> issue = R.string.remote_files_unknown
+            else -> done(reply)
+        }
+        true
+    }
+
+    fun manageMcp(input: WireDeviceCommand) = dispatch(input) {
+        val reply = connect(input, read = { WireMcpManageReply.read(it) }) {
+            (it as? WireMcpManageReply.Permission)?.host
+        } ?: return@dispatch false
+        when (reply) {
+            is WireMcpManageReply.Ok -> Unit
+            is WireMcpManageReply.Failed -> issue = mcpMessage(reply.problem)
+            is WireMcpManageReply.Permission -> issue = R.string.ext_ssh_failed
+        }
+        true
+    }
+
+    /** SSH account commands. Rust's reply alone decides whether the step succeeded. */
+    fun account(input: WireDeviceCommand, done: (WireAccountReply) -> Unit = {}) = dispatch(input) {
+        val result = connect(input, read = { WireAccountReply.read(it) }) {
+            (it as? WireAccountReply.Permission)?.host
+        } ?: return@dispatch false
+        issue = accountMessage(result)
+        if (issue == 0) done(result)
+        true
+    }
+
+    fun mcpInstall(input: WireDeviceCommand, done: (WireMcpInstallReply) -> Unit) = dispatch(input) {
+        val result = connect(input, read = { WireMcpInstallReply.read(it) }) {
+            (it as? WireMcpInstallReply.Permission)?.host
+        } ?: return@dispatch false
+        when (result) {
+            is WireMcpInstallReply.Failed -> issue = mcpMessage(result.problem)
+            is WireMcpInstallReply.Permission -> issue = R.string.ext_ssh_failed
+            else -> done(result)
+        }
+        true
+    }
+
+    private fun updateOverview(next: WireDeviceOverview) {
+        accounts = next.accounts
+        services = next.services
+    }
+
+    private fun dispatch(input: WireDeviceCommand, run: suspend () -> Boolean) {
         if (busy) return
-        val input = buildJsonObject(fields)
         busy = true
         issue = 0
         scope.launch {
             try {
-                val reply = connect(op, input) ?: return@launch
-                if (op != "list") {
-                    when (val code = reply.string("status")) {
-                        "ok", "probe" -> done(reply)
-                        else -> issue = deviceMessage(code, op == "files")
-                    }
+                val refresh = try {
+                    run() && input != WireDeviceCommand.Overview &&
+                        input !is WireDeviceCommand.Files && input !is WireDeviceCommand.TestAccount
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (failure: Exception) {
+                    issue = deviceMessage(failure.bindingCode(), input is WireDeviceCommand.Files)
+                    // An install with no receipt may still have a local record to inspect.
+                    input is WireDeviceCommand.Install
                 }
-                if (op == "files" || op == "test_account") return@launch
-                val next = if (op == "list") reply else resident.deviceMcp("list")
-                accounts = next.getValue("accounts").jsonArray.map { it.jsonObject }
-                services = next.getValue("services").jsonArray.map { it.jsonObject }
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) {
-                issue = deviceMessage(failure.bindingCode(), op == "files")
-                if (op == "install") {
+                if (refresh) {
                     try {
-                        val next = resident.deviceMcp("list")
-                        services = next.getValue("services").jsonArray.map { it.jsonObject }
+                        updateOverview(WireDeviceOverview.read(resident.device(WireDeviceCommand.Overview)))
                     } catch (cancel: CancellationException) { throw cancel }
-                    catch (refreshFailure: Exception) { issue = deviceMessage(refreshFailure.bindingCode()) }
+                    catch (failure: Exception) {
+                        if (issue == 0) issue = deviceMessage(failure.bindingCode())
+                    }
                 }
             } finally { busy = false }
         }
@@ -138,7 +238,7 @@ internal fun rememberDevices(resident: AndroidResident, load: Boolean = true): D
     val context = LocalContext.current
     val devices = remember(resident) { DeviceList(resident, scope, context) }
     devices.permission?.let { (host, answer) -> LocalDeviceAccess(host, answer) }
-    LaunchedEffect(devices, load) { if (load) devices.request("list") }
+    LaunchedEffect(devices, load) { if (load) devices.refresh() }
     return devices
 }
 
@@ -176,18 +276,18 @@ private fun Choice(label: String, selected: Boolean, enabled: Boolean, choose: (
 }
 
 @Composable
-internal fun InstallDeviceMcp(devices: DeviceList, source: JsonObject, cancel: () -> Unit, installed: () -> Unit) {
+internal fun InstallDeviceMcp(devices: DeviceList, install: McpInstall, cancel: () -> Unit, installed: () -> Unit) {
+    val source = install.source
     var adding by remember { mutableStateOf(false) }
-    var selected by remember { mutableStateOf(source["account"]?.jsonPrimitive?.content) }
-    var args by remember { mutableStateOf(source.getValue("arguments").toString()) }
-    var inspection by remember { mutableStateOf<JsonObject?>(null) }
+    var selected by remember { mutableStateOf(install.account) }
+    var args by remember { mutableStateOf(source.arguments.text()) }
+    var inspection by remember { mutableStateOf<WireMcpInstallReply?>(null) }
     var entry by remember { mutableStateOf<String?>(null) }
     var accepted by remember { mutableStateOf(false) }
-    val account = devices.accounts.singleOrNull { it.flag("ready") && it.string("id") == selected }
+    val account = devices.accounts.singleOrNull { it.ready && it.id == selected }
     val checked = inspection
-    val plan = checked?.getValue("plan")?.jsonObject
-    val current = source["installed"]?.jsonPrimitive?.content
-    val same = current != null && current == plan?.string("version")
+    val plan = checked as? WireMcpInstallReply.Inspected
+    val current = install.installed
     val enabled = !devices.busy
     fun reset() { inspection = null; entry = null; accepted = false; devices.issue = 0 }
     if (adding) {
@@ -203,37 +303,37 @@ internal fun InstallDeviceMcp(devices: DeviceList, source: JsonObject, cancel: (
         })) },
         text = {
             DalappDialogBody {
-                Text(source.string("package") + "@" + source.string("version"), style = MaterialTheme.typography.titleSmall)
-                if (current != null) Text(stringResource(R.string.ext_ssh_current, current))
-                devices.accounts.filter { it.flag("ready") && (current == null || it.string("id") == selected) }.forEach { row ->
-                    val id = row.string("id")
+                Text(source.`package` + "@" + source.version, style = MaterialTheme.typography.titleSmall)
+                if (current != null) Text(stringResource(R.string.ext_ssh_current, current.version))
+                devices.accounts.filter { it.ready && (current == null || it.id == selected) }.forEach { row ->
+                    val id = row.id
                     Choice(id, id == selected, enabled) { selected = id; reset() }
                 }
                 if (current == null) TextButton(enabled = enabled, onClick = { adding = true }) {
                     Text(stringResource(R.string.ext_ssh_new))
                 }
-                if (account != null) Text(account.string("pin"), style = MaterialTheme.typography.labelSmall)
+                if (account != null) Text(account.pin, style = MaterialTheme.typography.labelSmall)
                 OutlinedTextField(args, { args = it; reset() }, Modifier.fillMaxWidth(), enabled = enabled,
                     label = { Text(stringResource(R.string.ext_ssh_args)) }, maxLines = 5,
                     supportingText = { Text(stringResource(R.string.ext_ssh_args_hint)) })
-                if (checked == null || plan == null) {
-                    Text(stringResource(R.string.ext_ssh_check))
-                    Text(stringResource(R.string.ext_ssh_low), color = MaterialTheme.colorScheme.error)
-                } else if (same) {
-                    Text(stringResource(R.string.ext_ssh_latest))
-                } else {
-                    val details = checked.getValue("details").jsonObject
-                    Text(stringResource(R.string.ext_ssh_details, plan.string("version"), details.string("node"), details.string("npm")))
-                    if (details.string("engine").isNotEmpty()) Text(stringResource(R.string.ext_ssh_engine, details.string("engine")))
-                    Text(stringResource(R.string.ext_ssh_bin))
-                    plan.getValue("entries").jsonArray.forEach {
-                        val name = it.jsonPrimitive.content
-                        Choice(name, name == entry, enabled) { entry = name; accepted = false }
+                when {
+                    checked == WireMcpInstallReply.Current -> Text(stringResource(R.string.ext_ssh_latest))
+                    plan == null -> {
+                        Text(stringResource(R.string.ext_ssh_check))
+                        Text(stringResource(R.string.ext_ssh_low), color = MaterialTheme.colorScheme.error)
                     }
-                    Text(stringResource(R.string.ext_ssh_place))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(accepted, { accepted = it }, enabled = enabled && entry != null)
-                        Text(stringResource(R.string.ext_ssh_approve))
+                    else -> {
+                        Text(stringResource(R.string.ext_ssh_details, plan.version, plan.node, plan.npm))
+                        if (plan.engine.isNotEmpty()) Text(stringResource(R.string.ext_ssh_engine, plan.engine))
+                        Text(stringResource(R.string.ext_ssh_bin))
+                        plan.entries.forEach { name ->
+                            Choice(name, name == entry, enabled) { entry = name; accepted = false }
+                        }
+                        Text(stringResource(R.string.ext_ssh_place))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(accepted, { accepted = it }, enabled = enabled && entry != null)
+                            Text(stringResource(R.string.ext_ssh_approve))
+                        }
                     }
                 }
                 devices.Status()
@@ -243,20 +343,17 @@ internal fun InstallDeviceMcp(devices: DeviceList, source: JsonObject, cancel: (
             if (checked == null) {
                 TextButton(enabled = enabled && account != null, onClick = {
                     val login = account ?: return@TextButton
-                    devices.request("inspect", {
-                        put("account", login.string("id")); put("pin", login.string("pin"))
-                        put("package", source.string("package")); put("version", source.string("version"))
-                        put("args", args)
-                    }) {
+                    devices.mcpInstall(WireDeviceCommand.Inspect(login.id, login.pin,
+                        source.`package`, source.version, args, current?.id)) {
                         inspection = it
-                        entry = it.getValue("plan").jsonObject.getValue("entries").jsonArray.singleOrNull()?.jsonPrimitive?.content
+                        entry = (it as? WireMcpInstallReply.Inspected)?.default_entry
                     }
                 }) { Text(stringResource(R.string.ext_ssh_inspect)) }
-            } else if (!same) TextButton(enabled = enabled && accepted && entry != null, onClick = {
+            } else if (plan != null) TextButton(enabled = enabled && accepted && entry != null, onClick = {
                 val bin = entry ?: return@TextButton
                 reset()
-                devices.request("install", { put("nonce", checked.number("nonce")); put("entry", bin) }) {
-                    installed()
+                devices.mcpInstall(WireDeviceCommand.Install(plan.nonce, bin)) {
+                    if (it == WireMcpInstallReply.Ok) installed()
                 }
             }) { Text(stringResource(R.string.ext_ssh_confirm)) }
         },

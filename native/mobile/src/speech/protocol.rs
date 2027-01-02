@@ -1,4 +1,7 @@
-use super::{Bridge, Code, Profile, Settings};
+use super::{
+    AsrProvider, Bridge, Code, FishLanguage, FishSort, FishVoice, FishVoiceType, SpeechOperation,
+    TtsProvider, VoicePage, VoiceProfile, VoiceQuery, VoiceSettings,
+};
 use dalapp_resident::{Dispatch, Http, HttpRequest};
 use serde_json::{Value, json};
 use std::{
@@ -23,12 +26,19 @@ fn official(url: &Url) -> bool {
         .is_some_and(|v| v.trim_end_matches('.') == FISH)
 }
 
-pub(super) fn endpoint(profile: &Profile, kind: &str, input: bool) -> Bridge<Url> {
-    let (base, suffix) = match (input, kind) {
-        (true, "DEEPSEEK") => ("https://api.deepseek.com", "/tools/asr"),
-        (true, "OPENAI") => ("https://api.openai.com", "/audio/transcriptions"),
-        (false, "OPENAI") => ("https://api.openai.com", "/audio/speech"),
-        (false, "FISH_AUDIO") => ("https://api.fish.audio", "/tts"),
+#[derive(Clone, Copy)]
+pub(super) enum Provider {
+    Input(AsrProvider),
+    Output(TtsProvider),
+}
+
+pub(super) fn endpoint(profile: &VoiceProfile, kind: Provider) -> Bridge<Url> {
+    let fish = matches!(kind, Provider::Output(TtsProvider::FISH_AUDIO));
+    let (base, suffix) = match kind {
+        Provider::Input(AsrProvider::DEEPSEEK) => ("https://api.deepseek.com", "/tools/asr"),
+        Provider::Input(AsrProvider::OPENAI) => ("https://api.openai.com", "/audio/transcriptions"),
+        Provider::Output(TtsProvider::OPENAI) => ("https://api.openai.com", "/audio/speech"),
+        Provider::Output(TtsProvider::FISH_AUDIO) => ("https://api.fish.audio", "/tts"),
         _ => return Err(Code::Invalid),
     };
     let address = if profile.base_url.is_empty() {
@@ -48,7 +58,7 @@ pub(super) fn endpoint(profile: &Profile, kind: &str, input: bool) -> Bridge<Url
     {
         return Err(Code::Invalid);
     }
-    if kind == "FISH_AUDIO"
+    if fish
         && !profile.model.is_empty()
         && (!profile.model.bytes().all(|v| v.is_ascii_graphic())
             || official(&url) && !FISH_MODELS.contains(&profile.model.as_str()))
@@ -59,7 +69,7 @@ pub(super) fn endpoint(profile: &Profile, kind: &str, input: bool) -> Bridge<Url
     if !path.ends_with(suffix) {
         let prefix = if path.is_empty() {
             "/v1".to_owned()
-        } else if kind == "FISH_AUDIO" && !path.ends_with("/v1") {
+        } else if fish && !path.ends_with("/v1") {
             format!("{path}/v1")
         } else {
             path.to_owned()
@@ -69,11 +79,10 @@ pub(super) fn endpoint(profile: &Profile, kind: &str, input: bool) -> Bridge<Url
     Ok(url)
 }
 
-fn directory(url: &mut Url, req: &Value) -> Bridge<()> {
-    let page = req["page"]
-        .as_u64()
-        .filter(|p| *p > 0)
-        .ok_or(Code::Invalid)?;
+fn directory(url: &mut Url, page: usize, filter: &VoiceQuery) -> Bridge<()> {
+    if page == 0 {
+        return Err(Code::Invalid);
+    }
     let base = url
         .path()
         .trim_end_matches('/')
@@ -85,45 +94,37 @@ fn directory(url: &mut Url, req: &Value) -> Bridge<()> {
     query
         .append_pair("page_size", "50")
         .append_pair("page_number", &page.to_string());
-    let filter = &req["query"];
-    let sort = match filter["sort"].as_str() {
-        Some("POPULAR") => "task_count",
-        Some("SCORE") => "score",
-        Some("NEWEST") => "created_at",
-        _ => return Err(Code::Invalid),
+    let sort = match filter.sort {
+        FishSort::POPULAR => "task_count",
+        FishSort::SCORE => "score",
+        FishSort::NEWEST => "created_at",
     };
     query.append_pair("sort_by", sort);
-    if let Some(keyword) = filter["keyword"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        query.append_pair("title", keyword);
+    if !filter.keyword.trim().is_empty() {
+        query.append_pair("title", filter.keyword.trim());
     }
-    let language = match filter["language"].as_str() {
-        Some("CHINESE") => "zh",
-        Some("ENGLISH") => "en",
-        Some("JAPANESE") => "ja",
-        Some("ANY") => "",
-        _ => return Err(Code::Invalid),
+    let language = match filter.language {
+        FishLanguage::CHINESE => "zh",
+        FishLanguage::ENGLISH => "en",
+        FishLanguage::JAPANESE => "ja",
+        FishLanguage::ANY => "",
     };
     if !language.is_empty() {
         query.append_pair("language", language);
     }
-    match filter["type"].as_str() {
-        Some("FEMALE") => {
+    match filter.category {
+        FishVoiceType::FEMALE => {
             query.append_pair("tag", "female");
         }
-        Some("MALE") => {
+        FishVoiceType::MALE => {
             query.append_pair("tag", "male");
         }
-        Some("ALL") => {}
-        _ => return Err(Code::Invalid),
+        FishVoiceType::ALL => {}
     }
     Ok(())
 }
 
-fn multipart(audio: &[u8], profile: &Profile, openai: bool) -> Bridge<(String, Vec<u8>)> {
+fn multipart(audio: &[u8], profile: &VoiceProfile, openai: bool) -> Bridge<(String, Vec<u8>)> {
     if !audio.starts_with(b"RIFF") || audio.get(8..12) != Some(b"WAVE") {
         return Err(Code::Invalid);
     }
@@ -158,51 +159,62 @@ fn boundary_suffix(bytes: &[u8]) -> String {
 pub(super) fn run(
     http: &dyn Http,
     cancel: &Arc<AtomicBool>,
-    settings: &Settings,
-    action: &str,
-    req: &Value,
+    settings: &VoiceSettings,
+    operation: &SpeechOperation,
     audio: &[u8],
 ) -> Bridge<Vec<u8>> {
-    let input = action == "transcribe";
-    let search = action == "voices";
-    let (kind, profiles) = if input {
-        (&settings.input, &settings.inputs)
-    } else {
-        (&settings.output, &settings.voices)
+    use SpeechOperation::*;
+    let input = matches!(operation, Transcribe);
+    let search = matches!(operation, Voices { .. });
+    let speaking = matches!(operation, Speak { .. } | Preview { .. });
+    let (kind, draft) = match operation {
+        Transcribe => (Provider::Input(settings.input), None),
+        Speak { .. } => (Provider::Output(settings.output), None),
+        Voices { preview, .. } => (Provider::Output(TtsProvider::FISH_AUDIO), Some(preview)),
+        Preview {
+            provider, preview, ..
+        } => (Provider::Output(*provider), Some(preview)),
+        _ => return Err(Code::Invalid),
     };
-    let kind = if search {
-        "FISH_AUDIO"
-    } else if !input {
-        req["provider"].as_str().unwrap_or(kind)
-    } else {
-        kind
+    let saved = match kind {
+        Provider::Input(key) => settings.inputs.get(&key),
+        Provider::Output(key) => settings.voices.get(&key),
     };
-    let profile = if !input && let Some(draft) = req.get("preview") {
-        let mut p: Profile = serde_json::from_value(draft.clone()).map_err(|_| Code::Invalid)?;
-        p.resolve(profiles.get(kind))?;
-        p
+    let (profile, mut url) = if let Some(draft) = draft {
+        let mut p = draft.clone();
+        let url = p.resolve(saved, kind)?;
+        (p, url)
     } else {
-        profiles.get(kind).ok_or(Code::Invalid)?.clone()
+        let saved = saved.ok_or(Code::Missing)?;
+        (saved.clone(), endpoint(saved, kind)?)
     };
-    let mut url = endpoint(&profile, kind, input)?;
     let mut headers = Vec::new();
     if !search || (!official(&url) && !profile.api_key.is_empty()) {
         if profile.api_key.is_empty() {
-            return Err(Code::Denied);
+            return Err(Code::Missing);
         }
         headers.push(("Authorization", format!("Bearer {}", profile.api_key)));
     }
-    let body = match action {
-        "voices" => {
-            directory(&mut url, req)?;
+    let body = match operation {
+        Voices { page, query, .. } => {
+            directory(&mut url, *page, query)?;
             Vec::new()
         }
-        "transcribe" => {
-            let (content, body) = multipart(audio, &profile, kind == "OPENAI")?;
+        Transcribe => {
+            let (content, body) = multipart(
+                audio,
+                &profile,
+                matches!(kind, Provider::Input(AsrProvider::OPENAI)),
+            )?;
             headers.push(("Content-Type", content));
             body
         }
-        "speak" => super::voice::payload(&profile, kind, req, &mut headers)?,
+        Speak { text, .. } | Preview { text, .. } => {
+            let Provider::Output(provider) = kind else {
+                return Err(Code::Invalid);
+            };
+            super::voice::payload(&profile, provider, &json!({"text":text}), &mut headers)?
+        }
         _ => return Err(Code::Invalid),
     };
     let request = HttpRequest {
@@ -222,13 +234,9 @@ pub(super) fn run(
         Dispatch::Unknown => Code::Unconfirmed,
     })?;
     if !(200..300).contains(&status) {
-        return Err(if matches!(status, 401 | 403) {
-            Code::Denied
-        } else {
-            Code::Content
-        });
+        return Err(Code::WebHttp(status));
     }
-    let cap = if action == "speak" { 16 << 20 } else { 2 << 20 };
+    let cap = if speaking { 16 << 20 } else { 2 << 20 };
     let mut result = vec![];
     reader
         .take(cap + 1)
@@ -237,7 +245,7 @@ pub(super) fn run(
     if result.len() as u64 > cap {
         return Err(Code::Budget);
     }
-    if action == "speak" {
+    if speaking {
         if result.len() <= 10
             || !(result.starts_with(b"ID3") || result[0] == 255 && result[1] & 0xe6 == 0xe2)
         {
@@ -263,19 +271,24 @@ pub(super) fn run(
             if id.is_empty() || !seen.insert(id) {
                 return None;
             }
-            let tags: Vec<_> = row["tags"]
+            let tags = row["tags"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
+                .map(str::to_owned)
                 .collect();
-            Some(
-                json!({"id":id,"title":row["title"].as_str().unwrap_or("").trim(),
-        "description":row["description"].as_str().unwrap_or(""),"tags":tags}),
-            )
+            Some(FishVoice {
+                id: id.to_owned(),
+                title: row["title"].as_str().unwrap_or("").trim().to_owned(),
+                description: row["description"].as_str().unwrap_or("").to_owned(),
+                tags,
+            })
         })
         .collect();
-    Ok(json!({"voices":voices,"hasMore":rows.len()==50})
-        .to_string()
-        .into_bytes())
+    let page = VoicePage {
+        voices,
+        has_more: rows.len() == 50,
+    };
+    serde_json::to_vec(&page).map_err(|_| Code::Storage)
 }

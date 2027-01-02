@@ -2,19 +2,17 @@
 
 ## 现行入口与边界
 
-**安卓 Rust 隔离候选**：设备目录与「我 → DSH 网页」打开同一份设备列表。已接同线路双窗口、登录及重新配对、上传、同源下载和后台提醒；点击提醒回到原设备。设备记录与通知边界见[决定 #290](DECISIONS.md#290-设备文件和独立网页2026-12-30)。插件管理仍属后续，以下正式应用的验证记录不计入候选。
+「我 → DSH 网页」和设备目录打开同一份[设备列表](../../native/mobile/product/src/main/kotlin/com/henry/dalapp/DshDevices.kt)。第一次登录使用官方启动链接；再次打开从已保存的设备选择。手机保存设备名和根地址，[登录令牌](../../native/mobile/src/devices/dsh.rs)只在本次登录时使用。公网地址要求 HTTPS；私有 IPv4 地址可用 HTTP。登录失效时只重新连接对应设备，失败保留其他设备和本机聊天。
 
-**过渡期说明**：本页记录仍可使用的入口和历史验证。后续按[自有各端的替代验收与退场条件](BLUEPRINT.md#dsh-退场条件)安排，不以增加 DSH 兼容功能作为产品阶段目标。
+[Android WebView](../../native/mobile/product/src/main/kotlin/com/henry/dalapp/network/DshPage.kt)承载官方页面，提供手机触控、返回、同线路双窗口、上传、同源下载和[后台提醒](../../native/mobile/product/src/main/kotlin/com/henry/dalapp/network/DshNotifications.kt)。点击提醒回到原设备。登录状态由网页和 Cookie 管理。网页遵循[手机网络](ARCHITECTURE.md#手机网络)，不改变远端模型或工具的出口。界面验收见[移动交互](MOBILE_UX.md#dsh-网页主路径)。
 
-「我 → DSH 网页」使用浏览器窗口图标；手机 WebView 及插件目录请求归[手机网络](ARCHITECTURE.md#手机网络)管理。切换出口不会改变 DSH 宿主上的工具或模型出口；旧 WebView 先停载、移出并销毁，新的代理覆盖就绪后按根地址重建，不能重放已消费的登录令牌。
-
-Dalapp 通过 Android WebView 打开设备上的官方 DSH 网页，按需使用移动端插件。原生入口在「我 → DSH 网页」：首次点「登录 DSH」，以后从已保存的设备列表打开。官方网页自身的会话侧栏不受 Dalapp 原生侧栏移除影响。登录由官方网页与 WebView 的 Cookie 管理；手机保存设备名和根地址，不把启动令牌写进设备记录。设备列表无法读取时，不将其当作空列表或重置；本机助手仍可用，进入 DSH 时可重试。更详细的页面流程见[移动交互规范](MOBILE_UX.md#dsh-网页主路径)。
-
-DSH 设备的会话、执行、审批和模型配置归 DSH 宿主，不进入 Dalapp 的助手列表、聊天记录或便携备份。DSH 登录、手动维护 SSH 和在设备上安装 [Dalapp 服务](ARCHITECTURE.md#dalapp-服务器上的助手2026-12-19)不是同一种连接，也不互授权限。原生 DSH 聊天不再提供；Android 仍保留网页外壳所需的设备管理、登录、通知、下载和插件管理 RPC。
+DSH 会话、执行、审批和模型配置归 DSH 宿主，不进入 Dalapp 的助手列表、聊天记录或备份。登录 DSH、手动 SSH、安装[独立助手服务](ARCHITECTURE.md#linuxvps-宿主)互不授权。插件管理和旧版原生协议只保留历史记录。退场条件见[蓝图](BLUEPRINT.md#dsh-退场条件)。
 
 Dalapp 是独立产品，对外称「兼容 DeepSeek Harness」，不把 DSH 当作自己的技术，不要求安装私人 Fork。上游为 [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)（MIT），另有维护者的 [Fork](https://github.com/Hhhhenrry-HA/deepseek-harness)。
 
-现行任务提醒遵循[前后台规则](DECISIONS.md#97-业务通知只在离开应用后发送2026-12-20)和[断线重查规则](DECISIONS.md#100-审批提醒随请求结束断线不算答复2026-12-20)。下列带日期的实验、原生协议调研与发布记录保留作为历史依据；它们不代表当前开发工作区重新测试过，也不是启用已删除入口的教程。
+## 历史记录
+
+以下记录均按当时的版本、安装身份、目录和网络边界阅读。旧插件管理、调试包、模拟器转发、旧客户端与自动重连实验不作为现行使用说明或本轮验收结果。
 
 ## 登录与设备切换（2026-12-17）
 

@@ -64,7 +64,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import com.henry.dalapp.agent.ApiHttpRisk
-import java.net.URI
+import com.henry.dalapp.mobile.endpoint
+import com.henry.dalapp.mobile.choice
+import com.henry.dalapp.mobile.edited
 
 @Composable
 internal fun ProviderDetailScreen(
@@ -96,9 +98,9 @@ internal fun ProviderDetailScreen(
     var invalidAddress by remember { mutableStateOf(false) }
 
     fun withValidConnection(onValid: (ProviderProfile) -> Unit) {
-        val profile = draft.normalizedConnection()
-        invalidAddress = !validServiceAddress(profile.baseUrl)
-        if (!invalidAddress) onValid(profile)
+        val endpoint = draft.provider.endpoint(draft.baseUrl)
+        invalidAddress = !endpoint.valid
+        if (endpoint.valid) onValid(draft.copy(name = draft.name.trim(), baseUrl = endpoint.address, apiKey = draft.apiKey.trim()))
     }
 
     fun saveOnly() = withValidConnection(onSaveOnly)
@@ -157,7 +159,7 @@ internal fun ProviderDetailScreen(
         }
         addingModel -> {
             ManualModelEditor(draft.models.map { it.modelId }.toSet(), onBack = { addingModel = false }) { id, alias ->
-                val added = onSuggest(listOf(id)).single().withAlias(alias)
+                val added = onSuggest(listOf(id)).single().copy(displayName = alias).edited()
                 focus.clearFocus()
                 onChange(draft.copy(models = draft.models + added))
                 addingModel = false
@@ -340,6 +342,7 @@ private fun ConnectionForm(
 ) {
     val focus = LocalFocusManager.current
     var showTypes by remember { mutableStateOf(false) }
+    val endpoint = remember(draft.provider, draft.baseUrl) { draft.provider.endpoint(draft.baseUrl) }
 
     Box(Modifier.fillMaxWidth()) {
         OutlinedButton(
@@ -360,8 +363,8 @@ private fun ConnectionForm(
                     text = { Text(candidate.label) },
                     onClick = {
                         if (candidate != draft.provider) {
-                            val address = draft.baseUrl.takeUnless { it.trim() == draft.provider.defaultBaseUrl }.orEmpty()
-                            onChange(draft.copy(provider = candidate, baseUrl = address, modelListAuth = defaultListAuth(candidate, address)))
+                            val address = draft.baseUrl.takeUnless { endpoint.using_default }.orEmpty()
+                            onChange(draft.copy(provider = candidate, baseUrl = address, modelListAuth = candidate.endpoint(address).default_auth.choice))
                         }
                         showTypes = false
                     },
@@ -376,15 +379,15 @@ private fun ConnectionForm(
     OutlinedTextField(
         value = draft.baseUrl,
         onValueChange = { address ->
-            val auth = if (defaultListAuth(draft.provider, draft.baseUrl) == draft.modelListAuth) {
-                defaultListAuth(draft.provider, address)
+            val auth = if (endpoint.default_auth.choice == draft.modelListAuth) {
+                draft.provider.endpoint(address).default_auth.choice
             } else draft.modelListAuth
             onChange(draft.copy(baseUrl = address, modelListAuth = auth))
         },
         modifier = Modifier.fillMaxWidth(),
         enabled = enabled,
         label = { Text(stringResource(R.string.providers_address)) },
-        placeholder = { Text(draft.provider.defaultBaseUrl) },
+        placeholder = { Text(endpoint.default_address) },
         supportingText = { Text(stringResource(if (invalidAddress) R.string.providers_address_invalid else R.string.providers_address_hint)) },
         isError = invalidAddress,
         singleLine = true,
@@ -428,27 +431,6 @@ private fun ConnectionForm(
         }
     }
 }
-
-private fun ProviderProfile.normalizedConnection() = copy(
-    name = name.trim(),
-    baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
-    apiKey = apiKey.trim(),
-)
-
-private fun validServiceAddress(address: String): Boolean {
-    val uri = try {
-        URI(address)
-    } catch (_: java.net.URISyntaxException) {
-        return false
-    }
-    return uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty() && uri.userInfo == null &&
-        (uri.port == -1 || uri.port in 1..65_535)
-}
-
-private fun defaultListAuth(provider: ProviderType, address: String): ModelListAuth =
-    if (provider != ProviderType.GOOGLE_VERTEX && provider.nativeModelListAuthLabel != null &&
-        address.trim().trimEnd('/').let { it.isEmpty() || it == provider.defaultBaseUrl }
-    ) ModelListAuth.NATIVE else ModelListAuth.BEARER
 
 private fun modelListFailure(error: Exception): Int = when (error) {
     is java.net.SocketTimeoutException -> R.string.providers_fetch_timeout

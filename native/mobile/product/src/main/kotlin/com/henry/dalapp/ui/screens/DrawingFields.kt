@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
+import com.henry.dalapp.contract.resident.*
 import com.henry.dalapp.mobile.*
 import com.henry.dalapp.ui.components.*
 import kotlinx.coroutines.*
@@ -21,22 +22,18 @@ import kotlinx.serialization.json.*
 @Composable
 internal fun drawingControls(
     resident: AndroidResident,
-    fields: Map<String, String>,
+    profile: WireImageProfile,
     endpoint: String,
-): JsonObject? {
-    var options by remember { mutableStateOf<JsonObject?>(null) }
+): WireDrawingControls? {
+    var options by remember { mutableStateOf<WireDrawingControls?>(null) }
     var failed by remember { mutableStateOf(false) }
-    val workflow = fields["workflow"].orEmpty()
-    LaunchedEffect(resident, fields["model"], workflow, endpoint) {
+    val workflow = profile.workflow.orEmpty()
+    LaunchedEffect(resident, profile.engine, profile.model, workflow, profile.nodes, endpoint) {
         failed = false
         if (workflow.isNotEmpty()) delay(150)
         try {
-            val profile = JsonObject(fields.mapValues { JsonPrimitive(it.value.trim()) })
             options = resident.read {
-                tools("drawing_fields") {
-                    put("profile", profile)
-                    put("endpoint", endpoint)
-                }.jsonObject
+                WireDrawingControls.read(tools(WireToolCommand.DrawingFields(profile, endpoint)))
             }
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { failed = true }
@@ -46,19 +43,16 @@ internal fun drawingControls(
 }
 
 @Composable
-internal fun DrawingAddress(options: JsonObject) {
-    val hint = when {
-        "route" in options -> {
-            val route = options["route"] as? JsonObject
-            if (route == null) stringResource(R.string.draw_address_invalid)
-            else stringResource(
-                if (route.flag("review")) R.string.draw_address_check else R.string.draw_address_path,
-                route.string("path"), route.string("default"),
-            )
-        }
-        "scheduler" in options -> stringResource(R.string.draw_address_novel)
-        "workflow" in options -> stringResource(R.string.draw_address_login)
-        else -> return
+internal fun DrawingAddress(options: WireDrawingControls) {
+    val hint = when (val address = options.address) {
+        is WireAddressHint.Route -> stringResource(
+            if (address.review) R.string.draw_address_check else R.string.draw_address_path,
+            address.path, address.default,
+        )
+        WireAddressHint.Invalid -> stringResource(R.string.draw_address_invalid)
+        WireAddressHint.Novel -> stringResource(R.string.draw_address_novel)
+        WireAddressHint.Login -> stringResource(R.string.draw_address_login)
+        null -> return
     }
     Text(hint, style = MaterialTheme.typography.bodySmall)
 }
@@ -66,52 +60,51 @@ internal fun DrawingAddress(options: JsonObject) {
 @Composable
 internal fun DrawingFields(
     resident: AndroidResident,
-    fields: Map<String, String>,
-    options: JsonObject,
-    draft: () -> JsonObject,
-    change: (String, String) -> Unit,
+    profile: WireImageProfile,
+    options: WireDrawingControls,
+    draft: () -> WireDrawingDraft,
+    assign: (String, String) -> Unit,
+    change: (WireImageProfile) -> Unit,
 ) {
     @Composable
-    fun pick(key: String, label: Int, custom: Boolean = false) {
-        val choices = options[key]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }
+    fun pick(key: String, saved: String?, choices: List<String>, label: Int, custom: Boolean = false, set: (String) -> Unit) {
         val items = choices.map { it to optionLabel(it, key) }
-        val value = fields[key].orEmpty().let { saved ->
-            when {
-                saved.isEmpty() && "auto" in choices -> "auto"
-                saved == "auto" && "" in choices -> ""
-                else -> saved
-            }
+        val value = when {
+            saved.isNullOrEmpty() && "auto" in choices -> "auto"
+            saved == "auto" && "" in choices -> ""
+            else -> saved.orEmpty()
         }
-        ChoiceField(stringResource(label), value, items, custom) { change(key, it) }
+        ChoiceField(stringResource(label), value, items, custom) { set(it) }
     }
-    if ("main_model" in options) {
-        PlainField(stringResource(R.string.ext_main), fields["main_model"].orEmpty()) { change("main_model", it) }
+    if (options.main_model) {
+        PlainField(stringResource(R.string.ext_main), profile.main_model.orEmpty()) { change(profile.copy(main_model = it)) }
     }
+    val models = options.model
     when {
-        options.flag("catalog") -> DrawingModels(resident, fields["model"].orEmpty(), draft) { change("model", it) }
-        "model" in options -> pick("model", R.string.ext_model, true)
-        "workflow" in options -> WorkflowPicker(fields, options, change)
+        options.catalog -> DrawingModels(resident, profile.model, draft) { change(profile.copy(model = it)) }
+        models != null -> pick("model", profile.model, models, R.string.ext_model, true) { change(profile.copy(model = it)) }
+        options.workflow -> WorkflowPicker(profile, options.assignments, options.roles, assign, change)
     }
-    if ("bad_graph" in options) Text(stringResource(R.string.draw_bad_graph), color = MaterialTheme.colorScheme.error)
-    if ("aspect" in options) pick("aspect", R.string.ext_ratio)
-    pick("size", R.string.ext_size, options.flag("custom_size"))
-    if ("scheduler" in options) {
-        val fixed = "fixed_sampler" in options
-        if (fixed) Text(
-            stringResource(R.string.draw_fixed, options.number("steps"), optionLabel(options.string("fixed_sampler"))),
+    if (options.bad_graph) Text(stringResource(R.string.draw_bad_graph), color = MaterialTheme.colorScheme.error)
+    options.aspect?.let { pick("aspect", profile.aspect, it, R.string.ext_ratio) { change(profile.copy(aspect = it)) } }
+    pick("size", profile.size, options.size, R.string.ext_size, options.custom_size) { change(profile.copy(size = it)) }
+    options.scheduler?.let { scheduler ->
+        val fixed = options.fixed
+        if (fixed != null) Text(
+            stringResource(R.string.draw_fixed, fixed.steps.toLong(), optionLabel(fixed.sampler)),
             style = MaterialTheme.typography.bodySmall,
-        ) else PlainField(stringResource(R.string.ext_steps), fields["steps"].orEmpty()) { change("steps", it) }
-        PlainField(stringResource(R.string.ext_cfg), fields["cfg"].orEmpty()) { change("cfg", it) }
-        if (!fixed) pick("sampler", R.string.ext_sampler, true)
-        pick("scheduler", R.string.ext_scheduler, true)
+        ) else PlainField(stringResource(R.string.ext_steps), profile.steps.orEmpty()) { change(profile.copy(steps = it)) }
+        PlainField(stringResource(R.string.ext_cfg), profile.cfg.orEmpty()) { change(profile.copy(cfg = it)) }
+        if (fixed == null) options.sampler?.let { pick("sampler", profile.sampler, it, R.string.ext_sampler, true) { change(profile.copy(sampler = it)) } }
+        pick("scheduler", profile.scheduler, scheduler, R.string.ext_scheduler, true) { change(profile.copy(scheduler = it)) }
     }
-    if ("quality" in options) pick("quality", R.string.ext_quality)
-    if ("background" in options) pick("background", R.string.ext_bg)
-    if ("format" in options) pick("format", R.string.ext_format)
+    options.quality?.let { pick("quality", profile.quality, it, R.string.ext_quality) { change(profile.copy(quality = it)) } }
+    options.background?.let { pick("background", profile.background, it, R.string.ext_bg) { change(profile.copy(background = it)) } }
+    options.format?.let { pick("format", profile.format, it, R.string.ext_format) { change(profile.copy(format = it)) } }
 }
 
 @Composable
-private fun DrawingModels(resident: AndroidResident, model: String, draft: () -> JsonObject, change: (String) -> Unit) {
+private fun DrawingModels(resident: AndroidResident, model: String, draft: () -> WireDrawingDraft, change: (String) -> Unit) {
     var loading by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     var models by remember { mutableStateOf<List<String>?>(null) }
@@ -125,8 +118,8 @@ private fun DrawingModels(resident: AndroidResident, model: String, draft: () ->
             val input = draft()
             scope.launch {
                 try {
-                    val result = resident.previewTool(JsonObject(input + ("models" to JsonPrimitive(true))))
-                    if (draft() == input) models = result.json().jsonArray.map { it.jsonPrimitive.content }
+                    val result = resident.previewTool(WireToolPreview.Models(input))
+                    if (draft() == input) models = WireDrawingModels.read(result.json()).models
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) { if (draft() == input) failed = true }
                 finally { loading = false }
@@ -275,11 +268,13 @@ private fun optionLabel(raw: String, field: String = ""): String = when (raw) {
 
 @Composable
 private fun WorkflowPicker(
-    fields: Map<String, String>, options: JsonObject, change: (String, String) -> Unit,
+    profile: WireImageProfile, selected: Map<String, String>?, roles: Map<String, List<WireWorkflowNode>>?,
+    assign: (String, String) -> Unit, change: (WireImageProfile) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var failed by remember { mutableStateOf(false) }
+    val latest by rememberUpdatedState(profile)
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
@@ -297,7 +292,7 @@ private fun WorkflowPicker(
                         out.toString()
                     }
                 }
-                change("workflow", source)
+                change(latest.copy(workflow = source))
                 failed = false
             } catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { failed = true }
@@ -307,36 +302,24 @@ private fun WorkflowPicker(
         Text(stringResource(R.string.draw_import))
     }
     if (failed) Text(stringResource(R.string.draw_bad_graph), color = MaterialTheme.colorScheme.error)
-    val raw = fields["nodes"].orEmpty()
-    val selected = remember(raw) {
-        try { Json.parseToJsonElement(raw) as? JsonObject } catch (_: IllegalArgumentException) { null }
-    }
     if (selected == null) Text(stringResource(R.string.draw_map_invalid), color = MaterialTheme.colorScheme.error)
-    else (options["roles"] as? JsonObject)?.let { roles ->
+    else roles?.let { roles ->
         for ((role, label) in listOf("positive" to R.string.draw_positive, "negative" to R.string.draw_negative,
             "width" to R.string.draw_width, "height" to R.string.draw_height, "seed" to R.string.draw_seed,
             "save_image" to R.string.draw_save)) {
             val skipLabel = stringResource(R.string.draw_skip)
             val items = buildList<Pair<String,String>> {
                 if (role == "negative") add("" to skipLabel)
-                roles.getValue(role).jsonArray.forEach { node ->
-                    val id = node.jsonObject.string("id")
-                    add(id to ("#" + id + " " + node.jsonObject.string("title")))
-                }
+                roles.getValue(role).forEach { node -> add(node.id to ("#" + node.id + " " + node.title)) }
             }
-            val value = when (val id = selected[role]) {
-                is JsonObject -> id["node"]?.jsonPrimitive?.contentOrNull
-                is JsonPrimitive -> id.contentOrNull
-                else -> null
-            }.orEmpty()
+            val value = selected[role].orEmpty()
             key(role) {
                 ChoiceField(stringResource(label), value, items, isError = items.none { it.first == value }) { pick ->
-                    val map = if (pick.isEmpty()) selected - role else selected + (role to JsonPrimitive(pick))
-                    change("nodes", JsonObject(map).toString())
+                    assign(role, pick)
                 }
             }
         }
     }
-    MultilineField(stringResource(R.string.ext_graph), fields["workflow"].orEmpty(), maxLines = 6) { change("workflow", it) }
-    MultilineField(stringResource(R.string.ext_nodes), raw, maxLines = 4) { change("nodes", it) }
+    MultilineField(stringResource(R.string.ext_graph), profile.workflow.orEmpty(), maxLines = 6) { change(profile.copy(workflow = it)) }
+    MultilineField(stringResource(R.string.ext_nodes), profile.nodes.orEmpty(), maxLines = 4) { change(profile.copy(nodes = it)) }
 }

@@ -82,14 +82,14 @@ impl Profile {
         Ok(with_query(base, query))
     }
 
-    pub(super) fn google_hint(&self, endpoint: &str) -> Result<serde_json::Value> {
+    pub(super) fn google_hint(&self, endpoint: &str) -> Result<super::choices::AddressHint> {
         let base = self.api_base(endpoint)?;
         let version = parts(&base).0.rsplit('/').next().ok_or(Error::Invalid)?;
-        Ok(serde_json::json!({
-            "path":format!("/{version}/models/…{OP}"),
-            "review":version.eq_ignore_ascii_case("v1"),
-            "default":GOOGLE_DEFAULT
-        }))
+        Ok(super::choices::AddressHint::Route {
+            path: format!("/{version}/models/…{OP}"),
+            review: version.eq_ignore_ascii_case("v1"),
+            default: GOOGLE_DEFAULT.to_owned(),
+        })
     }
 
     pub fn path(&self, base: &str) -> Result<String> {

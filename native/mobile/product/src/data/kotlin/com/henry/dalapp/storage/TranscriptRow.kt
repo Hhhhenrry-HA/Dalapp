@@ -1,9 +1,8 @@
 package com.henry.dalapp.agent
 
+import com.henry.dalapp.contract.resident.WireTranslation
 import java.util.UUID
-import kotlinx.serialization.Serializable
 
-@Serializable
 enum class MessageRole {
     USER,
     ASSISTANT,
@@ -12,16 +11,13 @@ enum class MessageRole {
     CHECKPOINT,
 }
 
-@Serializable
 data class ThoughtBlock(
     val label: String = "思考",
     val text: String,
 )
 
-@Serializable
 data class ToolCall(val id: String, val name: String, val argumentsJson: String)
 
-@Serializable
 enum class ToolOutcomeStatus {
     PENDING,
     AWAITING_APPROVAL,
@@ -33,7 +29,6 @@ enum class ToolOutcomeStatus {
     UNCONFIRMED,
 }
 
-@Serializable
 data class TokenUsage(
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
@@ -44,16 +39,9 @@ data class TokenUsage(
     val totalTokens: Int get() = promptTokens + completionTokens
 }
 
-@Serializable
 data class ReplyRecovery(val receipts: Int, val hasPrefix: Boolean = false)
 
-@Serializable
-data class MessageTranslation(
-    val outcome: String, val text: String?, val status: Int?, val detail: String?,
-)
-
-@Serializable
-data class AgentMessage(
+internal data class AgentMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: MessageRole,
     val content: String = "",
@@ -69,7 +57,7 @@ data class AgentMessage(
     val isError: Boolean = false,
     val isStreaming: Boolean = false,
     val translateKey: String? = null,
-    val translation: MessageTranslation? = null,
+    val translation: WireTranslation? = null,
     val recovery: ReplyRecovery? = null,
     val forwarded: Boolean = false,
 )

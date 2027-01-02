@@ -1,20 +1,22 @@
 //! Owner's channel selector. Each provider retains its own binding and grants;
 //! selection is the active registry key, never a second preference file.
+use super::protocol::{ChannelChange, ChannelEdit, ChannelSelection, DrawingDraft, ToolStamp};
+use super::reply::{ChannelChoice, ChannelState, ChannelSummary, ToolFields, Trial};
 use super::{ToolStatus, enabled, load_tool, slot_key};
 use dalapp_kernel::{
     Error, Result, Target,
     resources::{Item, Kind, ResourceHost, Resources, ServiceEdit},
 };
-use dalapp_resident::{SavedTool, ToolBinding, ToolConfig, ToolHost};
+use dalapp_resident::{ImageEngine, ImageProfile, SavedTool, ToolBinding, ToolConfig, ToolHost};
 use jni::{JNIEnv, objects::JObject};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub(crate) struct Channel {
     key: String,
     pub(crate) provider: String,
     item: Option<Item>,
     grants: Vec<String>,
-    pub(crate) config: Value,
+    config: ToolConfig,
     ready: bool,
 }
 
@@ -25,64 +27,104 @@ impl Channel {
     fn available(&self, host: &ToolHost) -> bool {
         self.ready && self.selected() && self.item.as_ref().is_some_and(|item| host.available(item))
     }
-    fn summary(&self) -> Value {
-        let mut config = self.config.clone();
-        if let Some(obj) = config.as_object_mut() {
-            obj.remove("proxy");
-        }
-        let has_key = config
-            .as_object_mut()
-            .and_then(|v| v.remove("credential"))
-            .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-        json!({"provider":self.provider,"config":config,"has_key":has_key,"item":self.item,"grant":self.grants,
-            "max_results":dalapp_kernel::resources::MAX_WEB_RESULTS})
+    fn summary(&self) -> Result<ChannelSummary> {
+        let (config, has_key, _) = ToolFields::view(&self.config)?;
+        Ok(ChannelSummary {
+            provider: self.provider.clone(),
+            config,
+            has_key,
+            item: self.item.clone(),
+            grant: self.grants.clone(),
+            max_results: dalapp_kernel::resources::MAX_WEB_RESULTS,
+        })
     }
 }
 
-pub(crate) fn provider(config: &Value) -> Result<&str> {
-    match config["type"].as_str() {
-        Some("web_search") => Ok(if config["exa"] == true {
-            "exa"
-        } else {
-            "tavily"
-        }),
-        Some("image") => config["profile"]["engine"].as_str().ok_or(Error::Invalid),
-        Some("media_gen") => Ok("images"),
-        _ => Err(Error::Invalid),
-    }
+fn provider(config: &ToolConfig) -> Result<&'static str> {
+    Ok(match config {
+        ToolConfig::WebSearch { exa, .. } => {
+            if *exa {
+                "exa"
+            } else {
+                "tavily"
+            }
+        }
+        ToolConfig::Image { profile, .. } => match profile.engine {
+            ImageEngine::Responses => "responses",
+            ImageEngine::Gemini => "gemini",
+            ImageEngine::Novelai => "novelai",
+            ImageEngine::Comfly => "comfly",
+            ImageEngine::Images => "images",
+        },
+        ToolConfig::MediaGen { .. } => "images",
+        _ => return Err(Error::Invalid),
+    })
 }
 
 const NOVEL_ADDRESS: &str = "https://image.novelai.net/ai/generate-image-stream";
+const OPENAI: &str = "https://api.openai.com/v1";
+
+fn drawing(engine: ImageEngine, model: &str, size: &str) -> ImageProfile {
+    ImageProfile {
+        engine,
+        model: model.into(),
+        size: size.into(),
+        main_model: String::new(),
+        background: String::new(),
+        quality: String::new(),
+        format: String::new(),
+        aspect: String::new(),
+        sampler: String::new(),
+        scheduler: String::new(),
+        steps: String::new(),
+        cfg: String::new(),
+        workflow: String::new(),
+        nodes: String::new(),
+    }
+}
 
 // The order and initial values are those of the phone settings page.
-pub(crate) fn defaults(kind: Kind) -> Result<Vec<Channel>> {
+fn defaults(kind: Kind) -> Result<Vec<Channel>> {
+    let search = |exa, endpoint: &str| ToolConfig::search(exa, endpoint.into(), String::new());
+    let image = |endpoint: &str, profile| ToolConfig::Image {
+        endpoint: endpoint.into(),
+        credential: String::new(),
+        profile: Box::new(profile),
+    };
     let templates = match kind {
-        Kind::Web => json!([
-            {"type":"web_search","credential":"","exa":false,"endpoint":"https://api.tavily.com/search","max_results":5},
-            {"type":"web_search","credential":"","exa":true,"endpoint":"https://api.exa.ai/search","max_results":5}
-        ]),
-        Kind::Image => json!([
-            {"type":"image","credential":"","endpoint":"https://api.openai.com/v1","profile":{"engine":"responses","main_model":"gpt-6-luna","model":"gpt-image-2.6-flare","size":"1024x1024","quality":"high"}},
-            {"type":"image","credential":"","endpoint":"https://generativelanguage.googleapis.com","profile":{"engine":"gemini","model":"gemini-nano-banana-3"}},
-            {"type":"image","credential":"","endpoint":NOVEL_ADDRESS,"profile":{"engine":"novelai","model":"nai-diffusion-5-full","size":"1216x832","steps":"28","cfg":"6","sampler":"k_euler_ancestral","scheduler":"karras"}},
-            {"type":"image","credential":"","endpoint":"","profile":{"engine":"comfly","model":"","size":"1024x1024","workflow":"","nodes":json!({"positive":"1","negative":"2","seed":"3","width":"4","height":"4","save_image":"5"}).to_string()}},
-            {"type":"image","credential":"","endpoint":"https://api.openai.com/v1","profile":{"engine":"images","model":"gpt-image-1","size":"1024x1024"}}
-        ]),
+        Kind::Web => vec![
+            search(false, "https://api.tavily.com/search"),
+            search(true, "https://api.exa.ai/search"),
+        ],
+        Kind::Image => vec![
+            image(OPENAI, ImageProfile {
+                main_model: "gpt-6-luna".into(), quality: "high".into(),
+                ..drawing(ImageEngine::Responses, "gpt-image-2.6-flare", "1024x1024")
+            }),
+            image("https://generativelanguage.googleapis.com", drawing(ImageEngine::Gemini, "gemini-nano-banana-3", "")),
+            image(NOVEL_ADDRESS, ImageProfile {
+                steps: "28".into(), cfg: "6".into(), sampler: "k_euler_ancestral".into(), scheduler: "karras".into(),
+                ..drawing(ImageEngine::Novelai, "nai-diffusion-5-full", "1216x832")
+            }),
+            image("", ImageProfile {
+                nodes: r#"{"height":"4","negative":"2","positive":"1","save_image":"5","seed":"3","width":"4"}"#.into(),
+                ..drawing(ImageEngine::Comfly, "", "1024x1024")
+            }),
+            image(OPENAI, drawing(ImageEngine::Images, "gpt-image-1", "1024x1024")),
+        ],
         _ => return Err(Error::Invalid),
     };
     templates
-        .as_array()
-        .ok_or(Error::Invalid)?
-        .iter()
+        .into_iter()
         .map(|config| {
-            let name = provider(config)?.to_owned();
+            let name = provider(&config)?.to_owned();
             Ok(Channel {
                 key: name.clone(),
                 provider: name,
                 item: None,
                 ready: false,
                 grants: vec![],
-                config: config.clone(),
+                config,
             })
         })
         .collect()
@@ -113,7 +155,7 @@ fn load(env: &mut JNIEnv, res: &Resources<'_>, kind: Kind, vault: &JObject) -> R
             missing.push(item);
             continue;
         };
-        let config = serde_json::to_value(binding.config).map_err(|_| Error::Storage)?;
+        let config = binding.config;
         let key = provider(&config)?.to_owned();
         let grants = res.service_grants(&item.id)?;
         if let Some(channel) = channels
@@ -139,39 +181,22 @@ fn load(env: &mut JNIEnv, res: &Resources<'_>, kind: Kind, vault: &JObject) -> R
     Ok(Registry { channels, missing })
 }
 
-fn stamp(channels: &[Channel]) -> Value {
-    Value::Array(
-        channels
-            .iter()
-            .filter_map(|c| {
-                c.item
-                    .as_ref()
-                    .map(|item| json!([item.id, item.revision, c.grants]))
+fn stamp(channels: &[Channel]) -> Vec<ToolStamp> {
+    channels
+        .iter()
+        .filter_map(|c| {
+            c.item.as_ref().map(|item| ToolStamp {
+                id: item.id.clone(),
+                revision: item.revision,
+                grant: c.grants.clone(),
             })
-            .collect(),
-    )
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Trial {
-    Unavailable,
-    Unauthorized,
-    Allowed,
-}
-
-fn friend(request: &Value) -> Result<Target> {
-    let target: Target =
-        serde_json::from_value(request["friend"].clone()).map_err(|_| Error::Invalid)?;
-    if request["home"] != target.home {
-        return Err(Error::Denied);
-    }
-    Ok(target)
+        })
+        .collect()
 }
 
 fn trial_access(channel: Option<&Channel>, host: &ToolHost, target: &Target) -> Trial {
     match channel {
-        Some(c) if c.config["type"] == "image" && c.available(host) => {
+        Some(c) if matches!(&c.config, ToolConfig::Image { .. }) && c.available(host) => {
             if c.grants.contains(&target.assistant) {
                 Trial::Allowed
             } else {
@@ -182,18 +207,19 @@ fn trial_access(channel: Option<&Channel>, host: &ToolHost, target: &Target) -> 
     }
 }
 
-fn present(registry: &Registry, host: &ToolHost, target: Option<&Target>) -> Value {
+fn present(registry: &Registry, host: &ToolHost, target: Option<&Target>) -> Result<ChannelState> {
     let channels = &registry.channels;
     let mut selected = channels.iter().filter(|c| c.selected());
     let active = selected.next();
     let multiple = selected.next().is_some();
     let choices: Vec<_> = channels
         .iter()
-        .map(|c| {
-            json!({
-                "key":c.key,"provider":c.provider,
-                "name":(c.provider!=c.key).then(||c.item.as_ref().map(|i|&i.name))
-            })
+        .map(|c| ChannelChoice {
+            key: c.key.clone(),
+            provider: c.provider.clone(),
+            name: (c.provider != c.key)
+                .then(|| c.item.as_ref().map(|i| i.name.clone()))
+                .flatten(),
         })
         .collect();
     let current = active.filter(|_| !multiple);
@@ -208,74 +234,129 @@ fn present(registry: &Registry, host: &ToolHost, target: Option<&Target>) -> Val
     let portrait = current
         .and_then(|c| c.item.as_ref())
         .map(|i| host.portrait_policy(i));
-    json!({"portrait_limit":portrait.map_or(0,|p|if p.people==0{0}else{p.photos}),
-        "surcharge":portrait.is_some_and(|p|p.novel && p.people>0),"choices":choices,"stamp":stamp(channels),
-        "missing":registry.missing,"status":status,"authorized":current.map_or(0,|c|c.grants.len()),
-        "trial":target.map(|t|trial_access(current,host,t)),
-        "selected":current.map(|c|c.key.as_str()).unwrap_or(""),
-        "current":current.map(Channel::summary),
-        "available":available})
+    Ok(ChannelState {
+        portrait_limit: portrait.map_or(0, |p| if p.people == 0 { 0 } else { p.photos }),
+        surcharge: portrait.is_some_and(|p| p.novel && p.people > 0),
+        choices,
+        stamp: stamp(channels),
+        missing: registry.missing.clone(),
+        status,
+        authorized: current.map_or(0, |c| c.grants.len()),
+        trial: target.map(|t| trial_access(current, host, t)),
+        selected: current.map(|c| c.key.clone()).unwrap_or_default(),
+        current: current.map(Channel::summary).transpose()?,
+        available,
+    })
 }
 
-// A form submits edits only. Neither preview nor save accepts a replacement
-// engine, provider, proxy or stored credential from the settings page.
-fn draft(config: &Value, fields: &Value) -> Result<ToolConfig> {
-    let mut updated = config.clone();
-    let endpoint = fields["endpoint"].as_str().ok_or(Error::Invalid)?.trim();
-    let key = fields["token"].as_str().ok_or(Error::Invalid)?.trim();
-    if !key.is_empty() || fields["clear"] == true || config["endpoint"] != endpoint {
-        updated["credential"] = json!(key);
+pub(super) fn clean(mut profile: ImageProfile) -> ImageProfile {
+    for field in [
+        &mut profile.model,
+        &mut profile.main_model,
+        &mut profile.size,
+        &mut profile.background,
+        &mut profile.quality,
+        &mut profile.format,
+        &mut profile.aspect,
+        &mut profile.sampler,
+        &mut profile.scheduler,
+        &mut profile.steps,
+        &mut profile.cfg,
+        &mut profile.workflow,
+        &mut profile.nodes,
+    ] {
+        if field.len() != field.trim().len() {
+            *field = field.trim().to_owned();
+        }
     }
-    updated["endpoint"] = if endpoint.is_empty() && config["profile"]["engine"] == "novelai" {
-        json!(NOVEL_ADDRESS)
-    } else {
-        json!(endpoint)
-    };
-    match config["type"].as_str() {
-        Some("web_search") => {
-            let n = fields["max_results"]
-                .as_u64()
-                .filter(|n| (1..=dalapp_kernel::resources::MAX_WEB_RESULTS as u64).contains(n))
+    profile
+}
+
+// The phone can edit a profile, never change an engine, a proxy or the
+// provider that owns the old secret. Preview uses the exact same rules as save.
+fn draft(config: &ToolConfig, fields: &ChannelEdit) -> Result<ToolConfig> {
+    let mut updated = config.clone();
+    let (address, secret) = match &mut updated {
+        ToolConfig::WebSearch {
+            endpoint,
+            credential,
+            max_results,
+            ..
+        } => {
+            *max_results = fields
+                .max_results
+                .filter(|n| (1..=dalapp_kernel::resources::MAX_WEB_RESULTS).contains(n))
                 .ok_or(Error::Invalid)?;
-            updated["max_results"] = json!(n);
+            (endpoint, credential)
         }
-        Some("image") => {
-            for (name, value) in fields["fields"].as_object().ok_or(Error::Invalid)? {
-                if name == "engine" || config["profile"].get(name).is_none() {
-                    return Err(Error::Invalid);
-                }
-                updated["profile"][name] = json!(value.as_str().ok_or(Error::Invalid)?.trim());
+        ToolConfig::Image {
+            endpoint,
+            credential,
+            profile,
+        } => {
+            let next = clean(fields.profile.clone().ok_or(Error::Invalid)?);
+            if next.engine != profile.engine {
+                return Err(Error::Invalid);
             }
+            **profile = next;
+            (endpoint, credential)
         }
-        Some("media_gen") => {
-            updated["model"] = json!(
-                fields["fields"]["model"]
-                    .as_str()
-                    .ok_or(Error::Invalid)?
-                    .trim()
-            )
+        ToolConfig::MediaGen {
+            endpoint,
+            credential,
+            model,
+            ..
+        } => {
+            *model = fields
+                .model
+                .as_deref()
+                .ok_or(Error::Invalid)?
+                .trim()
+                .to_owned();
+            (endpoint, credential)
         }
         _ => return Err(Error::Invalid),
+    };
+    let endpoint = fields.endpoint.trim();
+    let endpoint = if endpoint.is_empty()
+        && matches!(config, ToolConfig::Image { profile, .. } if profile.engine == ImageEngine::Novelai)
+    {
+        NOVEL_ADDRESS
+    } else {
+        endpoint
+    };
+    let key = fields.token.trim();
+    if fields.clear {
+        secret.clear();
+    } else if !key.is_empty() {
+        *secret = key.to_owned();
+    } else if !secret.is_empty() && address.as_str() != endpoint {
+        return Err(Error::Denied);
     }
-    serde_json::from_value(updated).map_err(|_| Error::Invalid)
+    *address = endpoint.to_owned();
+    Ok(updated)
 }
 
 pub(super) fn preview(
     env: &mut JNIEnv,
     res: &Resources<'_>,
-    request: &Value,
+    request: &DrawingDraft,
     vault: &JObject,
 ) -> Result<ToolConfig> {
     let channels = load(env, res, Kind::Image, vault)?.channels;
-    let i = current(&channels, request)?.ok_or(Error::Stale)?;
-    draft(&channels[i].config, &request["edit"])
+    let i = current(&channels, &request.seen)?.ok_or(Error::Stale)?;
+    draft(&channels[i].config, &request.edit)
 }
 
 pub(super) fn trial(
     env: &mut JNIEnv,
     res: &Resources<'_>,
     host: &ToolHost,
-    req: &Value,
+    seen: &ChannelSelection,
+    target: &Target,
+    revision: i64,
+    prompt: &str,
+    photos: bool,
     vault: &JObject,
 ) -> Result<(
     ToolConfig,
@@ -283,27 +364,23 @@ pub(super) fn trial(
     Vec<dalapp_kernel::resources::ImageReference>,
 )> {
     let channels = load(env, res, Kind::Image, vault)?.channels;
-    let channel = &channels[current(&channels, req)?.ok_or(Error::Stale)?];
+    let channel = &channels[current(&channels, seen)?.ok_or(Error::Stale)?];
     let item = channel.item.as_ref().ok_or(Error::Missing)?;
-    let target = friend(req)?;
-    if !matches!(trial_access(Some(channel), host, &target), Trial::Allowed) {
+    if !matches!(trial_access(Some(channel), host, target), Trial::Allowed) {
         return Err(Error::Denied);
     }
-    let (spec, images) = res.portrait_trial(&target, item, req)?;
-    let config = serde_json::from_value(channel.config.clone()).map_err(|_| Error::Invalid)?;
-    Ok((config, spec, images))
+    let (spec, images) = res.portrait_trial(target, item, revision, prompt, photos)?;
+    Ok((channel.config.clone(), spec, images))
 }
 
-fn current(channels: &[Channel], request: &Value) -> Result<Option<usize>> {
-    if request["stamp"] != stamp(channels) {
+fn current(channels: &[Channel], request: &ChannelSelection) -> Result<Option<usize>> {
+    if request.stamp != stamp(channels) {
         return Err(Error::Stale);
     }
     let mut active = channels.iter().enumerate().filter(|(_, c)| c.selected());
     let index = active.next().map(|(i, _)| i);
     let index = index.filter(|_| active.next().is_none());
-    if index.map(|i| channels[i].key.as_str()).unwrap_or("")
-        != request["selected"].as_str().ok_or(Error::Invalid)?
-    {
+    if index.map(|i| channels[i].key.as_str()).unwrap_or("") != request.selected.as_str() {
         return Err(Error::Stale);
     }
     Ok(index)
@@ -332,30 +409,28 @@ impl Change {
     }
 }
 
-fn changes(channels: Vec<Channel>, request: &Value) -> Result<Vec<Change>> {
-    let home = request["home"].as_str().ok_or(Error::Invalid)?;
-    let current = current(&channels, request)?;
-    let next = request["next"].as_str().ok_or(Error::Invalid)?;
+fn changes(channels: Vec<Channel>, home: &str, request: &ChannelChange) -> Result<Vec<Change>> {
+    let current = current(&channels, &request.seen)?;
+    let next = request.next.as_str();
     if !next.is_empty() && !channels.iter().any(|c| c.key == next) {
         return Err(Error::Invalid);
     }
     let mut changes = vec![];
     for (i, c) in channels.into_iter().enumerate() {
         let active = c.key == next;
-        let edit = request.get("edit").filter(|_| Some(i) == current);
+        let edit = request.edit.as_ref().filter(|_| Some(i) == current);
         if active == c.selected() && edit.is_none() {
             continue;
         }
         let (name, config, grants) = if let Some(edit) = edit {
             let config = draft(&c.config, edit)?;
-            let name = edit["name"].as_str().ok_or(Error::Invalid)?.trim();
-            let mut grants: Vec<String> =
-                serde_json::from_value(edit["grant"].clone()).map_err(|_| Error::Invalid)?;
+            let name = edit.name.trim();
+            let mut grants = edit.grant.clone();
             grants.sort();
             if active
                 && c.item.as_ref().is_some_and(|item| item.name == name)
                 && grants == c.grants
-                && json!(config) == c.config
+                && config == c.config
             {
                 continue;
             }
@@ -363,13 +438,9 @@ fn changes(channels: Vec<Channel>, request: &Value) -> Result<Vec<Change>> {
         } else {
             let name = match &c.item {
                 Some(item) => item.name.clone(),
-                None => request["label"].as_str().ok_or(Error::Invalid)?.to_owned(),
+                None => request.label.clone(),
             };
-            (
-                name,
-                serde_json::from_value(c.config).map_err(|_| Error::Invalid)?,
-                c.grants,
-            )
+            (name, c.config, c.grants)
         };
         changes.push(Change {
             previous: c.item,
@@ -392,16 +463,24 @@ pub(super) fn settings(
     env: &mut JNIEnv,
     res: &Resources<'_>,
     host: &ToolHost,
-    request: &Value,
+    kind: Kind,
+    target: Option<&Target>,
+    vault: &JObject,
+) -> Result<ChannelState> {
+    present(&load(env, res, kind, vault)?, host, target)
+}
+
+pub(super) fn select(
+    env: &mut JNIEnv,
+    res: &Resources<'_>,
+    host: &ToolHost,
+    home: &str,
+    request: &ChannelChange,
     vault: &JObject,
 ) -> Result<Value> {
-    let kind = serde_json::from_value(request["kind"].clone()).map_err(|_| Error::Invalid)?;
+    let kind = request.kind;
     let registry = load(env, res, kind, vault)?;
-    if request["action"] == "channels" {
-        let target = request.get("friend").map(|_| friend(request)).transpose()?;
-        return Ok(present(&registry, host, target.as_ref()));
-    }
-    let changes = changes(registry.channels, request)?;
+    let changes = changes(registry.channels, home, request)?;
     if changes.is_empty() {
         return Ok(Value::Null);
     }

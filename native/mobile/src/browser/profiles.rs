@@ -1,8 +1,7 @@
 //! Only login approved for sharing is persistent. Each other WebView
 //! partition belongs to a single assistant's task, not an individual tab.
-use super::{Bridge, Code, profile};
+use super::{Bridge, BrowserMode, BrowserWork, profile};
 use jni::JNIEnv;
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -19,16 +18,13 @@ pub(super) struct Profiles {
 }
 
 impl Profiles {
-    pub(super) fn for_page(&mut self, env: &mut JNIEnv, work: &Value) -> Bridge<String> {
-        let partition = match work["mode"].as_str() {
-            Some("offline") => Partition::Offline,
-            Some("static" | "public") => Partition::Public,
-            Some("interactive" | "incognito") => Partition::Private,
-            _ => return Err(Code::Invalid),
+    pub(super) fn for_page(&mut self, env: &mut JNIEnv, work: &BrowserWork) -> Bridge<String> {
+        let partition = match work.mode {
+            BrowserMode::Offline => Partition::Offline,
+            BrowserMode::Static | BrowserMode::Public => Partition::Public,
+            BrowserMode::Interactive | BrowserMode::Incognito => Partition::Private,
         };
-        let who = work["assistant"].as_str().ok_or(Code::Invalid)?;
-        let run = work["run"].as_i64().ok_or(Code::Invalid)?;
-        let key = (who.to_owned(), run, partition);
+        let key = (work.assistant.clone(), work.run, partition);
         if let Some(name) = self.live.get(&key) {
             return Ok(name.clone());
         }

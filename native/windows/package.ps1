@@ -17,12 +17,7 @@ $manifest = Join-Path $native 'Cargo.toml'
 $shellManifest = Join-Path $PSScriptRoot 'shell/Cargo.toml'
 $product = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'shell/tauri.conf.json') -Raw | ConvertFrom-Json
 $upgrade = $product.bundle.windows.wix.upgradeCode
-if ($Version -ne '0.0.0') {
-    # The new desktop replaces the installed product, not an isolated preview.
-    $legacy = Join-Path (Split-Path $native) 'server/windows/Dalapp.wxs'
-    $upgrade = ([xml](Get-Content -LiteralPath $legacy -Raw)).Wix.Package.UpgradeCode
-    if (![Guid]::Parse($upgrade)) { throw 'Missing prior installer family' }
-}
+if (![Guid]::Parse($upgrade)) { throw 'Missing installer family' }
 $bootstrap = Join-Path $dir 'MicrosoftEdgeWebview2Setup.exe'
 Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrap
 $publisher = Get-AuthenticodeSignature -LiteralPath $bootstrap

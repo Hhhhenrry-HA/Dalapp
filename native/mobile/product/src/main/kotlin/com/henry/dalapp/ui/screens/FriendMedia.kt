@@ -1,5 +1,7 @@
 package com.henry.dalapp.ui.screens
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -18,37 +20,34 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
-private enum class MediaChoice(val key: String, val label: Int) {
-    Follow("follow", R.string.friend_media_follow),
-    Allow("allow", R.string.friend_media_allow),
-    Ask("ask", R.string.friend_media_ask),
-    Deny("deny", R.string.friend_media_deny)
+private val WireRule.label get() = when (this) {
+    WireRule.Follow -> R.string.friend_media_follow
+    WireRule.Allow -> R.string.friend_media_allow
+    WireRule.Ask -> R.string.friend_media_ask
+    WireRule.Deny -> R.string.friend_media_deny
 }
 
-private enum class Medium(val key: String, val label: Int) {
-    Image("image", R.string.friend_media_image), Speech("speech", R.string.friend_media_speech)
+private enum class Medium(val label: Int, val rule: (WireMediaRules) -> WireRule, val with: (WireMediaRules, WireRule) -> WireMediaRules) {
+    Image(R.string.friend_media_image, { it.image }, { r, v -> r.copy(image = v) }),
+    Speech(R.string.friend_media_speech, { it.speech }, { r, v -> r.copy(speech = v) }),
 }
 
-internal fun Vps.mediaRules(contact: JsonObject) {
-    val target = contact.obj("target")
+internal fun Vps.mediaRules(contact: Peer) {
+    val target = contact.target
     open(R.string.friend_media, {
-        requirePhoneActions()
-        intent("media_rules") { put("target", target) }
+        intent(Command.MediaRules(target))
     }) { result ->
-        val current = result.jsonObject
-        val rules = current.obj("rules")
-        Text(contact.string("name"), style = MaterialTheme.typography.titleMedium)
+        val current = WireMediaRulesView.read(result)
+        val rules = current.rules
+        Text(contact.name, style = MaterialTheme.typography.titleMedium)
         Text(stringResource(R.string.media_permission_notice), style = MaterialTheme.typography.bodySmall)
         Medium.entries.forEach { medium ->
             SectionCard(stringResource(medium.label)) {
-                MediaChoice.entries.forEach { choice ->
-                    val chosen = rules.string(medium.key) == choice.key
+                WireRule.entries.forEach { choice ->
+                    val chosen = medium.rule(rules) == choice
                     PeerChoice(stringResource(choice.label), chosen, ready && !chosen) {
                         change {
-                            intent("set_media_rules") {
-                                put("target", target); put("revision", current.number("revision"))
-                                put("rules", JsonObject(rules + (medium.key to JsonPrimitive(choice.key))))
-                            }
+                            intent(Command.SetMediaRules(target, current.revision, medium.with(rules, choice)))
                         }
                     }
                 }
@@ -61,7 +60,7 @@ internal fun Vps.mediaRules(contact: JsonObject) {
 internal fun FriendMedia(resident: AndroidResident, owner: String): Unit = key(owner) {
     val scope = rememberCoroutineScope()
     var revision by remember { mutableLongStateOf(0) }
-    var saved by remember { mutableStateOf<Map<Medium, MediaChoice>?>(null) }
+    var saved by remember { mutableStateOf<WireMediaRules?>(null) }
     var edit by remember { mutableStateOf<Medium?>(null) }
     var writing by remember { mutableStateOf(false) }
     var issue by remember { mutableIntStateOf(0) }
@@ -69,12 +68,9 @@ internal fun FriendMedia(resident: AndroidResident, owner: String): Unit = key(o
     LaunchedEffect(retry) {
         issue = 0
         try {
-            val row = resident.read { command("media_rules") { put("target", target(owner)) }.jsonObject }
-            revision = row.number("revision")
-            val rules = row.getValue("rules").jsonObject
-            saved = Medium.entries.associateWith { field ->
-                MediaChoice.entries.single { it.key == rules.string(field.key) }
-            }
+            val row = WireMediaRulesView.read(resident.read { command(Command.MediaRules(recipient(owner))) })
+            revision = row.revision
+            saved = row.rules
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { issue = R.string.profile_read_failed }
     }
@@ -83,7 +79,7 @@ internal fun FriendMedia(resident: AndroidResident, owner: String): Unit = key(o
     val seen = saved
     if (seen != null) ProfileRows {
         Medium.entries.forEach { field ->
-            ProfileRow(stringResource(field.label), stringResource(seen.getValue(field).label),
+            ProfileRow(stringResource(field.label), stringResource(field.rule(seen).label),
                 enabled = !writing) { edit = field }
         }
     }
@@ -93,13 +89,13 @@ internal fun FriendMedia(resident: AndroidResident, owner: String): Unit = key(o
     }
     val field = edit
     if (field != null && seen != null) {
-        var choice by remember(field) { mutableStateOf(seen.getValue(field)) }
+        var choice by remember(field) { mutableStateOf(field.rule(seen)) }
         AlertDialog(
             onDismissRequest = { if (!writing) edit = null },
             title = { Text(stringResource(field.label)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    MediaChoice.entries.forEach { option ->
+                    WireRule.entries.forEach { option ->
                         Row(Modifier.fillMaxWidth().selectable(choice == option, enabled = !writing,
                             role = Role.RadioButton, onClick = { choice = option }).heightIn(min = 48.dp),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -112,17 +108,12 @@ internal fun FriendMedia(resident: AndroidResident, owner: String): Unit = key(o
             },
             confirmButton = {
                 TextButton(enabled = !writing, onClick = {
-                    val next = seen + (field to choice)
+                    val next = field.with(seen, choice)
                     writing = true
                     scope.launch {
                         try {
                             revision = resident.change {
-                                command("set_media_rules") {
-                                    put("target", target(owner)); put("revision", revision)
-                                    putJsonObject("rules") {
-                                        next.forEach { (kind, rule) -> put(kind.key, rule.key) }
-                                    }
-                                }.jsonPrimitive.long
+                                command(Command.SetMediaRules(recipient(owner), revision, next)).jsonPrimitive.long
                             }
                             saved = next
                             issue = 0

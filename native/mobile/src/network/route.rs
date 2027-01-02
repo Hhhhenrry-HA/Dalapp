@@ -1,6 +1,5 @@
-use super::{Network, Node, TEST, dns};
+use super::{Network, Node, TEST, TransportRoute, dns, transport::ProxyServer};
 use dalapp_resident::Dispatch;
-use serde_json::json;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -15,8 +14,8 @@ struct Rules {
     blocks: Vec<(u128, u32, bool)>,
 }
 static RULES: LazyLock<Option<Rules>> = LazyLock::new(|| {
-    let domains = include_str!("../../../../app/src/main/assets/china-rules/domains.txt");
-    let prefixes = include_str!("../../../../app/src/main/assets/china-rules/cidr.txt");
+    let domains = include_str!("../../product/src/main/assets/china-rules/domains.txt");
+    let prefixes = include_str!("../../product/src/main/assets/china-rules/cidr.txt");
     // Pin the canonical, LF-normalized snapshots, not a partial list.
     let signature = |text: &str| crate::fingerprint(&text.replace("\r\n", "\n"));
     if signature(domains) != "4da5aadbd4b50dda93443018650a8cdfc4fa1a03063826f3dc3d51a013da4c87"
@@ -78,8 +77,20 @@ fn domestic(host: &str) -> bool {
     false
 }
 
+pub(super) enum Selection {
+    Direct(Option<(String, Vec<IpAddr>)>),
+    Node(Node, Option<bool>),
+}
+
+#[derive(PartialEq)]
+enum Mode {
+    Http,
+    Socks,
+    Core,
+}
+
 impl Node {
-    fn mode(&self) -> &'static str {
+    fn mode(&self) -> Mode {
         let c = &self.config;
         // Only a plain HTTP/SOCKS endpoint with no additional TLS or protocol
         // options is equivalent to the platform proxy. Never drop other fields.
@@ -92,27 +103,48 @@ impl Node {
             })
         }) && (c["tls"].is_null() || c["tls"] == false);
         match c["type"].as_str() {
-            Some("http") if simple => "http",
+            Some("http") if simple => Mode::Http,
             Some("socks5") if simple && c["username"].is_null() && c["password"].is_null() => {
-                "socks"
+                Mode::Socks
             }
-            _ => "core",
+            _ => Mode::Core,
         }
     }
     pub(super) fn requires_core(&self) -> bool {
-        self.mode() == "core"
+        self.mode() == Mode::Core
     }
-    pub(super) fn transport(&self, learned: Option<bool>, timeout: Option<u32>) -> String {
-        let mode = self.mode();
-        let mut route = if mode == "core" {
-            json!({"mode":mode, "id":format!("{}:{learned:?}",self.id), "config":self.core(learned)})
+    pub(super) fn route_id(&self, learned: Option<bool>) -> String {
+        if self.requires_core() {
+            format!("{}:{learned:?}", self.id)
         } else {
-            json!({"mode":mode,"id":self.id,"config":self.config})
-        };
-        if let Some(ms) = timeout {
-            route["timeoutMs"] = json!(ms);
+            self.id.clone()
         }
-        route.to_string()
+    }
+    pub(super) fn transport(
+        &self,
+        learned: Option<bool>,
+        timeout_ms: Option<u32>,
+    ) -> Result<TransportRoute, Dispatch> {
+        let id = self.route_id(learned);
+        Ok(match self.mode() {
+            Mode::Core => TransportRoute::Core {
+                id,
+                config: self.core(learned),
+                host: None,
+                addresses: None,
+                timeout_ms,
+            },
+            Mode::Http => TransportRoute::Http {
+                id,
+                config: ProxyServer::from_node(self)?,
+                timeout_ms,
+            },
+            Mode::Socks => TransportRoute::Socks {
+                id,
+                config: ProxyServer::from_node(self)?,
+                timeout_ms,
+            },
+        })
     }
 }
 
@@ -123,14 +155,50 @@ impl Network {
         explicit: Option<&str>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Option<String>, Dispatch> {
+        // An explicit service proxy is an external host:port, never a route
+        // document. It cannot override a phone-managed outbound.
+        if let Some(endpoint) = explicit {
+            let state = self.state.read().map_err(|_| Dispatch::NotSent)?;
+            if state.as_ref().ok_or(Dispatch::NotSent)?.enabled {
+                return Err(Dispatch::NotSent);
+            }
+            return validate_proxy(endpoint).map(Some);
+        }
+        self.transport(url, cancel)?
+            .map(|route| route.encode())
+            .transpose()
+    }
+
+    pub(crate) fn transport(
+        self: &Arc<Self>,
+        url: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<TransportRoute>, Dispatch> {
+        let route = match self.select(url, cancel)? {
+            None => return Ok(None),
+            Some(Selection::Node(node, learned)) => node.transport(learned, None)?,
+            Some(Selection::Direct(pins)) => {
+                let (host, addresses) = pins.unzip();
+                TransportRoute::Direct {
+                    host,
+                    addresses,
+                    timeout_ms: None,
+                }
+            }
+        };
+        Ok(Some(route))
+    }
+
+    pub(super) fn select(
+        self: &Arc<Self>,
+        url: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<Selection>, Dispatch> {
         let (node, route_epoch, split) = {
             let state = self.state.read().map_err(|_| Dispatch::NotSent)?;
             let state = state.as_ref().ok_or(Dispatch::NotSent)?;
             if !state.enabled {
-                return explicit.map(validate_proxy).transpose();
-            }
-            if explicit.is_some() {
-                return Err(Dispatch::NotSent);
+                return Ok(None);
             }
             (
                 state.selected().ok_or(Dispatch::NotSent)?.clone(),
@@ -152,10 +220,10 @@ impl Network {
                 None
             } else if let Ok(ip) = name.parse::<IpAddr>() {
                 (dns::lan(ip) || dns::public(ip) && domestic(name))
-                    .then(|| json!({"mode":"direct"}).to_string())
+                    .then_some(Selection::Direct(None))
             } else if name.ends_with(".local") || domestic(name) {
                 let addresses = dns::resolve(self, route_epoch, name, cancel)?;
-                Some(dns::pinned(host, &addresses, None))
+                Some(Selection::Direct(Some((host.to_owned(), addresses))))
             } else {
                 None
             }
@@ -171,7 +239,7 @@ impl Network {
             } else {
                 node.reality_pq
             };
-            node.transport(learned, None)
+            Selection::Node(node, learned)
         };
         if cancel.load(Ordering::Acquire)
             || self

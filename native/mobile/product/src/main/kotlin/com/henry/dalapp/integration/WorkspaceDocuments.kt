@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -7,24 +9,14 @@ import android.provider.DocumentsContract
 import com.henry.dalapp.mobile.PhoneHome
 import kotlinx.serialization.json.*
 
-internal fun PhoneHome.systemDocuments(op: String, fields: JsonObjectBuilder.() -> Unit = {}) =
-    command("system_documents") {
-        putJsonObject("operation") {
-            put("op", op)
-            fields()
-        }
-    }
+internal fun PhoneHome.systemDocuments(action: WireDocumentAction) =
+    command(Command.SystemDocuments(action))
 
 internal fun PhoneHome.activeWorkspaceGrant() =
-    systemDocuments("current").takeUnless { it == JsonNull }?.jsonObject
+    systemDocuments(WireDocumentAction.Current).takeUnless { it == JsonNull }?.let(WireDocumentShare::read)
 
 internal fun PhoneHome.documentChunk(id: String, offset: Long, size: Int) =
-    checkNotNull(readDocument(buildJsonObject {
-        put("source", "system")
-        put("id", id)
-        put("offset", offset)
-        put("size", size)
-    }))
+    checkNotNull(readDocument(WireWorkspaceRead.System(id, offset.toULong(), size)))
 
 // Rust has already committed the change. A system refresh failure must not
 // offer another grant, repeat a contact deletion or resurrect a withdrawn ID.

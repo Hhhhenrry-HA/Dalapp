@@ -1,6 +1,9 @@
 package com.henry.dalapp.mobile
 
 import android.content.Context
+import com.henry.dalapp.contract.resident.WireSshLogin
+import com.henry.dalapp.contract.resident.WireSshOutcome
+import com.henry.dalapp.contract.resident.WireSshSetup
 import com.henry.dalapp.network.AndroidProxy
 import com.jcraft.jsch.*
 import java.io.Closeable
@@ -12,7 +15,7 @@ import java.net.Socket
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
-import kotlinx.serialization.json.*
+import com.henry.dalapp.contract.resident.WireTransportRoute
 
 /** Authentication checks close the session before opening any remote channel. */
 internal interface AndroidSsh : Closeable {
@@ -32,7 +35,7 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
     private lateinit var input: InputStream
     private lateinit var output: OutputStream
 
-    private fun connectPinned(pins: JsonArray, port: Int): Socket {
+    private fun connectPinned(pins: List<String>, port: Int): Socket {
         val deadline = android.os.SystemClock.elapsedRealtime() + 15_000L
         for ((index, pin) in pins.withIndex()) {
             val remaining = deadline - android.os.SystemClock.elapsedRealtime()
@@ -40,7 +43,7 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
             val timeout = (remaining / (pins.size - index)).toInt().coerceAtLeast(1)
             val socket = Socket(NetworkProxy.NO_PROXY)
             try {
-                socket.connect(InetSocketAddress(pin.jsonPrimitive.content, port), timeout)
+                socket.connect(InetSocketAddress(pin, port), timeout)
                 return socket
             } catch (failure: IOException) {
                 socket.close()
@@ -50,26 +53,23 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
         throw java.net.SocketTimeoutException()
     }
 
-    private fun Session.route(route: JsonObject?, destination: String, destinationPort: Int) {
+    private fun Session.route(route: WireTransportRoute?, destination: String, destinationPort: Int) {
         fun proxy(value: com.jcraft.jsch.Proxy) {
             gatewayProxy = value
             setProxy(value)
         }
-        when (val mode = route?.string("mode")) {
-            "http", "socks" -> {
-                val server = checkNotNull(route).getValue("config").jsonObject
-                val address = server.string("server")
-                val port = server.getValue("port").jsonPrimitive.int
-                if (mode == "socks") proxy(ProxySOCKS5(address, port))
-                else proxy(ProxyHTTP(address, port).apply {
-                    if ("username" in server || "password" in server) setUserPasswd(
-                        server["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        server["password"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    )
+        when (route) {
+            is WireTransportRoute.Socks -> proxy(ProxySOCKS5(route.config.server, route.config.port))
+            is WireTransportRoute.Http -> {
+                val server = route.config
+                proxy(ProxyHTTP(server.server, server.port).apply {
+                    if (server.username != null || server.password != null) {
+                        setUserPasswd(server.username.orEmpty(), server.password.orEmpty())
+                    }
                 })
             }
-            "core" -> {
-                val gateway = AndroidProxy.acquire(checkNotNull(context), checkNotNull(route)) {
+            is WireTransportRoute.Core -> {
+                val gateway = AndroidProxy.acquire(checkNotNull(context), route) {
                     Thread.currentThread().isInterrupted
                 }
                 lease = gateway
@@ -77,10 +77,10 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
                     setUserPasswd("app", gateway.password)
                 })
             }
-            null, "direct" -> {
+            null, is WireTransportRoute.Direct -> {
                 // Own the underlying socket even for a plain host or a literal IP.
                 // A blocked channel write cannot be cancelled by disconnecting SSH first.
-                val pins = route?.get("addresses")?.jsonArray ?: JsonArray(listOf(JsonPrimitive(destination)))
+                val pins = (route as? WireTransportRoute.Direct)?.addresses ?: listOf(destination)
                 val connected = connectPinned(pins, destinationPort)
                 directSocket = connected
                 setSocketFactory(object : SocketFactory {
@@ -89,22 +89,19 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
                     override fun getOutputStream(socket: Socket) = socket.getOutputStream()
                 })
             }
-            else -> throw java.io.IOException()
+            is WireTransportRoute.SystemHttp, is WireTransportRoute.SystemDirect -> throw IOException()
         }
     }
 
     // Only prepare the approved transport. Account credentials arrive after
     // Rust rechecks cancellation and the active route.
     override fun prepare(settings: ByteArray): Boolean {
-        val options = try { settings.json().jsonObject } finally { settings.fill(0) }
-        val account = options.getValue("account").jsonObject
-        val port = account.getValue("port").jsonPrimitive.int
-        val host = account.string("host").removeSurrounding("[", "]")
-        val link = client.getSession(account.string("user"), host, port)
+        val setup = try { WireSshSetup.read(settings.json()) } finally { settings.fill(0) }
+        val link = client.getSession(setup.user, setup.host, setup.port)
         session = link
         return try {
             if (Thread.currentThread().isInterrupted) return false
-            link.route(options["route"] as? JsonObject, host, port)
+            link.route(setup.route, setup.host, setup.port)
             !Thread.currentThread().isInterrupted
         } catch (_: IOException) {
             false
@@ -112,8 +109,8 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
     }
 
     override fun connect(settings: ByteArray, command: ByteArray?): ByteArray {
-        val account = try { settings.json().jsonObject } finally { settings.fill(0) }
-        val expected = account.string("pin")
+        val login = try { WireSshLogin.read(settings.json()) } finally { settings.fill(0) }
+        val expected = login.pin
         var observed: String? = null
         client.setHostKeyRepository(object : HostKeyRepository by client.hostKeyRepository {
             override fun check(host: String, key: ByteArray): Int {
@@ -122,22 +119,15 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
                 return if (expected == observed) HostKeyRepository.OK else HostKeyRepository.CHANGED
             }
         })
-        fun status(code: String) = buildJsonObject {
-            put("status", code)
-            if (code == "probe") put("pin", observed)
-            if (code == "connected") {
-                val hostKey = checkNotNull(session).hostKey
-                put("serverKey", hostKey.type + " " + hostKey.key)
-            }
-        }.toString().encodeToByteArray()
+        fun status(outcome: WireSshOutcome) = outcome.wire().toString().encodeToByteArray()
         val link = checkNotNull(session)
         link.serverAliveInterval = 12_000
         link.serverAliveCountMax = 4
         link.setConfig("StrictHostKeyChecking", "yes")
         link.setConfig("NumberOfPasswordPrompts", "1")
         if (expected.isNotEmpty()) {
-            val password = account.string("password").encodeToByteArray()
-            val key = account.string("key").encodeToByteArray()
+            val password = login.password.encodeToByteArray()
+            val key = login.private_key.encodeToByteArray()
             try {
                 if (key.isEmpty()) {
                     link.setConfig("PreferredAuthentications", "keyboard-interactive,password")
@@ -145,27 +135,28 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
                 } else {
                     link.setConfig("PreferredAuthentications", "publickey")
                     try { client.addIdentity("login", key, null, password.takeIf { it.isNotEmpty() }) }
-                    catch (_: JSchException) { return status("key") }
+                    catch (_: JSchException) { return status(WireSshOutcome.Key) }
                 }
             } finally { password.fill(0); key.fill(0) }
         }
-        if (Thread.currentThread().isInterrupted) return status("connection")
+        if (Thread.currentThread().isInterrupted) return status(WireSshOutcome.Connection)
         try { link.connect(15000) }
         catch (failure: JSchException) {
+            val seen = observed
             return status(when {
-                observed == null -> "connection"
-                expected.isEmpty() -> "probe"
-                observed != expected -> "changed"
-                failure.cause is IOException -> "connection"
-                else -> "login"
+                seen == null -> WireSshOutcome.Connection
+                expected.isEmpty() -> WireSshOutcome.Probe(seen)
+                seen != expected -> WireSshOutcome.Changed
+                failure.cause is IOException -> WireSshOutcome.Connection
+                else -> WireSshOutcome.Login
             })
         }
         check(expected.isNotEmpty() && expected == observed)
-        if (Thread.currentThread().isInterrupted) return status("connection")
-        if (account["verify_only"]?.jsonPrimitive?.boolean == true) return status("ok")
-        val loopback = account["loopback"]?.jsonPrimitive?.int
-        val sftp = account["sftp"]?.jsonPrimitive?.boolean == true
-        val shellStart = account["shell_start"]?.jsonPrimitive?.content
+        if (Thread.currentThread().isInterrupted) return status(WireSshOutcome.Connection)
+        if (login.verify_only) return status(WireSshOutcome.Ok)
+        val loopback = login.loopback
+        val sftp = login.sftp
+        val shellStart = login.shell_start
         val stream: Channel = if (sftp) {
             (link.openChannel("subsystem") as ChannelSubsystem).apply {
                 setSubsystem("sftp")
@@ -196,9 +187,10 @@ internal class JschChannel(private val context: Context?) : AndroidSsh {
         output = stream.outputStream
         try { stream.connect(15000) }
         catch (_: JSchException) {
-            return status(if (sftp) "no_sftp" else if (command == null) "no_shell" else "connection")
+            return status(if (sftp) WireSshOutcome.NoSftp else if (command == null) WireSshOutcome.NoShell else WireSshOutcome.Connection)
         }
-        return status("connected")
+        val hostKey = link.hostKey
+        return status(WireSshOutcome.Connected(hostKey.type + " " + hostKey.key))
     }
 
     private inline fun boundWrite(send: () -> Unit) {

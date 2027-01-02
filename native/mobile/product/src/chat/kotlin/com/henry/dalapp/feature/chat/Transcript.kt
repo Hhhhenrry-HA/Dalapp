@@ -34,7 +34,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.henry.dalapp.R
 import com.henry.dalapp.mobile.ChatLocation
-import com.henry.dalapp.mobile.number
+import com.henry.dalapp.contract.resident.WireTranslationOutcome
+import com.henry.dalapp.contract.resident.WireWorkHead
 import com.henry.dalapp.agent.*
 import com.henry.dalapp.designsystem.R as DesignR
 import com.henry.dalapp.storage.*
@@ -60,7 +61,7 @@ internal fun BoxScope.Transcript(
     mark: Long?,
     readThrough: (Long) -> Unit,
     names: Map<String, String>,
-    openWork: (WorkHead) -> Unit,
+    openWork: (WireWorkHead) -> Unit,
 ) {
     val rows = remember(history) { groupReceipts(history) }
     val stream = chat.frame?.draft?.takeIf { chat.focusSeq == null }
@@ -75,6 +76,7 @@ internal fun BoxScope.Transcript(
     val exports = remember(chat.turns) { chat.turns.filter { it.exports.isNotEmpty() }.associateBy { it.lines.last().id } }
     val commissions = remember(chat.turns) { chat.turns.filter { it.hasHandoffs }.associateBy { it.lines.first().id } }
     val records = remember(chat.turns) { chat.turns.filter { it.historyDetails != null }.associateBy { it.lines.first().id } }
+    val toolHistory = remember(chat.turns) { buildMap { chat.turns.forEach { putAll(it.toolHistory) } } }
     val receipts = remember(chat.turns) { chat.turns.filter { it.audience != null }.associateBy { it.lines.last().id } }
     val owned = remember(chat.turns) { chat.turns.filter { it.root != null }.flatMap { it.lines }.map { it.id }.toSet() }
     val current = remember(question) { question?.lines.orEmpty().map { it.id }.toSet() }
@@ -113,11 +115,10 @@ internal fun BoxScope.Transcript(
             val tail = row.batches.lastOrNull()?.outputs?.lastOrNull() ?: msg
             val deletable = canDelete && msg.id in owned
             val translating = chat.translating == msg.id
-            if (!translating && msg.translation?.outcome == "sent") {
+            if (!translating && msg.translation?.outcome == WireTranslationOutcome.Sent) {
                 LaunchedEffect(chat, msg.id, msg.content) { chat.followTranslation(msg) }
             }
-            val canTranslate = msg.translateKey != null && chat.preset != null && chat.translating == null &&
-                (msg.translation == null || msg.translation.outcome == "failed")
+            val canTranslate = msg.translateKey != null && chat.preset != null && chat.translating == null
             when (msg.role) {
                 MessageRole.USER -> ConversationIdentity(!msg.forwarded, null, "", msg.content, msg.attachments.isNotEmpty()) {
                     Column {
@@ -137,7 +138,7 @@ internal fun BoxScope.Transcript(
                     Column {
                         AssistantBlock(
                             msg, null, row.batches.isNotEmpty(), { menu ->
-                                if (row.batches.isNotEmpty()) ToolHistory(row, menu)
+                                if (row.batches.isNotEmpty()) ToolHistory(row, menu, toolHistory)
                             }, actions, msg.id in current, deletable, canTranslate, translating, speech.player.active == msg.id,
                             { speech.play(msg, chat.owner, receipts[msg.id]?.speechDelivery()) }, { chat.translate(msg) }
                         )
@@ -149,7 +150,7 @@ internal fun BoxScope.Transcript(
                 }
 
                 MessageRole.CHECKPOINT -> CheckpointDividerCard(msg,
-                    (chat.page?.checkpoint ?: chat.work?.checkpoint)?.number("through")) { seq ->
+                    (chat.page?.checkpoint ?: chat.work?.checkpoint)?.through) { seq ->
                     chat.stamp?.let { chat.locate(ChatLocation(seq, it.history)) }
                 }
 

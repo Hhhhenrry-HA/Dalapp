@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -72,7 +74,7 @@ abstract class AssistantPanel(private val system: Boolean) : ComponentActivity()
         var issue by remember { mutableIntStateOf(0) }
         LaunchedEffect(resident) {
             try {
-                if (system && !resident.read { command("phone_controls").jsonObject.flag("assistant") }) {
+                if (system && !resident.read { WirePhoneControls.read(command(Command.PhoneControls())).assistant }) {
                     finish()
                     return@LaunchedEffect
                 }
@@ -93,18 +95,14 @@ abstract class AssistantPanel(private val system: Boolean) : ComponentActivity()
             try {
                 while (authorized()) {
                     val result = resident.read {
-                        command("quick_answer") {
-                            put("target", target(selected.key))
-                            put("request", sent.first)
-                            put("run", sent.second)
-                        }.jsonObject
+                        WireQuickAnswer.read(command(Command.QuickAnswer(recipient(selected.key), sent.first, sent.second)))
                     }
-                    if (result.flag("review")) {
+                    if (result.review) {
                         issue = R.string.generation_approval_body
                         break
                     }
-                    if (!result.flag("waiting")) {
-                        reply = result["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    if (!result.waiting) {
+                        reply = result.text?.takeIf { it.isNotBlank() }
                         if (reply == null) issue = R.string.quick_assistant_reply_unavailable
                         break
                     }

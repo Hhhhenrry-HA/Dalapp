@@ -6,6 +6,13 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
         !($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/main')) -or !$env:RUNNER_TEMP) {
     throw 'Use the Android candidate job in Verify Dalapp.'
 }
+$pair = Join-Path $env:RUNNER_TEMP 'dalapp-linux'
+$linuxInputs = @{
+    LinuxApkRoot = Join-Path $pair 'apk'
+    LinuxManifestSha256 = $env:DALAPP_LINUX_MANIFEST
+}
+& python -I -B (Join-Path $PSScriptRoot '../distribution/release.py') verify-assets $linuxInputs.LinuxApkRoot $linuxInputs.LinuxManifestSha256 --evidence (Join-Path $pair 'evidence')
+
 $platform = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../gradle/android-targets.json') | ConvertFrom-Json -AsHashtable
 $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
 1..30 | ForEach-Object { 'y' } | & $sdkManager --licenses | Out-Null
@@ -55,14 +62,7 @@ try {
     $http.Dispose()
 }
 
-$linuxInputs = @{}
-if ($env:DALAPP_VERIFY_TARGET -in 'vps-candidate','joint-candidate') {
-    $pair = Join-Path $env:RUNNER_TEMP 'dalapp-linux'
-    $linuxInputs.LinuxApkRoot = Join-Path $pair 'apk'
-    $linuxInputs.LinuxManifestSha256 = $env:DALAPP_LINUX_MANIFEST
-    & python -I -B (Join-Path $PSScriptRoot '../distribution/release.py') verify-assets $linuxInputs.LinuxApkRoot $linuxInputs.LinuxManifestSha256 --evidence (Join-Path $pair 'evidence')
-}
-& (Join-Path $PSScriptRoot 'android.ps1') -Product -Cloud -Tests -WithNetwork -ProxyArchive $archivePath @linuxInputs
+& (Join-Path $PSScriptRoot 'android.ps1') -Cloud -Tests -WithNetwork -ProxyArchive $archivePath @linuxInputs
 
 # A packaged APK by itself cannot stand in for the two dependency graphs
 # or for the original-screen journeys using this checkout's JNI.
@@ -90,11 +90,8 @@ if ($env:DALAPP_VERIFY_TARGET -eq 'joint-candidate') {
         throw 'Different Linux and Android recovery fixtures'
     }
     $result.frontend = $sample.frontend
-    $image = if ($env:DALAPP_VERSION) { 'upgrade' } else { 'product' }
-    $apks = @(Get-ChildItem -Path (Join-Path $PSScriptRoot "target/android-package/*/dalapp-$image-unsigned-aligned.apk") -File)
-    if ($apks.Count -ne 1) { throw "Expected one inspected $image APK" }
-    $digest = (Get-FileHash -LiteralPath $apks[0].FullName).Hash.ToLowerInvariant()
-    if ($env:DALAPP_VERSION) { $result.upgrade_apk = $digest }
-    else { $result.apk = @{ bytes = $apks[0].Length; sha256 = $digest } }
+    $apks = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'target/android-package/*/dalapp-unsigned-aligned.apk') -File)
+    if ($apks.Count -ne 1) { throw 'Expected one inspected Android APK' }
+    $result.apk = @{ bytes = $apks[0].Length; sha256 = (Get-FileHash -LiteralPath $apks[0].FullName).Hash.ToLowerInvariant() }
     "report=$($result | ConvertTo-Json -Compress -Depth 3)" | Out-File -Encoding utf8 -Append $env:GITHUB_OUTPUT
 }

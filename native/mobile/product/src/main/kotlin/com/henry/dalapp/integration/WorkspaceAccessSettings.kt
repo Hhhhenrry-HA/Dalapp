@@ -1,5 +1,7 @@
 package com.henry.dalapp.integration
 
+import com.henry.dalapp.contract.resident.*
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -25,8 +27,8 @@ import kotlinx.serialization.json.*
 internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<InboxRow>) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    var current by remember { mutableStateOf<JsonObject?>(null) }
-    var choices by remember { mutableStateOf<List<JsonObject>?>(null) }
+    var current by remember { mutableStateOf<WireDocumentShare?>(null) }
+    var choices by remember { mutableStateOf<List<WireDocumentChoice>?>(null) }
     var ready by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableIntStateOf(0) }
@@ -39,7 +41,7 @@ internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<Inbox
             try {
                 val (active, roster) = resident.read {
                     val grant = activeWorkspaceGrant()
-                    grant to if (grant == null && choose) systemDocuments("choices").jsonArray.map { it.jsonObject } else null
+                    grant to if (grant == null && choose) systemDocuments(WireDocumentAction.Choices).jsonArray.map(WireDocumentChoice::read) else null
                 }
                 current = active
                 choices = roster
@@ -57,7 +59,7 @@ internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<Inbox
         onPauseOrDispose { }
     }
 
-    fun change(choice: JsonObject?) {
+    fun change(choice: WireDocumentChoice?) {
         if (busy) return
         val grant = current
         busy = true
@@ -66,9 +68,9 @@ internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<Inbox
             try {
                 val (next, refreshed) = resident.change {
                     val result = if (choice == null) {
-                        systemDocuments("revoke") { put("token", checkNotNull(grant).string("token")) }
+                        systemDocuments(WireDocumentAction.Revoke(checkNotNull(grant).token))
                         null
-                    } else systemDocuments("grant") { put("space", choice.getValue("space")) }.jsonObject
+                    } else WireDocumentShare.read(systemDocuments(WireDocumentAction.Grant(choice.space)))
                     result to context.notifyWorkspaceRoots(revoked = choice == null)
                 }
                 current = next
@@ -84,15 +86,13 @@ internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<Inbox
         }
     }
 
-    @Composable fun label(item: JsonObject, showProject: Boolean): String {
-        val name = item.string("friend")
-        val repeated = rows.count { !it.group && it.name == name } > 1
-        val space = item.getValue("space").jsonObject
+    @Composable fun label(friend: String, project: String, space: WireWorkspace, showProject: Boolean): String {
+        val repeated = rows.count { !it.group && it.name == friend } > 1
         val title = if (repeated) stringResource(R.string.integration_incoming_target_label,
-            name, space.getValue("target").jsonObject.string("assistant")) else name
-        val project = if (showProject) stringResource(R.string.integration_incoming_target_label,
-            item.string("name"), space.string("project")) else item.string("name")
-        return stringResource(R.string.integration_incoming_target_label, title, project)
+            friend, space.target.assistant) else friend
+        val place = if (showProject) stringResource(R.string.integration_incoming_target_label,
+            project, space.project) else project
+        return stringResource(R.string.integration_incoming_target_label, title, place)
     }
 
     SectionCard(stringResource(R.string.integration_workspace_access), stringResource(R.string.integration_workspace_access_hint)) {
@@ -105,7 +105,7 @@ internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<Inbox
                 TextButton({ load(choose = true) }) { Text(stringResource(R.string.integration_workspace_choose_shared)) }
             }
             else -> {
-                Text(stringResource(R.string.integration_workspace_shared, label(grant, showProject = true)))
+                Text(stringResource(R.string.integration_workspace_shared, label(grant.friend, grant.name, grant.space, showProject = true)))
                 TextButton({ change(null) }) { Text(stringResource(R.string.integration_workspace_revoke)) }
             }
         }
@@ -113,9 +113,9 @@ internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<Inbox
     }
 
     val options = choices ?: return
-    fun JsonObject.projectLabel() = getValue("space").jsonObject.getValue("target") to string("name").trim().lowercase()
+    fun WireDocumentChoice.projectLabel() = space.target to name.trim().lowercase()
     val counts = remember(options) { options.groupingBy { it.projectLabel() }.eachCount() }
-    var selected by remember(options) { mutableStateOf<JsonObject?>(null) }
+    var selected by remember(options) { mutableStateOf<WireDocumentChoice?>(null) }
     fun dismiss() { if (!busy) choices = null }
     AlertDialog(
         onDismissRequest = ::dismiss,
@@ -132,7 +132,7 @@ internal fun WorkspaceAccessSettings(resident: AndroidResident, rows: List<Inbox
                         }.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = chosen, onClick = null, enabled = !busy)
-                            Text(label(option, showProject = counts.getValue(option.projectLabel()) > 1))
+                            Text(label(option.friend, option.name, option.space, showProject = counts.getValue(option.projectLabel()) > 1))
                         }
                     }
                 }

@@ -1,54 +1,97 @@
 //! Only a selected file version or a released part crosses homes.
 use super::*;
-pub(super) fn copy(link: &mut Link<'_, '_, '_, '_>, data: &Value) -> Flow {
-    let remote = data["remote"] == true;
-    let src = &data["source"];
-    let mut read = if src["entry"].is_object() {
-        json!({"action":"workspace","space":src["space"],"operation":{"op":"export","entry":src["entry"]}})
-    } else {
-        json!({"action":"download","target":src["target"],"reply":src["reply"],"position":src["position"]})
-    };
-    let choice = link.call(
+use contract::TransferSource;
+use dalapp_kernel::resources::{
+    EntryKey, FileVersion, ImportTarget, Part, Workspace, WorkspaceAction,
+};
+use dalapp_resident::{Block, ReceiveReceipt};
+
+#[derive(Deserialize)]
+struct Export {
+    file: FileVersion,
+    bytes: Vec<u8>,
+}
+
+pub(super) fn copy(
+    link: &mut Link<'_, '_, '_, '_>,
+    remote: bool,
+    source: TransferSource,
+    space: Workspace,
+    directory: EntryKey,
+    name: String,
+) -> Flow {
+    let choice: ImportTarget = serde_json::from_value(link.forward(
         !remote,
-        json!({"action":"workspace","space":data["space"],
-        "operation":{"op":"new","directory":data["directory"],"name":data["name"],"import":false}}),
-    )?;
-    let mut transfer = Value::Null;
+        Intent::Workspace {
+            space,
+            operation: WorkspaceAction::New {
+                directory,
+                name,
+                import: false,
+            },
+        },
+    )?)
+    .map_err(|_| Error::Content)?;
+    let transfer = id()?;
+    let mut first = None;
     let mut offset = 0;
     loop {
-        let (file, bytes) = if read["action"] == "workspace" {
-            read["operation"]["offset"] = json!(offset);
-            let mut page = link.call(remote, read.clone())?;
-            (page["file"].take(), page["bytes"].take())
-        } else {
-            let pos = src["position"].as_u64().ok_or(Error::Invalid)? as usize;
-            read["offset"] = json!(offset);
-            (
-                src["reply"]["parts"][pos]["file"].clone(),
-                link.call(remote, read.clone())?,
-            )
+        let Export { file, bytes } = match &source {
+            TransferSource::Workspace { space, entry } => {
+                let page = link.forward(
+                    remote,
+                    Intent::Workspace {
+                        space: space.clone(),
+                        operation: WorkspaceAction::Export {
+                            entry: entry.clone(),
+                            offset,
+                        },
+                    },
+                )?;
+                serde_json::from_value(page).map_err(|_| Error::Content)?
+            }
+            TransferSource::Released {
+                target,
+                reply,
+                position,
+            } => {
+                let Some(Part::File(file)) = reply.parts.get(*position) else {
+                    return Err(Error::Invalid.into());
+                };
+                let data = link.forward(
+                    remote,
+                    Intent::Download {
+                        target: target.clone(),
+                        reply: reply.clone(),
+                        position: *position,
+                        offset,
+                    },
+                )?;
+                Export {
+                    file: file.clone(),
+                    bytes: serde_json::from_value(data).map_err(|_| Error::Content)?,
+                }
+            }
         };
-        let n = bytes.as_array().ok_or(Error::Content)?.len();
-        if transfer.is_null() {
-            transfer =
-                json!({"id":id()?,"choice":choice,"digest":file["digest"],"size":file["size"]});
-        }
-        if file["digest"] != transfer["digest"] || file["size"] != transfer["size"] {
+        if first.get_or_insert_with(|| file.clone()) != &file {
             return Err(Error::Stale.into());
         }
-        let result = link.call(
+        let n = bytes.len();
+        let result = link.forward(
             !remote,
-            json!({"action":"receive","block":{"transfer":transfer,"offset":offset,"bytes":bytes}}),
+            Intent::Receive {
+                block: Block::new(transfer.clone(), choice.clone(), &file, offset, bytes),
+            },
         )?;
-        if result["file"].is_object() {
-            if result["file"]["digest"] != transfer["digest"] {
-                return Err(Error::Content.into());
+        offset = offset.checked_add(n).ok_or(Error::Content)?;
+        match serde_json::from_value(result).map_err(|_| Error::Content)? {
+            ReceiveReceipt::Complete { file: saved }
+                if offset == file.size && saved.digest == file.digest =>
+            {
+                return serde_json::to_value(saved).map_err(|_| Error::Content.into());
             }
-            return Ok(result["file"].clone());
-        }
-        offset += n;
-        if n == 0 || result["offset"] != offset {
-            return Err(Error::Content.into());
+            ReceiveReceipt::Continued { offset: accepted } if n != 0 && accepted == offset => {}
+            _ => return Err(Error::Content.into()),
         }
     }
 }

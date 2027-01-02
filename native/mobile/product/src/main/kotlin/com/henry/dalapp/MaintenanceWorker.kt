@@ -1,5 +1,7 @@
 package com.henry.dalapp
 
+import com.henry.dalapp.contract.resident.*
+
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
@@ -21,7 +23,7 @@ class MaintenanceWorker(context: Context, params: WorkerParameters) : CoroutineW
     override suspend fun doWork(): Result {
         val resident = (applicationContext as DalappApplication).resident
         return try {
-            while (resident.read { command("maintenance_wake").jsonPrimitive.boolean }) delay(1000)
+            while (resident.read { command(Command.MaintenanceWake).jsonPrimitive.boolean }) delay(1000)
             rearm(applicationContext, resident, id)
             Result.success()
         } catch (e: CancellationException) { throw e }
@@ -33,7 +35,7 @@ class MaintenanceWorker(context: Context, params: WorkerParameters) : CoroutineW
         private val scheduling = Mutex()
 
         internal suspend fun rearm(context: Context, resident: AndroidResident, current: UUID? = null) {
-            val due = resident.read { command("maintenance_due").jsonPrimitive.longOrNull } ?: return
+            val due = resident.read { command(Command.MaintenanceDue).jsonPrimitive.longOrNull } ?: return
             schedule(context, due, current)
         }
 

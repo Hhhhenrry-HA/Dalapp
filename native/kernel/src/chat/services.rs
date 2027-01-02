@@ -172,14 +172,14 @@ impl Preset {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Service {
     pub id: String,
     pub revision: i64,
     pub models: Vec<Preset>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Selection {
     pub revision: i64,
     pub service: String,
@@ -188,7 +188,7 @@ pub struct Selection {
 
 /// Read the assistant's choice and authority under the same home lock.
 /// A later permission change must invalidate an older permission editor.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Composer {
     pub revision: i64,
     pub selected: Option<Selection>,

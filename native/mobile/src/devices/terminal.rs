@@ -3,9 +3,12 @@
 mod local;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod pty;
-use super::{Account, Devices, Pipe, field};
+use super::{
+    Account, Devices, Pipe,
+    protocol::TerminalAction,
+    reply::{SshOutcome, TerminalEnd, TerminalOpenReply, TerminalReply},
+};
 use dalapp_kernel::{Error, Result};
-use serde_json::{Value, json};
 
 pub(super) struct Terminal {
     visit: String,
@@ -14,44 +17,57 @@ pub(super) struct Terminal {
 }
 
 enum Channel {
-    Ssh(String, Pipe),
+    Ssh {
+        account: String,
+        pipe: Pipe,
+        has_root: bool,
+    },
     #[cfg(any(target_os = "android", target_os = "linux"))]
     Phone(Box<local::Session>),
 }
 impl Channel {
-    fn close(&mut self) -> Result<Value> {
+    fn close(&mut self) -> TerminalReply {
         match self {
-            Self::Ssh(_, pipe) => pipe.close()?,
+            Self::Ssh { pipe, .. } => match pipe.close() {
+                Ok(()) => TerminalReply::Closed,
+                Err(_) => TerminalReply::CloseUnconfirmed,
+            },
             #[cfg(any(target_os = "android", target_os = "linux"))]
             Self::Phone(session) => match session.close() {
-                Ok(Some(folder)) => return Ok(json!({"status":"copy","folder":folder})),
-                Ok(None) => (),
-                Err(Error::Busy) => return Ok(json!({"status":"local_busy"})),
-                Err(Error::Budget) => return Ok(json!({"status":"local_large"})),
-                Err(Error::Denied | Error::Invalid) => return Ok(json!({"status":"local_entry"})),
-                Err(_) => return Ok(json!({"status":"local_pending"})),
+                Ok(Some(folder)) => TerminalReply::Copy { folder },
+                Ok(None) => TerminalReply::Closed,
+                Err(Error::Busy) => TerminalReply::LocalBusy,
+                Err(Error::Budget) => TerminalReply::LocalLarge,
+                Err(Error::Denied | Error::Invalid) => TerminalReply::LocalEntry,
+                Err(_) => TerminalReply::LocalPending,
             },
         }
-        Ok(json!({"status":"closed"}))
+    }
+    fn end(&self) -> TerminalEnd {
+        match self {
+            Self::Ssh { has_root: true, .. } => TerminalEnd::CheckRoot,
+            Self::Ssh { .. } => TerminalEnd::Lost,
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            Self::Phone(_) => TerminalEnd::Local,
+        }
     }
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         match self {
-            Self::Ssh(_, pipe) => pipe.write(bytes),
+            Self::Ssh { pipe, .. } => pipe.write(bytes),
             #[cfg(any(target_os = "android", target_os = "linux"))]
             Self::Phone(session) => session.pty.write(bytes),
         }
     }
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Ssh(_, pipe) => pipe.poll(),
+            Self::Ssh { pipe, .. } => pipe.poll(),
             #[cfg(any(target_os = "android", target_os = "linux"))]
             Self::Phone(session) => session.pty.poll(),
         }
     }
 }
 
-fn admission<'a>(devices: &Devices, req: &'a Value) -> Result<&'a str> {
-    let visit = field(req, "visit")?;
+fn admission(devices: &Devices, visit: &str) -> Result<()> {
     if visit.is_empty() {
         return Err(Error::Invalid);
     }
@@ -65,81 +81,127 @@ fn admission<'a>(devices: &Devices, req: &'a Value) -> Result<&'a str> {
     {
         return Err(Error::Busy);
     }
-    Ok(visit)
+    Ok(())
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-pub(super) fn phone(devices: &Devices, handle: i64, home: &str, req: &Value) -> Result<Value> {
-    let visit = admission(devices, req)?;
+pub(super) fn phone(
+    devices: &Devices,
+    handle: i64,
+    home: &str,
+    visit: &str,
+    assistant: String,
+) -> Result<TerminalOpenReply> {
     let target = dalapp_kernel::Target {
         home: home.to_owned(),
-        assistant: field(req, "assistant")?.to_owned(),
+        assistant,
     };
-    let (session, recovered) = local::Session::open(handle, target)?;
+    let (session, recovered) =
+        match admission(devices, visit).and_then(|()| local::Session::open(handle, target)) {
+            Ok(value) => value,
+            Err(Error::Busy) => return Ok(TerminalOpenReply::LocalBusy),
+            Err(_) => return Ok(TerminalOpenReply::LocalFailed),
+        };
     *devices.0.terminal.lock().map_err(|_| Error::Poisoned)? = Some(Terminal {
         visit: visit.to_owned(),
         channel: Channel::Phone(Box::new(session)),
         pending: Vec::new(),
     });
-    Ok(json!({"status":"connected","recovered":recovered}))
+    Ok(TerminalOpenReply::Connected { recovered })
 }
 
-pub(super) fn open(devices: &Devices, account: &Account, req: &Value) -> Result<Value> {
-    let visit = admission(devices, req)?;
-    let (pipe, reply) = Pipe::terminal(&devices.0.network, account)?;
-    if reply["status"] == "connected" {
-        *devices.0.terminal.lock().map_err(|_| Error::Poisoned)? = Some(Terminal {
-            visit: visit.to_owned(),
-            channel: Channel::Ssh(account.id(), pipe),
-            pending: Vec::new(),
-        });
-    }
-    Ok(reply)
+pub(super) fn open(devices: &Devices, account: &Account, visit: &str) -> Result<TerminalOpenReply> {
+    let (pipe, outcome) = match admission(devices, visit)
+        .and_then(|()| Pipe::terminal(&devices.0.network, account))
+    {
+        Ok(value) => value,
+        Err(Error::Busy) => return Ok(TerminalOpenReply::Busy),
+        Err(Error::Stale) => return Ok(TerminalOpenReply::Stale),
+        Err(_) => return Ok(TerminalOpenReply::Connection),
+    };
+    Ok(match outcome {
+        SshOutcome::Connected { .. } => {
+            *devices.0.terminal.lock().map_err(|_| Error::Poisoned)? = Some(Terminal {
+                visit: visit.to_owned(),
+                channel: Channel::Ssh {
+                    account: account.id(),
+                    pipe,
+                    has_root: !account.root.trim().is_empty(),
+                },
+                pending: Vec::new(),
+            });
+            TerminalOpenReply::Connected { recovered: false }
+        }
+        SshOutcome::Changed => TerminalOpenReply::Changed,
+        SshOutcome::Login => TerminalOpenReply::Login,
+        SshOutcome::Key => TerminalOpenReply::Key,
+        SshOutcome::NoShell => TerminalOpenReply::NoShell,
+        SshOutcome::Connection | SshOutcome::Probe { .. } | SshOutcome::Ok | SshOutcome::NoSftp => {
+            TerminalOpenReply::Connection
+        }
+    })
 }
 
 pub(super) fn retire(devices: &Devices, id: &str) -> Result<()> {
     let mut current = devices.0.terminal.lock().map_err(|_| Error::Poisoned)?;
     if current
         .as_ref()
-        .is_some_and(|t| matches!(&t.channel, Channel::Ssh(account,_) if account==id))
+        .is_some_and(|t| matches!(&t.channel, Channel::Ssh { account, .. } if account == id))
     {
         *current = None;
     }
     Ok(())
 }
 
-pub(super) fn exchange(devices: &Devices, req: &Value) -> Result<Value> {
-    let visit = field(req, "visit")?;
-    let action = field(req, "method")?;
+pub(super) fn exchange(
+    devices: &Devices,
+    visit: &str,
+    action: TerminalAction,
+) -> Result<TerminalReply> {
     let mut current = devices.0.terminal.lock().map_err(|_| Error::Poisoned)?;
     let owned = current.as_mut().filter(|t| t.visit == visit);
-    if action == "close" {
-        if let Some(session) = owned {
+    if matches!(action, TerminalAction::Close) {
+        return Ok(if let Some(session) = owned {
             let result = session.channel.close();
             *current = None;
-            return result;
-        }
-        return Ok(json!({"status":"closed"}));
+            result
+        } else {
+            TerminalReply::Closed
+        });
     }
-    let session = owned.ok_or(Error::Stale)?;
-    if matches!(&session.channel,Channel::Ssh(_,pipe) if pipe.retired()) {
+    let Some(session) = owned else {
+        return Ok(TerminalReply::Stale);
+    };
+    if matches!(&session.channel, Channel::Ssh { pipe, .. } if pipe.retired()) {
         *current = None;
-        return Ok(json!({"status":"route"}));
+        return Ok(TerminalReply::Route);
     }
-    match action {
-        "write" => {
-            let bytes = field(req, "input")?.as_bytes();
-            session.channel.write(bytes)?;
-            Ok(json!({"status":"ok"}))
-        }
-        "read" => {
-            let bytes = session.channel.poll()?;
-            let text = decode(&mut session.pending, bytes.as_deref());
-            let status = if bytes.is_some() { "ok" } else { "end" };
-            Ok(json!({"status":status,"text":text}))
-        }
-        _ => Err(Error::Invalid),
-    }
+    Ok(match action {
+        TerminalAction::Write { input } => match session.channel.write(input.as_bytes()) {
+            Ok(()) => TerminalReply::Written,
+            Err(Error::Stale) => TerminalReply::Stale,
+            Err(_) => TerminalReply::Unconfirmed,
+        },
+        TerminalAction::Read => match session.channel.poll() {
+            Ok(bytes) => {
+                let text = decode(&mut session.pending, bytes.as_deref());
+                if bytes.is_some() {
+                    TerminalReply::Output { text }
+                } else {
+                    TerminalReply::End {
+                        text,
+                        reason: session.channel.end(),
+                    }
+                }
+            }
+            Err(error) => match session.channel.end() {
+                TerminalEnd::Local => TerminalReply::LocalFailed,
+                _ if matches!(error, Error::Stale) => TerminalReply::Stale,
+                _ => TerminalReply::Lost,
+            },
+        },
+        TerminalAction::Close => return Err(Error::Invalid),
+    })
 }
 
 // Keep only the unfinished UTF-8 character across SSH packets.

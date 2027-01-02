@@ -1,5 +1,7 @@
 package com.henry.dalapp
 
+import com.henry.dalapp.contract.resident.*
+
 import android.annotation.SuppressLint
 import android.app.*
 import android.app.job.*
@@ -8,11 +10,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PersistableBundle
 import android.widget.Toast
+import com.henry.dalapp.integration.canPost
 import com.henry.dalapp.integration.taskChannels
 import com.henry.dalapp.mobile.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.serialization.json.*
 
 /** No plan, prompt or model choice crosses the JobScheduler boundary. */
 class TaskWakeJob : JobService() {
@@ -31,17 +33,24 @@ private const val JOB = 24601
 private const val DUE = "due"
 private const val OPEN_TASK = "dalapp-task"
 
-internal fun taskLocation(link: JsonObject): Uri {
-    val (type, value) = link.entries.single()
-    return Uri.Builder().scheme(OPEN_TASK).authority("entry").appendPath(type).appendPath(value.jsonPrimitive.content).build()
+internal fun taskLocation(link: WireTaskLink): Uri {
+    val id = when (link) {
+        is WireTaskLink.Run -> link.value
+        is WireTaskLink.Clock -> link.value
+    }
+    return Uri.Builder().scheme(OPEN_TASK).authority("entry").appendPath(link.wireName).appendPath(id.toString()).build()
 }
 
-internal fun Intent.taskLink(): JsonObject? {
+internal fun Intent.taskLink(): WireTaskLink? {
     val location = data?.takeIf { it.scheme == OPEN_TASK && it.authority == "entry" } ?: return null
     val parts = location.pathSegments
-    if (parts.size != 2 || parts[0] !in setOf("Run", "Clock")) return null
+    if (parts.size != 2) return null
     val id = parts[1].toLongOrNull()?.takeIf { it > 0 } ?: return null
-    return buildJsonObject { put(parts[0], id) }
+    return when (parts[0]) {
+        "Run" -> WireTaskLink.Run(id)
+        "Clock" -> WireTaskLink.Clock(id)
+        else -> null
+    }
 }
 
 internal class TaskSystem(private val app: Application, private val resident: AndroidResident) {
@@ -145,24 +154,21 @@ internal class TaskSystem(private val app: Application, private val resident: An
         val foreground = visible
         val (phone, state) = resident.read {
             if (current != null) wake()
-            command("phone_signals") { put("foreground", foreground) }.jsonObject to
-                command("task_signals") { put("foreground", foreground) }.jsonObject
+            WirePhoneSignals.read(command(Command.PhoneSignals(foreground))) to
+                WireTaskSignals.read(command(Command.TaskSignals(foreground)))
         }
         if (current !== job || foreground != visible) return 1
-        val next = state.getValue("next").jsonPrimitive.longOrNull
+        val next = state.next
         val now = System.currentTimeMillis()
         val waiting = next != null && next <= now
-        val running = state.flag("running") || waiting
+        val running = state.running || waiting
         var armed = current != null || schedule(if (!foreground && running) 0 else next)
 
-        val alerts = state.getValue("alerts").jsonArray
-        if (alerts.isNotEmpty()) {
-            if (foreground || phone.flag("alerts")) for (item in alerts) display(item.jsonObject, foreground)
+        val handled = if (!state.present) state.alerts
+            else state.alerts.filter { display(it, foreground) }
+        if (handled.isNotEmpty()) {
             resident.read {
-                command("shown_task_alerts") {
-                    put("foreground", foreground)
-                    put("shown", alerts)
-                }
+                command(Command.ShownTaskAlerts(foreground, handled))
             }
             // The task receipt may consume an approval from the phone snapshot.
             return 1
@@ -176,26 +182,26 @@ internal class TaskSystem(private val app: Application, private val resident: An
         }
         val delay = next?.let { (it - now).coerceAtLeast(1) }
         return when {
-            phone.getValue("running").jsonArray.isNotEmpty() -> minOf(delay ?: 750L, 750L)
+            phone.running.isNotEmpty() -> minOf(delay ?: 750L, 750L)
             !armed -> minOf(delay ?: 60_000L, 60_000L)
             else -> delay
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun display(alert: JsonObject, foreground: Boolean) {
-        val type = taskChannels.getValue(alert.string("kind"))
+    private fun display(alert: WireTaskAlert, foreground: Boolean): Boolean {
+        val type = taskChannels.getValue(alert.kind)
         val label = type.label
-        val title = alert["title"]?.jsonPrimitive?.contentOrNull ?: app.getString(label)
-        val body = alert["text"]?.jsonPrimitive?.contentOrNull
+        val title = alert.title ?: app.getString(label)
+        val body = alert.text
         if (foreground) {
             Toast.makeText(app, listOfNotNull(title, body).joinToString("\n"), Toast.LENGTH_LONG).show()
-            return
+            return true
         }
-        if (!manager.areNotificationsEnabled()) return
         val channel = type.id
         manager.createNotificationChannel(type.channel(app))
-        val link = taskLocation(alert.getValue("link").jsonObject)
+        if (!manager.canPost(app, channel)) return false
+        val link = taskLocation(alert.link)
         val launch = PendingIntent.getActivity(
             app,
             0,
@@ -210,5 +216,6 @@ internal class TaskSystem(private val app: Application, private val resident: An
             .setSmallIcon(icon).setContentIntent(launch).setAutoCancel(true).setOnlyAlertOnce(true)
         if (body != null) card.setStyle(Notification.BigTextStyle().bigText(body))
         manager.notify(link.toString(), 0, card.build())
+        return manager.canPost(app, channel)
     }
 }

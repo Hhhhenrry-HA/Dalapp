@@ -160,11 +160,14 @@ def exercise(login, payload, pin):
         line = f'restrict,command="{program} member {member}" ecdsa-sha2-nistp256 {public} dalapp-{member}\n'
         r.require(keys.read_bytes() == prior + line.encode(), "MEMBER_COMMAND")
 
-        def guest(action):
-            frame = dict(home=view["home"], action=action, request=secrets.token_hex(16), owner_notes=True)
+        def guest(action, **fields):
+            frame = dict(home=view["home"], action=action, **fields)
             return json.loads(subprocess.run([program, "member", member], input=r.canonical(frame),
                                              capture_output=True, timeout=120, check=True, **options).stdout)
-        r.require(guest("send")["code"] == "AUTH" and guest("contacts")["code"] == "AUTH", "MEMBER_SCOPE")
+        r.require(guest("send", request=secrets.token_hex(16), target=person, text="scope check",
+                        selection=1, policy=1, history=1)["code"] == "AUTH", "MEMBER_SCOPE")
+        r.require(guest("contacts")["code"] == "INPUT" and
+                  guest("peer_dialog", owner_notes=True)["code"] == "INPUT", "MEMBER_FRAME")
     call("revoke", upgraded)
     r.require(not cache.exists(), "REVOKED_CACHE")
     denied = call("inspect")

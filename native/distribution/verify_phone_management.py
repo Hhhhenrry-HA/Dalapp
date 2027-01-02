@@ -154,7 +154,8 @@ def exercise(login, payload, pin):
 
     if uid:
         listed = call("family", upgraded, data=dict(op="list"))
-        r.require(len(listed) == 1 and listed[0]["active"] and not listed[0]["send"], "MEMBER")
+        r.require(len(listed) == 1 and listed[0]["id"] == member and
+                  listed[0]["target"] == person and listed[0]["access"] == "read", "MEMBER")
         program = Path(layout.SLOTS) / upgraded["slot"] / r.PROGRAM
         line = f'restrict,command="{program} member {member}" ecdsa-sha2-nistp256 {public} dalapp-{member}\n'
         r.require(keys.read_bytes() == prior + line.encode(), "MEMBER_COMMAND")
